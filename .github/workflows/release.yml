@@ -22,7 +22,7 @@ concurrency:
 jobs:
   release:
     name: Test, Build Universal macOS, Publish Release & Update Tap
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
