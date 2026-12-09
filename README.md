@@ -28,7 +28,7 @@ Every push to `main` automatically builds Universal macOS binaries (both CLI & A
 brew tap xiaoquanidea/1password-cli-cache https://github.com/xiaoquanidea/1password-cli-cache
 
 # 2. Install BOTH the CLI (`1password-cli-cache`) and the macOS App (`1Password CLI Cache.app`)
-brew install --cask --no-quarantine xiaoquanidea/1password-cli-cache/1password-cli-cache
+brew install --cask --no-quarantine 1password-cli-cache
 
 # 3. Install the transparent ~/.local/bin/op shim (does not overwrite official /opt/homebrew/bin/op)
 1password-cli-cache shim install
@@ -51,7 +51,7 @@ open -a "1Password CLI Cache"
 ```bash
 # Upgrade to the latest release
 brew update
-brew upgrade --cask --no-quarantine xiaoquanidea/1password-cli-cache/1password-cli-cache
+brew upgrade --cask --no-quarantine 1password-cli-cache
 1password-cli-cache restart
 
 # Uninstall completely

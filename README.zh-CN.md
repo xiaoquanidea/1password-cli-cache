@@ -28,7 +28,7 @@
 brew tap xiaoquanidea/1password-cli-cache https://github.com/xiaoquanidea/1password-cli-cache
 
 # 2. 一键同时安装 CLI（1password-cli-cache）与 macOS App（1Password CLI Cache.app）
-brew install --cask --no-quarantine xiaoquanidea/1password-cli-cache/1password-cli-cache
+brew install --cask --no-quarantine 1password-cli-cache
 
 # 3. 安装透明包装软链接 ~/.local/bin/op（不覆盖官方 /opt/homebrew/bin/op）
 1password-cli-cache shim install
@@ -51,7 +51,7 @@ open -a "1Password CLI Cache"
 ```bash
 # 一键更新升级到最新版
 brew update
-brew upgrade --cask --no-quarantine xiaoquanidea/1password-cli-cache/1password-cli-cache
+brew upgrade --cask --no-quarantine 1password-cli-cache
 1password-cli-cache restart
 
 # 完全卸载

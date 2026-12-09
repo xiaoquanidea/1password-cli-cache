@@ -22,7 +22,7 @@ cask "1password-cli-cache" do
     1Password CLI Cache.app is ad-hoc signed. If macOS Gatekeeper blocks first launch, run:
       xattr -dr com.apple.quarantine "/Applications/1Password CLI Cache.app"
     or install with:
-      brew install --cask --no-quarantine xiaoquanidea/1password-cli-cache/1password-cli-cache
+      brew install --cask --no-quarantine 1password-cli-cache
   EOS
 
   zap trash: [
