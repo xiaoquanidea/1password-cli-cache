@@ -1,0 +1,241 @@
+name: Release & Update Homebrew Tap
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "Formula/**"
+      - "Casks/**"
+      - "README*.md"
+      - "LICENSE"
+      - ".gitignore"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Test, Build Universal macOS, Publish Release & Update Tap
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run Go race tests
+        run: go test -race -count=1 ./...
+
+      - name: Run isolated E2E and Swift contract verification
+        run: make verify-e2e
+
+      - name: Determine release version
+        id: ver
+        run: |
+          BASE_VER=$(sed -n 's/.*DaemonVersion *= *"\([^"]*\)".*/\1/p' internal/cache/protocol.go | head -n1)
+          if [ -z "$BASE_VER" ]; then
+            echo "Failed to parse DaemonVersion from internal/cache/protocol.go" >&2
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/v${BASE_VER}" >/dev/null; then
+            REL_VER="${BASE_VER}.${GITHUB_RUN_NUMBER}"
+          else
+            REL_VER="${BASE_VER}"
+          fi
+          echo "version=${REL_VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${REL_VER}" >> "$GITHUB_OUTPUT"
+          echo "Releasing version ${REL_VER} (tag v${REL_VER})"
+
+      - name: Build CLI release archives (darwin arm64 + amd64)
+        env:
+          REL_VER: ${{ steps.ver.outputs.version }}
+        run: |
+          mkdir -p dist/arm64 dist/amd64
+          LDFLAGS="-s -w -X github.com/xiaoquanidea/1password-cli-cache/internal/cache.DaemonVersion=${REL_VER}"
+
+          GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" \
+            -o dist/arm64/onepassword-cli-cache ./cmd/onepassword-cli-cache
+          tar -C dist/arm64 -czf "dist/onepassword-cli-cache-${REL_VER}-darwin-arm64.tar.gz" onepassword-cli-cache
+
+          GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS" \
+            -o dist/amd64/onepassword-cli-cache ./cmd/onepassword-cli-cache
+          tar -C dist/amd64 -czf "dist/onepassword-cli-cache-${REL_VER}-darwin-amd64.tar.gz" onepassword-cli-cache
+
+      - name: Build Universal macOS App (arm64 + x86_64)
+        env:
+          REL_VER: ${{ steps.ver.outputs.version }}
+          BUILD_NUM: ${{ github.run_number }}
+        run: |
+          APP_DIR="dist/1Password CLI Cache.app"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" dist/app-slices
+          cp macos/Info.plist "$APP_DIR/Contents/Info.plist"
+          cp macos/Resources/AppIcon.icns "$APP_DIR/Contents/Resources/AppIcon.icns"
+
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${REL_VER}" "$APP_DIR/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUM}" "$APP_DIR/Contents/Info.plist"
+
+          SWIFT_FLAGS=(
+            -O -parse-as-library
+            -framework SwiftUI -framework AppKit -framework Combine
+            -framework ServiceManagement -framework Charts -framework UserNotifications
+            macos/Sources/CacheService.swift
+            macos/Sources/DashboardView.swift
+            macos/Sources/PopoverView.swift
+            macos/Sources/AppMain.swift
+          )
+
+          swiftc -target arm64-apple-macosx13.0 "${SWIFT_FLAGS[@]}" -o dist/app-slices/OnePasswordCLICache-arm64
+          swiftc -target x86_64-apple-macosx13.0 "${SWIFT_FLAGS[@]}" -o dist/app-slices/OnePasswordCLICache-x86_64
+          lipo -create \
+            dist/app-slices/OnePasswordCLICache-arm64 \
+            dist/app-slices/OnePasswordCLICache-x86_64 \
+            -output "$APP_DIR/Contents/MacOS/OnePasswordCLICache"
+          chmod 0755 "$APP_DIR/Contents/MacOS/OnePasswordCLICache"
+          lipo -info "$APP_DIR/Contents/MacOS/OnePasswordCLICache"
+
+          codesign --force --deep --sign - "$APP_DIR"
+          codesign --verify --deep --strict "$APP_DIR"
+
+          ditto -c -k --sequesterRsrc --keepParent \
+            "$APP_DIR" \
+            "dist/1Password-CLI-Cache-${REL_VER}-darwin-universal.zip"
+
+      - name: Compute SHA-256 checksums
+        id: sha
+        env:
+          REL_VER: ${{ steps.ver.outputs.version }}
+        run: |
+          cd dist
+          ARM64_FILE="onepassword-cli-cache-${REL_VER}-darwin-arm64.tar.gz"
+          AMD64_FILE="onepassword-cli-cache-${REL_VER}-darwin-amd64.tar.gz"
+          APP_FILE="1Password-CLI-Cache-${REL_VER}-darwin-universal.zip"
+
+          SHA_ARM64=$(shasum -a 256 "$ARM64_FILE" | awk '{print $1}')
+          SHA_AMD64=$(shasum -a 256 "$AMD64_FILE" | awk '{print $1}')
+          SHA_APP=$(shasum -a 256 "$APP_FILE" | awk '{print $1}')
+
+          shasum -a 256 "$ARM64_FILE" "$AMD64_FILE" "$APP_FILE" > checksums.txt
+          cat checksums.txt
+
+          echo "arm64=${SHA_ARM64}" >> "$GITHUB_OUTPUT"
+          echo "amd64=${SHA_AMD64}" >> "$GITHUB_OUTPUT"
+          echo "app=${SHA_APP}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL_VER: ${{ steps.ver.outputs.version }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          gh release create "$TAG" \
+            "dist/onepassword-cli-cache-${REL_VER}-darwin-arm64.tar.gz" \
+            "dist/onepassword-cli-cache-${REL_VER}-darwin-amd64.tar.gz" \
+            "dist/1Password-CLI-Cache-${REL_VER}-darwin-universal.zip" \
+            "dist/checksums.txt" \
+            --title "$TAG" \
+            --generate-notes
+
+      - name: Update Homebrew Formula and Cask
+        env:
+          REL_VER: ${{ steps.ver.outputs.version }}
+          SHA_ARM64: ${{ steps.sha.outputs.arm64 }}
+          SHA_AMD64: ${{ steps.sha.outputs.amd64 }}
+          SHA_APP: ${{ steps.sha.outputs.app }}
+        run: |
+          mkdir -p Formula Casks
+
+          cat > Formula/onepassword-cli-cache.rb <<EOF
+          class OnepasswordCliCache < Formula
+            desc "Pure in-memory AES-256-GCM read-through cache wrapper for 1Password CLI (op)"
+            homepage "https://github.com/${{ github.repository }}"
+            version "${REL_VER}"
+            license "MIT"
+
+            depends_on :macos
+
+            on_arm do
+              url "https://github.com/${{ github.repository }}/releases/download/v#{version}/onepassword-cli-cache-#{version}-darwin-arm64.tar.gz"
+              sha256 "${SHA_ARM64}"
+            end
+
+            on_intel do
+              url "https://github.com/${{ github.repository }}/releases/download/v#{version}/onepassword-cli-cache-#{version}-darwin-amd64.tar.gz"
+              sha256 "${SHA_AMD64}"
+            end
+
+            def install
+              bin.install "onepassword-cli-cache"
+            end
+
+            def caveats
+              <<~EOS
+                To transparently intercept \`op\` without conflicting with Homebrew's official 1password-cli:
+                  onepassword-cli-cache shim install
+
+                Ensure ~/.local/bin precedes Homebrew in your PATH (~/.zshrc):
+                  export PATH="\$HOME/.local/bin:\$PATH"
+
+                Optional macOS Menu Bar & Dashboard App:
+                  brew install --cask --no-quarantine ${{ github.repository }}/onepassword-cli-cache
+
+                Verify setup:
+                  onepassword-cli-cache doctor
+              EOS
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/onepassword-cli-cache version")
+            end
+          end
+          EOF
+
+          cat > Casks/onepassword-cli-cache.rb <<EOF
+          cask "onepassword-cli-cache" do
+            version "${REL_VER}"
+            sha256 "${SHA_APP}"
+
+            url "https://github.com/${{ github.repository }}/releases/download/v#{version}/1Password-CLI-Cache-#{version}-darwin-universal.zip"
+            name "1Password CLI Cache"
+            desc "Native macOS dashboard and menu bar app for onepassword-cli-cache"
+            homepage "https://github.com/${{ github.repository }}"
+
+            depends_on macos: ">= :ventura"
+            depends_on formula: "${{ github.repository }}/onepassword-cli-cache"
+
+            app "1Password CLI Cache.app"
+
+            caveats <<~EOS
+              1Password CLI Cache.app is ad-hoc signed. If macOS Gatekeeper blocks first launch, run:
+                xattr -dr com.apple.quarantine "/Applications/1Password CLI Cache.app"
+              or install with:
+                brew install --cask --no-quarantine ${{ github.repository }}/onepassword-cli-cache
+            EOS
+
+            zap trash: [
+              "~/Library/Caches/op-cache",
+              "~/Library/LaunchAgents/com.xiaoquanidea.onepassword-cli-cache.app.plist",
+            ]
+          end
+          EOF
+
+          ruby -c Formula/onepassword-cli-cache.rb Casks/onepassword-cli-cache.rb
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/onepassword-cli-cache.rb Casks/onepassword-cli-cache.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(homebrew): update formula & cask for v${REL_VER} [skip ci]"
+            git pull --rebase origin main
+            git push origin main
+          fi

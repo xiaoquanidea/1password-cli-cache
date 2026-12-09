@@ -1,0 +1,1056 @@
+import AppKit
+import Combine
+import Darwin
+import Foundation
+import ServiceManagement
+import UserNotifications
+
+struct PreauthProgress: Codable, Equatable {
+    let running: Bool
+    let phase: String
+    let scope: String
+    let loaded: Int
+    let total: Int
+    let lastError: String
+
+    enum CodingKeys: String, CodingKey {
+        case running
+        case phase
+        case scope
+        case loaded
+        case total
+        case lastError = "last_error"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
+        self.phase = try c.decodeIfPresent(String.self, forKey: .phase) ?? ""
+        self.scope = try c.decodeIfPresent(String.self, forKey: .scope) ?? ""
+        self.loaded = try c.decodeIfPresent(Int.self, forKey: .loaded) ?? 0
+        self.total = try c.decodeIfPresent(Int.self, forKey: .total) ?? 0
+        self.lastError = try c.decodeIfPresent(String.self, forKey: .lastError) ?? ""
+    }
+}
+
+struct SnapshotItemView: Codable, Identifiable, Equatable {
+    let id: String
+    let title: String
+    let vaultName: String
+    let category: String
+    let tags: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case title
+        case vaultName = "vault_name"
+        case category
+        case tags
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        self.vaultName = try c.decodeIfPresent(String.self, forKey: .vaultName) ?? ""
+        self.category = try c.decodeIfPresent(String.self, forKey: .category) ?? ""
+        self.tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+    }
+}
+
+struct SnapshotSummary: Codable, Equatable {
+    let active: Bool
+    let scope: String
+    let scopeLabel: String
+    let categories: [String]
+    let vaultFilter: String
+    let tagsFilter: [String]
+    let itemCount: Int
+    let vaultCount: Int
+    let totalBytes: Int64
+    let createdAt: String
+    let expiresAt: String
+    let ttlSeconds: Int64
+    let remainingSeconds: Int64
+    let keepOnLock: Bool
+    let items: [SnapshotItemView]
+
+    enum CodingKeys: String, CodingKey {
+        case active
+        case scope
+        case scopeLabel = "scope_label"
+        case categories
+        case vaultFilter = "vault_filter"
+        case tagsFilter = "tags_filter"
+        case itemCount = "item_count"
+        case vaultCount = "vault_count"
+        case totalBytes = "total_bytes"
+        case createdAt = "created_at"
+        case expiresAt = "expires_at"
+        case ttlSeconds = "ttl_seconds"
+        case remainingSeconds = "remaining_seconds"
+        case keepOnLock = "keep_on_lock"
+        case items
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.active = try c.decodeIfPresent(Bool.self, forKey: .active) ?? false
+        self.scope = try c.decodeIfPresent(String.self, forKey: .scope) ?? ""
+        self.scopeLabel = try c.decodeIfPresent(String.self, forKey: .scopeLabel) ?? ""
+        self.categories = try c.decodeIfPresent([String].self, forKey: .categories) ?? []
+        self.vaultFilter = try c.decodeIfPresent(String.self, forKey: .vaultFilter) ?? ""
+        self.tagsFilter = try c.decodeIfPresent([String].self, forKey: .tagsFilter) ?? []
+        self.itemCount = try c.decodeIfPresent(Int.self, forKey: .itemCount) ?? 0
+        self.vaultCount = try c.decodeIfPresent(Int.self, forKey: .vaultCount) ?? 0
+        self.totalBytes = try c.decodeIfPresent(Int64.self, forKey: .totalBytes) ?? 0
+        self.createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
+        self.expiresAt = try c.decodeIfPresent(String.self, forKey: .expiresAt) ?? ""
+        self.ttlSeconds = try c.decodeIfPresent(Int64.self, forKey: .ttlSeconds) ?? 0
+        self.remainingSeconds = try c.decodeIfPresent(Int64.self, forKey: .remainingSeconds) ?? 0
+        self.keepOnLock = try c.decodeIfPresent(Bool.self, forKey: .keepOnLock) ?? false
+        self.items = try c.decodeIfPresent([SnapshotItemView].self, forKey: .items) ?? []
+    }
+}
+
+struct CacheConfig: Codable, Equatable {
+    var enabled: Bool
+    var ttlSeconds: Int64
+    var listTTLSeconds: Int64
+    var inflightTimeoutSeconds: Int64
+    var maxEntries: Int
+    var maxEntryBytes: Int
+    var maxTotalBytes: Int64
+    var clearOnScreenLock: Bool
+    var preauthScope: String
+    var preauthTTLSeconds: Int64
+    var preauthKeepOnLock: Bool
+    var knownOpVersion: String
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case ttlSeconds = "ttl_seconds"
+        case listTTLSeconds = "list_ttl_seconds"
+        case inflightTimeoutSeconds = "inflight_timeout_seconds"
+        case maxEntries = "max_entries"
+        case maxEntryBytes = "max_entry_bytes"
+        case maxTotalBytes = "max_total_bytes"
+        case clearOnScreenLock = "clear_on_screen_lock"
+        case preauthScope = "preauth_scope"
+        case preauthTTLSeconds = "preauth_ttl_seconds"
+        case preauthKeepOnLock = "preauth_keep_on_lock"
+        case knownOpVersion = "known_op_version"
+    }
+
+    static let defaultValue = CacheConfig(
+        enabled: true,
+        ttlSeconds: 14400,
+        listTTLSeconds: 60,
+        inflightTimeoutSeconds: 180,
+        maxEntries: 512,
+        maxEntryBytes: 2 * 1024 * 1024,
+        maxTotalBytes: 64 * 1024 * 1024,
+        clearOnScreenLock: true,
+        preauthScope: "work",
+        preauthTTLSeconds: 28800,
+        preauthKeepOnLock: true,
+        knownOpVersion: ""
+    )
+
+    init(
+        enabled: Bool,
+        ttlSeconds: Int64,
+        listTTLSeconds: Int64,
+        inflightTimeoutSeconds: Int64,
+        maxEntries: Int,
+        maxEntryBytes: Int,
+        maxTotalBytes: Int64,
+        clearOnScreenLock: Bool,
+        preauthScope: String,
+        preauthTTLSeconds: Int64,
+        preauthKeepOnLock: Bool,
+        knownOpVersion: String
+    ) {
+        self.enabled = enabled
+        self.ttlSeconds = ttlSeconds
+        self.listTTLSeconds = listTTLSeconds
+        self.inflightTimeoutSeconds = inflightTimeoutSeconds
+        self.maxEntries = maxEntries
+        self.maxEntryBytes = maxEntryBytes
+        self.maxTotalBytes = maxTotalBytes
+        self.clearOnScreenLock = clearOnScreenLock
+        self.preauthScope = preauthScope
+        self.preauthTTLSeconds = preauthTTLSeconds
+        self.preauthKeepOnLock = preauthKeepOnLock
+        self.knownOpVersion = knownOpVersion
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = CacheConfig.defaultValue
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? d.enabled
+        self.ttlSeconds = try c.decodeIfPresent(Int64.self, forKey: .ttlSeconds) ?? d.ttlSeconds
+        self.listTTLSeconds = try c.decodeIfPresent(Int64.self, forKey: .listTTLSeconds) ?? d.listTTLSeconds
+        self.inflightTimeoutSeconds = try c.decodeIfPresent(Int64.self, forKey: .inflightTimeoutSeconds) ?? d.inflightTimeoutSeconds
+        self.maxEntries = try c.decodeIfPresent(Int.self, forKey: .maxEntries) ?? d.maxEntries
+        self.maxEntryBytes = try c.decodeIfPresent(Int.self, forKey: .maxEntryBytes) ?? d.maxEntryBytes
+        self.maxTotalBytes = try c.decodeIfPresent(Int64.self, forKey: .maxTotalBytes) ?? d.maxTotalBytes
+        self.clearOnScreenLock = try c.decodeIfPresent(Bool.self, forKey: .clearOnScreenLock) ?? d.clearOnScreenLock
+        self.preauthScope = try c.decodeIfPresent(String.self, forKey: .preauthScope) ?? d.preauthScope
+        self.preauthTTLSeconds = try c.decodeIfPresent(Int64.self, forKey: .preauthTTLSeconds) ?? d.preauthTTLSeconds
+        self.preauthKeepOnLock = try c.decodeIfPresent(Bool.self, forKey: .preauthKeepOnLock) ?? d.preauthKeepOnLock
+        self.knownOpVersion = try c.decodeIfPresent(String.self, forKey: .knownOpVersion) ?? d.knownOpVersion
+    }
+}
+
+struct CachedItemSummary: Codable, Identifiable, Equatable {
+    let id: String
+    let summary: String
+    let targetHint: String
+    let createdAt: String
+    let expiresAt: String
+    let ttlSeconds: Int64
+    let remainingSeconds: Int64
+    let sizeBytes: Int
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case summary
+        case targetHint = "target_hint"
+        case createdAt = "created_at"
+        case expiresAt = "expires_at"
+        case ttlSeconds = "ttl_seconds"
+        case remainingSeconds = "remaining_seconds"
+        case sizeBytes = "size_bytes"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? "op"
+        let createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
+        let sizeBytes = try c.decodeIfPresent(Int.self, forKey: .sizeBytes) ?? 0
+        self.id = try c.decodeIfPresent(String.self, forKey: .id) ?? "\(summary)-\(createdAt)-\(sizeBytes)-\(UUID().uuidString.prefix(6))"
+        self.summary = summary
+        self.targetHint = try c.decodeIfPresent(String.self, forKey: .targetHint) ?? ""
+        self.createdAt = createdAt
+        self.expiresAt = try c.decodeIfPresent(String.self, forKey: .expiresAt) ?? ""
+        self.ttlSeconds = try c.decodeIfPresent(Int64.self, forKey: .ttlSeconds) ?? 14400
+        self.remainingSeconds = try c.decodeIfPresent(Int64.self, forKey: .remainingSeconds) ?? 0
+        self.sizeBytes = sizeBytes
+    }
+}
+
+struct ActivityEvent: Codable, Identifiable, Equatable {
+    let id: String
+    let timestamp: String
+    let caller: String
+    let command: String
+    let targetHint: String
+    let outcome: String
+    let sizeBytes: Int
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case timestamp
+        case caller
+        case command
+        case targetHint = "target_hint"
+        case outcome
+        case sizeBytes = "size_bytes"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        self.timestamp = try c.decodeIfPresent(String.self, forKey: .timestamp) ?? ""
+        self.caller = try c.decodeIfPresent(String.self, forKey: .caller) ?? "op"
+        self.command = try c.decodeIfPresent(String.self, forKey: .command) ?? "op"
+        self.targetHint = try c.decodeIfPresent(String.self, forKey: .targetHint) ?? ""
+        self.outcome = try c.decodeIfPresent(String.self, forKey: .outcome) ?? "hit"
+        self.sizeBytes = try c.decodeIfPresent(Int.self, forKey: .sizeBytes) ?? 0
+    }
+}
+
+struct HourlyBucket: Codable, Identifiable, Equatable {
+    let hour: String
+    let hits: UInt64
+    let misses: UInt64
+
+    var id: String { hour }
+}
+
+struct StatusPayload: Codable, Equatable {
+    let version: String
+    let daemonVersion: String
+    let versionMismatch: Bool
+    let running: Bool
+    let pid: Int
+    let startedAt: String
+    let uptimeSeconds: Int64
+    let entries: Int
+    let totalBytes: Int64
+    let inflight: Int
+    let hits: UInt64
+    let misses: UInt64
+    let todayHits: UInt64
+    let todayMisses: UInt64
+    let socket: String
+    let configPath: String
+    let realOp: String
+    var realOpVersion: String
+    let knownOpVersion: String
+    var opVersionChanged: Bool
+    let config: CacheConfig
+    let snapshot: SnapshotSummary?
+    let preauthProgress: PreauthProgress?
+    let items: [CachedItemSummary]
+    let hourly: [HourlyBucket]
+    let recentEvents: [ActivityEvent]
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case daemonVersion = "daemon_version"
+        case versionMismatch = "version_mismatch"
+        case running
+        case pid
+        case startedAt = "started_at"
+        case uptimeSeconds = "uptime_seconds"
+        case entries
+        case totalBytes = "total_bytes"
+        case inflight
+        case hits
+        case misses
+        case todayHits = "today_hits"
+        case todayMisses = "today_misses"
+        case socket
+        case configPath = "config_path"
+        case realOp = "real_op"
+        case realOpVersion = "real_op_version"
+        case knownOpVersion = "known_op_version"
+        case opVersionChanged = "op_version_changed"
+        case config
+        case snapshot
+        case preauthProgress = "preauth_progress"
+        case items
+        case hourly
+        case recentEvents = "recent_events"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.version = try c.decodeIfPresent(String.self, forKey: .version) ?? ""
+        self.daemonVersion = try c.decodeIfPresent(String.self, forKey: .daemonVersion) ?? ""
+        self.versionMismatch = try c.decodeIfPresent(Bool.self, forKey: .versionMismatch) ?? false
+        self.running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
+        self.pid = try c.decodeIfPresent(Int.self, forKey: .pid) ?? 0
+        self.startedAt = try c.decodeIfPresent(String.self, forKey: .startedAt) ?? ""
+        self.uptimeSeconds = try c.decodeIfPresent(Int64.self, forKey: .uptimeSeconds) ?? 0
+        self.entries = try c.decodeIfPresent(Int.self, forKey: .entries) ?? 0
+        self.totalBytes = try c.decodeIfPresent(Int64.self, forKey: .totalBytes) ?? 0
+        self.inflight = try c.decodeIfPresent(Int.self, forKey: .inflight) ?? 0
+        self.hits = try c.decodeIfPresent(UInt64.self, forKey: .hits) ?? 0
+        self.misses = try c.decodeIfPresent(UInt64.self, forKey: .misses) ?? 0
+        self.todayHits = try c.decodeIfPresent(UInt64.self, forKey: .todayHits) ?? 0
+        self.todayMisses = try c.decodeIfPresent(UInt64.self, forKey: .todayMisses) ?? 0
+        self.socket = try c.decodeIfPresent(String.self, forKey: .socket) ?? ""
+        self.configPath = try c.decodeIfPresent(String.self, forKey: .configPath) ?? ""
+        self.realOp = try c.decodeIfPresent(String.self, forKey: .realOp) ?? ""
+        self.realOpVersion = try c.decodeIfPresent(String.self, forKey: .realOpVersion) ?? ""
+        self.knownOpVersion = try c.decodeIfPresent(String.self, forKey: .knownOpVersion) ?? ""
+        self.opVersionChanged = try c.decodeIfPresent(Bool.self, forKey: .opVersionChanged) ?? false
+        self.config = try c.decodeIfPresent(CacheConfig.self, forKey: .config) ?? .defaultValue
+        self.snapshot = try c.decodeIfPresent(SnapshotSummary.self, forKey: .snapshot)
+        self.preauthProgress = try c.decodeIfPresent(PreauthProgress.self, forKey: .preauthProgress)
+        self.items = try c.decodeIfPresent([CachedItemSummary].self, forKey: .items) ?? []
+        self.hourly = try c.decodeIfPresent([HourlyBucket].self, forKey: .hourly) ?? []
+        self.recentEvents = try c.decodeIfPresent([ActivityEvent].self, forKey: .recentEvents) ?? []
+    }
+}
+
+struct CommandResult: Sendable {
+    let exitCode: Int32
+    let stdout: String
+    let stderr: String
+}
+
+private final class LockedDataBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = Data()
+
+    func set(_ data: Data) {
+        lock.lock()
+        value = data
+        lock.unlock()
+    }
+
+    func get() -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
+@MainActor
+final class CacheService: ObservableObject {
+    @Published var status: StatusPayload?
+    @Published var config: CacheConfig = .defaultValue
+    @Published private(set) var isBusy: Bool = false
+    @Published var feedbackMessage: String?
+    @Published var feedbackIsError: Bool = false
+    @Published var launchAtLogin: Bool = false
+
+    private var busyCount: Int = 0 {
+        didSet { isBusy = busyCount > 0 }
+    }
+    private var started: Bool = false
+    private var observers: [NSObjectProtocol] = []
+    private var wsObservers: [NSObjectProtocol] = []
+    private var feedbackClearTask: Task<Void, Never>?
+    private var refreshSeq: UInt64 = 0
+    private var lastFullOpCheck: Date = .distantPast
+    private var detectedRealOpVersion: String?
+    private var lastSyncClearTime: Date = .distantPast
+    private var wasPreauthRunning: Bool = false
+    private var scheduledExpiryCreatedAt: String = ""
+
+    private static var hasNotificationBundle: Bool {
+        Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
+    }
+
+    var isPreauthRunning: Bool {
+        status?.preauthProgress?.running == true
+    }
+
+    var totalCachedCount: Int {
+        let snapCount = (status?.snapshot?.active == true) ? (status?.snapshot?.itemCount ?? 0) : 0
+        return snapCount + (status?.entries ?? 0)
+    }
+
+    var preauthQuickLabel: String {
+        let dur = Self.formatShortTTL(config.preauthTTLSeconds)
+        return config.preauthKeepOnLock ? "\(dur) · 挂机锁屏保留" : dur
+    }
+
+    init() {
+        self.launchAtLogin = SMAppService.mainApp.status == .enabled
+    }
+
+    func start() {
+        guard !started else { return }
+        started = true
+        setupSystemEventObservers()
+        Task { await refresh(checkOpVersion: true) }
+    }
+
+    deinit {
+        for obs in observers {
+            DistributedNotificationCenter.default().removeObserver(obs)
+        }
+        for obs in wsObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+    }
+
+    private func beginBusy() {
+        busyCount += 1
+        refreshSeq &+= 1
+    }
+
+    private func endBusy() {
+        busyCount = max(0, busyCount - 1)
+    }
+
+    var cliBinaryPath: String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let candidates = [
+            "\(home)/.local/bin/onepassword-cli-cache",
+            "/opt/homebrew/bin/onepassword-cli-cache",
+            "/usr/local/bin/onepassword-cli-cache",
+        ]
+        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
+            return path
+        }
+        return "\(home)/.local/bin/onepassword-cli-cache"
+    }
+
+    var defaultSocketPath: String {
+        if let custom = ProcessInfo.processInfo.environment["OP_CACHE_SOCK"], !custom.isEmpty {
+            return custom
+        }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let p = "\(home)/Library/Caches/op-cache/d.sock"
+        if p.utf8.count <= 96 {
+            return p
+        }
+        return "/tmp/op-cache-\(getuid())/d.sock"
+    }
+
+    var menuBarIconName: String {
+        if status?.opVersionChanged == true {
+            return "exclamationmark.triangle.fill"
+        }
+        if !config.enabled {
+            return "key.slash"
+        }
+        if status?.running == true {
+            return "key.horizontal.fill"
+        }
+        return "key.horizontal"
+    }
+
+    func refresh(checkOpVersion: Bool = false) async {
+        refreshSeq &+= 1
+        let mySeq = refreshSeq
+
+        let shouldCheckOp = checkOpVersion || Date().timeIntervalSince(lastFullOpCheck) > 1800
+        let args = shouldCheckOp ? ["status", "--json"] : ["status", "--json", "--fast"]
+        let res = await runCLI(args)
+
+        guard mySeq == refreshSeq else { return }
+
+        guard res.exitCode == 0, let data = res.stdout.data(using: .utf8) else {
+            showFeedback("读取状态失败：\(res.stderr.isEmpty ? "请确认已安装 CLI" : res.stderr)", isError: true)
+            return
+        }
+        do {
+            var decoded = try JSONDecoder().decode(StatusPayload.self, from: data)
+            if shouldCheckOp {
+                self.lastFullOpCheck = Date()
+                if !decoded.realOpVersion.isEmpty {
+                    self.detectedRealOpVersion = decoded.realOpVersion
+                }
+            } else if let detected = self.detectedRealOpVersion, !detected.isEmpty {
+                // Preserve real op version & upgrade warning across `--fast` polls.
+                decoded.realOpVersion = detected
+                decoded.opVersionChanged = !decoded.knownOpVersion.isEmpty && detected != decoded.knownOpVersion
+            }
+
+            let nowRunning = decoded.preauthProgress?.running == true
+            if wasPreauthRunning && !nowRunning {
+                if let errMsg = decoded.preauthProgress?.lastError, !errMsg.isEmpty {
+                    showFeedback(errMsg, isError: true)
+                } else if let snap = decoded.snapshot, snap.active {
+                    let lockHint = snap.keepOnLock ? "，锁屏期间保留" : ""
+                    showFeedback("预授权就绪：已加密装入 \(snap.itemCount) 条凭据\(lockHint)", isError: false)
+                }
+            }
+            wasPreauthRunning = nowRunning
+            self.status = decoded
+            self.config = decoded.config
+            self.launchAtLogin = SMAppService.mainApp.status == .enabled
+            syncExpiryNotification(decoded.snapshot)
+        } catch {
+            showFeedback("解析状态失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    @discardableResult
+    func updateConfig(
+        enabled: Bool? = nil,
+        ttl: String? = nil,
+        listTTL: String? = nil,
+        inflight: String? = nil,
+        maxEntries: Int? = nil,
+        clearOnLock: Bool? = nil,
+        preauthScope: String? = nil,
+        preauthTTL: String? = nil,
+        preauthKeepOnLock: Bool? = nil,
+        notice: String? = nil
+    ) async -> Bool {
+        guard !isBusy else { return false }
+        beginBusy()
+        defer { endBusy() }
+
+        var args = ["config", "set"]
+        if let enabled { args.append("--enabled=\(enabled ? "true" : "false")") }
+        if let ttl { args.append("--ttl=\(ttl)") }
+        if let listTTL { args.append("--list-ttl=\(listTTL)") }
+        if let inflight { args.append("--inflight=\(inflight)") }
+        if let maxEntries { args.append("--max-entries=\(maxEntries)") }
+        if let clearOnLock { args.append("--clear-on-lock=\(clearOnLock ? "true" : "false")") }
+        if let preauthScope { args.append("--preauth-scope=\(preauthScope)") }
+        if let preauthTTL { args.append("--preauth-ttl=\(preauthTTL)") }
+        if let preauthKeepOnLock { args.append("--preauth-keep-on-lock=\(preauthKeepOnLock ? "true" : "false")") }
+
+        let res = await runCLI(args)
+        if res.exitCode != 0 {
+            let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            showFeedback(msg.isEmpty ? "更新配置失败" : msg, isError: true)
+            await refresh()
+            return false
+        }
+        await refresh()
+        if let notice {
+            showFeedback(notice, isError: false)
+        }
+        return true
+    }
+
+    func resetConfig() async {
+        guard !isBusy else { return }
+        beginBusy()
+        defer { endBusy() }
+        detectedRealOpVersion = nil
+        let res = await runCLI(["config", "reset"])
+        await refresh(checkOpVersion: true)
+        if res.exitCode == 0 {
+            showFeedback("已恢复默认参数", isError: false)
+        } else {
+            showFeedback("恢复默认失败：\(res.stderr)", isError: true)
+        }
+    }
+
+    func acknowledgeOpVersion() async {
+        guard !isBusy else { return }
+        beginBusy()
+        defer { endBusy() }
+        detectedRealOpVersion = nil
+        let res = await runCLI(["config", "ack-op-version"])
+        await refresh(checkOpVersion: true)
+        if res.exitCode == 0 {
+            showFeedback("已确认当前官方 op 版本", isError: false)
+        } else {
+            showFeedback("确认版本失败：\(res.stderr)", isError: true)
+        }
+    }
+
+    func deleteEntry(id: String) async {
+        guard !isBusy else { return }
+        beginBusy()
+        defer { endBusy() }
+        let res = await runCLI(["delete", id])
+        await refresh()
+        if res.exitCode == 0 {
+            showFeedback("已移出单条缓存", isError: false)
+        } else {
+            showFeedback("移出失败：\(res.stderr)", isError: true)
+        }
+    }
+
+    func deleteSnapshotItem(id: String, title: String) async {
+        guard !isBusy else { return }
+        beginBusy()
+        defer { endBusy() }
+        let res = await runCLI(["delete-index", id])
+        await refresh()
+        if res.exitCode == 0 {
+            showFeedback("已从预授权索引移出「\(title)」（后续访问将重新触发指纹）", isError: false)
+        } else {
+            showFeedback("移出失败：\(res.stderr)", isError: true)
+        }
+    }
+
+    func clearCache(silent: Bool = false) async {
+        guard !isBusy else { return }
+        beginBusy()
+        defer { endBusy() }
+        cancelExpiryNotification()
+        let res = await runCLI(["clear"])
+        await refresh()
+        if !silent {
+            if res.exitCode == 0 {
+                showFeedback("已清空全部加密缓存并轮换内存密钥", isError: false)
+            } else {
+                showFeedback("清空失败：\(res.stderr)", isError: true)
+            }
+        }
+    }
+
+    func startDaemon() async {
+        guard !isBusy else { return }
+        beginBusy()
+        defer { endBusy() }
+        let res = await runCLI(["start"])
+        await refresh()
+        showFeedback(res.exitCode == 0 ? "后台服务已启动" : "启动失败：\(res.stderr)", isError: res.exitCode != 0)
+    }
+
+    func stopDaemon() async {
+        guard !isBusy else { return }
+        beginBusy()
+        defer { endBusy() }
+        cancelExpiryNotification()
+        let res = await runCLI(["stop"])
+        await refresh()
+        showFeedback(res.exitCode == 0 ? "后台服务已停止并擦除密钥" : "停止失败：\(res.stderr)", isError: res.exitCode != 0)
+    }
+
+    func restartDaemon() async {
+        guard !isBusy else { return }
+        beginBusy()
+        defer { endBusy() }
+        cancelExpiryNotification()
+        let res = await runCLI(["restart"])
+        await refresh()
+        showFeedback(res.exitCode == 0 ? "后台服务已重启" : "重启失败：\(res.stderr)", isError: res.exitCode != 0)
+    }
+
+    // MARK: - One-Click Pre-Authorization
+
+    func runPreauthWithSavedDefaults(vault: String? = nil, tags: String? = nil) async {
+        await runPreauth(
+            scope: config.preauthScope,
+            ttl: "\(config.preauthTTLSeconds)",
+            vault: vault,
+            tags: tags,
+            keepOnLock: config.preauthKeepOnLock
+        )
+    }
+
+    func runPreauth(
+        scope: String = "work",
+        ttl: String? = "8h",
+        vault: String? = nil,
+        tags: String? = nil,
+        keepOnLock: Bool = true
+    ) async {
+        guard !isPreauthRunning && !isBusy else { return }
+        beginBusy()
+        defer { endBusy() }
+
+        if Self.hasNotificationBundle {
+            Task { _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) }
+        }
+
+        var args = ["preauth", "--detach", "--scope=\(scope)", "--keep-on-lock=\(keepOnLock ? "true" : "false")"]
+        if let ttl, !ttl.isEmpty {
+            args.append("--ttl=\(ttl)")
+        }
+        if let vault = vault?.trimmingCharacters(in: .whitespacesAndNewlines), !vault.isEmpty {
+            args.append("--vault=\(vault)")
+        }
+        if let tags = tags?.trimmingCharacters(in: .whitespacesAndNewlines), !tags.isEmpty {
+            args.append("--tags=\(tags)")
+        }
+
+        let res = await runCLI(args, timeoutSeconds: 8.0)
+        if res.exitCode != 0 {
+            let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            showFeedback(msg.isEmpty ? "启动预授权失败" : msg, isError: true)
+        } else {
+            wasPreauthRunning = true
+        }
+        await refresh()
+    }
+
+    func cancelPreauth() async {
+        guard !isBusy else { return }
+        beginBusy()
+        defer { endBusy() }
+        wasPreauthRunning = false
+        let res = await runCLI(["preauth", "cancel"], timeoutSeconds: 5.0)
+        await refresh()
+        if res.exitCode == 0 {
+            showFeedback("已取消预授权", isError: false)
+        } else {
+            showFeedback("取消失败：\(res.stderr)", isError: true)
+        }
+    }
+
+    func stopDaemonAndQuit() {
+        cancelExpiryNotification()
+        let sock = status?.socket.isEmpty == false ? status!.socket : defaultSocketPath
+        _ = Self.sendDirectSocketCommand(sockPath: sock, jsonLine: "{\"op\":\"shutdown\"}\n")
+        NSApplication.shared.terminate(nil)
+    }
+
+    func setLaunchAtLogin(_ enable: Bool) {
+        let legacyPlist = "\(FileManager.default.homeDirectoryForCurrentUser.path)/Library/LaunchAgents/com.xiaoquanidea.onepassword-cli-cache.app.plist"
+        try? FileManager.default.removeItem(atPath: legacyPlist)
+
+        do {
+            if enable {
+                try SMAppService.mainApp.register()
+                let st = SMAppService.mainApp.status
+                launchAtLogin = (st == .enabled)
+                if st == .requiresApproval {
+                    showFeedback("请在「系统设置 → 通用 → 登录项」中允许本应用开机自启", isError: true)
+                } else if st == .enabled {
+                    showFeedback("已开启开机自动启动（登录时静默驻留菜单栏）", isError: false)
+                } else {
+                    showFeedback("未能开启开机自启，请在系统设置中检查权限", isError: true)
+                }
+            } else {
+                try SMAppService.mainApp.unregister()
+                launchAtLogin = SMAppService.mainApp.status == .enabled
+                showFeedback("已关闭开机自动启动", isError: false)
+            }
+        } catch {
+            launchAtLogin = SMAppService.mainApp.status == .enabled
+            showFeedback("设置开机自启失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func revealConfigFile() {
+        let path = status?.configPath ?? "\(FileManager.default.homeDirectoryForCurrentUser.path)/.config/onepassword-cli-cache/config.json"
+        let fileURL = URL(fileURLWithPath: path)
+        if FileManager.default.fileExists(atPath: path) {
+            NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+        } else {
+            let dirURL = fileURL.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(dirURL)
+        }
+    }
+
+    // MARK: - Scheduled 15-Minute Expiry Notification (Works Even in Menu-Bar-Only Mode)
+
+    private func syncExpiryNotification(_ snap: SnapshotSummary?) {
+        guard Self.hasNotificationBundle else { return }
+        guard let snap, snap.active, !snap.createdAt.isEmpty else {
+            cancelExpiryNotification()
+            return
+        }
+        guard snap.createdAt != scheduledExpiryCreatedAt else { return }
+        scheduledExpiryCreatedAt = snap.createdAt
+
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: ["preauth-expiring"])
+
+        let fireIn = Double(snap.remainingSeconds) - 900.0
+        guard fireIn > 5.0 else { return }
+
+        let content = UNMutableNotificationContent()
+        content.title = "1Password CLI Cache 预授权即将到期"
+        content.body = "当前加密内存索引（\(snap.itemCount) 条）将在约 15 分钟后自动销毁；如需继续挂机运行，可打开应用一键续期。"
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: fireIn, repeats: false)
+        let req = UNNotificationRequest(identifier: "preauth-expiring", content: content, trigger: trigger)
+        center.add(req)
+    }
+
+    private func cancelExpiryNotification() {
+        scheduledExpiryCreatedAt = ""
+        guard Self.hasNotificationBundle else { return }
+        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ["preauth-expiring"])
+    }
+
+    // MARK: - Synchronous <1ms Screen Lock / Sleep / Screensaver / Fast-User-Switch Clear
+
+    private func setupSystemEventObservers() {
+        let clearDistNames: [NSNotification.Name] = [
+            NSNotification.Name("com.apple.screenIsLocked"),
+            NSNotification.Name("com.apple.screensaver.didstart"),
+        ]
+        for name in clearDistNames {
+            let obs = DistributedNotificationCenter.default().addObserver(
+                forName: name,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.clearSynchronouslyOnSystemEvent()
+                }
+            }
+            observers.append(obs)
+        }
+
+        let unlockObs = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                Task { await self.refresh() }
+            }
+        }
+        observers.append(unlockObs)
+
+        let clearWsNames: [NSNotification.Name] = [
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.sessionDidResignActiveNotification,
+        ]
+        for name in clearWsNames {
+            let obs = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: name,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.clearSynchronouslyOnSystemEvent()
+                }
+            }
+            wsObservers.append(obs)
+        }
+
+        let wakeObs = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                Task { await self.refresh() }
+            }
+        }
+        wsObservers.append(wakeObs)
+    }
+
+    private func clearSynchronouslyOnSystemEvent() {
+        let now = Date()
+        guard now.timeIntervalSince(lastSyncClearTime) > 2.0 else { return }
+        lastSyncClearTime = now
+
+        // Always send `source: "screen_lock"` so the daemon applies its authoritative
+        // `clear_on_screen_lock` and unattended `keep_on_lock` policy even if toggled via CLI.
+        let sock = status?.socket.isEmpty == false ? status!.socket : defaultSocketPath
+        _ = Self.sendDirectSocketCommand(sockPath: sock, jsonLine: "{\"op\":\"clear\",\"reason\":\"锁屏/休眠自动清空\",\"source\":\"screen_lock\"}\n")
+    }
+
+    private nonisolated static func sendDirectSocketCommand(sockPath: String, jsonLine: String) -> Bool {
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+
+        var noSigPipe: Int32 = 1
+        _ = withUnsafePointer(to: &noSigPipe) {
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, $0, socklen_t(MemoryLayout<Int32>.size))
+        }
+
+        var tv = timeval(tv_sec: 0, tv_usec: 300_000)
+        _ = withUnsafePointer(to: &tv) {
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, $0, socklen_t(MemoryLayout<timeval>.size))
+        }
+        _ = withUnsafePointer(to: &tv) {
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, $0, socklen_t(MemoryLayout<timeval>.size))
+        }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+        let bytes = Array(sockPath.utf8)
+        guard bytes.count < maxLen else { return false }
+        withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+            for (i, b) in bytes.enumerated() {
+                buf[i] = b
+            }
+            buf[bytes.count] = 0
+        }
+
+        let connRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard connRes == 0 else { return false }
+
+        let payload = Array(jsonLine.utf8)
+        var totalWritten = 0
+        while totalWritten < payload.count {
+            let n = payload.withUnsafeBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.write(fd, base.advanced(by: totalWritten), payload.count - totalWritten)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if n == 0 { return false }
+            totalWritten += n
+        }
+
+        var ackBuf = [UInt8](repeating: 0, count: 256)
+        while true {
+            let n = Darwin.read(fd, &ackBuf, ackBuf.count)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if n == 0 { return false }
+            let resp = String(decoding: ackBuf[0..<n], as: UTF8.self)
+            return resp.contains("\"ok\"")
+        }
+    }
+
+    private func showFeedback(_ message: String, isError: Bool) {
+        feedbackMessage = message
+        feedbackIsError = isError
+        feedbackClearTask?.cancel()
+        feedbackClearTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.feedbackMessage = nil
+        }
+    }
+
+    static func formatShortTTL(_ secs: Int64) -> String {
+        if secs < 60 { return "\(secs)s" }
+        if secs % 3600 == 0 { return "\(secs / 3600)h" }
+        if secs < 3600 { return "\(secs / 60)m" }
+        let h = secs / 3600
+        let m = (secs % 3600) / 60
+        return m == 0 ? "\(h)h" : "\(h)h\(m)m"
+    }
+
+    private func runCLI(_ args: [String], timeoutSeconds: Double = 6.0) async -> CommandResult {
+        let bin = cliBinaryPath
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: bin)
+                process.arguments = args
+
+                var env = ProcessInfo.processInfo.environment
+                let home = FileManager.default.homeDirectoryForCurrentUser.path
+                let extraPath = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+                if let existing = env["PATH"], !existing.isEmpty {
+                    env["PATH"] = "\(extraPath):\(existing)"
+                } else {
+                    env["PATH"] = extraPath
+                }
+                process.environment = env
+
+                let outPipe = Pipe()
+                let errPipe = Pipe()
+                process.standardOutput = outPipe
+                process.standardError = errPipe
+
+                do {
+                    try process.run()
+                } catch {
+                    continuation.resume(returning: CommandResult(exitCode: 127, stdout: "", stderr: error.localizedDescription))
+                    return
+                }
+
+                let timeoutItem = DispatchWorkItem {
+                    if process.isRunning {
+                        let pid = process.processIdentifier
+                        process.terminate()
+                        DispatchQueue.global().asyncAfter(deadline: .now() + 1.0) {
+                            if process.isRunning && pid > 0 {
+                                _ = Darwin.kill(pid, SIGKILL)
+                            }
+                        }
+                    }
+                }
+                DispatchQueue.global().asyncAfter(deadline: .now() + timeoutSeconds, execute: timeoutItem)
+
+                let outBox = LockedDataBox()
+                let errBox = LockedDataBox()
+                let group = DispatchGroup()
+
+                group.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    outBox.set(outPipe.fileHandleForReading.readDataToEndOfFile())
+                    group.leave()
+                }
+
+                group.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    errBox.set(errPipe.fileHandleForReading.readDataToEndOfFile())
+                    group.leave()
+                }
+
+                group.wait()
+                process.waitUntilExit()
+                timeoutItem.cancel()
+
+                continuation.resume(returning: CommandResult(
+                    exitCode: process.terminationStatus,
+                    stdout: String(data: outBox.get(), encoding: .utf8) ?? "",
+                    stderr: String(data: errBox.get(), encoding: .utf8) ?? ""
+                ))
+            }
+        }
+    }
+}

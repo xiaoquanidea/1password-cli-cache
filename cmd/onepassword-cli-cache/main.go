@@ -1,0 +1,1471 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/xiaoquanidea/1password-cli-cache/internal/cache"
+	"github.com/xiaoquanidea/1password-cli-cache/internal/classify"
+	"github.com/xiaoquanidea/1password-cli-cache/internal/config"
+	"github.com/xiaoquanidea/1password-cli-cache/internal/ptyrun"
+	"github.com/xiaoquanidea/1password-cli-cache/internal/realop"
+	"github.com/xiaoquanidea/1password-cli-cache/internal/vaultindex"
+	"github.com/xiaoquanidea/1password-cli-cache/internal/wrapper"
+)
+
+var version = cache.DaemonVersion
+
+type statusJSON struct {
+	Version          string                    `json:"version"`
+	DaemonVersion    string                    `json:"daemon_version"`
+	VersionMismatch  bool                      `json:"version_mismatch"`
+	Running          bool                      `json:"running"`
+	PID              int                       `json:"pid"`
+	StartedAt        string                    `json:"started_at"`
+	UptimeSecs       int64                     `json:"uptime_seconds"`
+	Entries          int                       `json:"entries"`
+	TotalBytes       int64                     `json:"total_bytes"`
+	Inflight         int                       `json:"inflight"`
+	Hits             uint64                    `json:"hits"`
+	Misses           uint64                    `json:"misses"`
+	TodayHits        uint64                    `json:"today_hits"`
+	TodayMisses      uint64                    `json:"today_misses"`
+	Socket           string                    `json:"socket"`
+	ConfigPath       string                    `json:"config_path"`
+	RealOp           string                    `json:"real_op"`
+	RealOpVersion    string                    `json:"real_op_version"`
+	KnownOpVersion   string                    `json:"known_op_version"`
+	OpVersionChanged bool                      `json:"op_version_changed"`
+	Config           config.Config               `json:"config"`
+	Snapshot         *vaultindex.SnapshotSummary `json:"snapshot,omitempty"`
+	PreauthProgress  *cache.PreauthProgress      `json:"preauth_progress,omitempty"`
+	Items            []cache.CachedItemSummary   `json:"items"`
+	Hourly           []cache.HourlyBucket      `json:"hourly"`
+	RecentEvents     []cache.ActivityEvent     `json:"recent_events"`
+}
+
+type warmupItemResult struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+	OK    bool   `json:"ok"`
+	Error string `json:"error,omitempty"`
+}
+
+type warmupRunResult struct {
+	Total     int                `json:"total"`
+	Succeeded int                `json:"succeeded"`
+	Failed    int                `json:"failed"`
+	Results   []warmupItemResult `json:"results"`
+}
+
+func main() {
+	prog := filepath.Base(os.Args[0])
+	if prog == "op" {
+		os.Exit(runOpWrapper(os.Args[1:]))
+	}
+
+	if os.Getenv("OP_CACHE_INTERNAL_MODE") == "daemon" {
+		runDaemon()
+		return
+	}
+
+	os.Exit(runCLI(os.Args[1:]))
+}
+
+func runOpWrapper(args []string) int {
+	realBin, err := realop.Find()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "onepassword-cli-cache: %v\n", err)
+		return 127
+	}
+
+	cfg := config.Load()
+	debug := strings.EqualFold(os.Getenv("OP_CACHE_DEBUG"), "1") || strings.EqualFold(os.Getenv("OP_CACHE_DEBUG"), "true")
+	return wrapper.Run(wrapper.Options{
+		RealBin: realBin,
+		Args:    args,
+		Env:     os.Environ(),
+		Stdin:   os.Stdin,
+		Stdout:  os.Stdout,
+		Stderr:  os.Stderr,
+		Client:  cache.NewClient(cache.SocketPath()),
+		Config:  &cfg,
+		UseExec: true,
+		Debug:   debug,
+	})
+}
+
+func runCLI(args []string) int {
+	if len(args) == 0 {
+		printUsage()
+		return 0
+	}
+
+	sock := cache.SocketPath()
+	client := cache.NewClient(sock)
+
+	switch args[0] {
+	case "daemon":
+		runDaemon()
+		return 0
+
+	case "start":
+		if err := client.EnsureRunning(); err != nil {
+			fmt.Fprintf(os.Stderr, "onepassword-cli-cache start failed: %v\n", err)
+			return 1
+		}
+		stats, err := client.Status()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "onepassword-cli-cache started, status error: %v\n", err)
+			return 1
+		}
+		fmt.Printf("onepassword-cli-cache daemon running (pid=%d, version=%s, ttl=%s, socket=%s)\n",
+			stats.PID, stats.DaemonVersion, time.Duration(stats.DefaultTTLSeconds)*time.Second, stats.Socket)
+		return 0
+
+	case "stop":
+		if err := client.Shutdown(); err != nil {
+			fmt.Fprintf(os.Stderr, "onepassword-cli-cache is not running (%v)\n", err)
+			return 0
+		}
+		client.WaitStopped(3 * time.Second)
+		fmt.Println("onepassword-cli-cache daemon stopped and memory shredded.")
+		return 0
+
+	case "restart":
+		_ = client.Shutdown()
+		client.WaitStopped(3 * time.Second)
+		if err := client.EnsureRunning(); err != nil {
+			fmt.Fprintf(os.Stderr, "onepassword-cli-cache restart failed: %v\n", err)
+			return 1
+		}
+		stats, err := client.Status()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "onepassword-cli-cache restarted, status error: %v\n", err)
+			return 1
+		}
+		fmt.Printf("onepassword-cli-cache daemon restarted (pid=%d, version=%s, ttl=%s, socket=%s)\n",
+			stats.PID, stats.DaemonVersion, time.Duration(stats.DefaultTTLSeconds)*time.Second, stats.Socket)
+		return 0
+
+	case "status":
+		return runStatus(client, sock, args[1:])
+
+	case "config":
+		return runConfig(client, args[1:])
+
+	case "preauth":
+		return runPreauth(client, args[1:])
+
+	case "_preauth-worker":
+		return runPreauthWorker(client, args[1:])
+
+	case "warmup":
+		return runWarmup(client, args[1:])
+
+	case "delete":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "usage: onepassword-cli-cache delete <entry-id>")
+			return 2
+		}
+		deleted, err := client.Delete(args[1])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "delete failed: %v\n", err)
+			return 1
+		}
+		if deleted {
+			fmt.Printf("Deleted cached entry %s.\n", args[1])
+		} else {
+			fmt.Printf("Entry %s not found.\n", args[1])
+		}
+		return 0
+
+	case "delete-index":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "usage: onepassword-cli-cache delete-index <item-id>")
+			return 2
+		}
+		deleted, err := client.DeleteSnapshotItem(args[1])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "delete-index failed: %v\n", err)
+			return 1
+		}
+		if deleted {
+			fmt.Printf("Removed %s from encrypted pre-auth index.\n", args[1])
+		} else {
+			fmt.Printf("Index item %s not found.\n", args[1])
+		}
+		return 0
+
+	case "doctor":
+		return runDoctor(client, sock)
+
+	case "shim":
+		return runShim(client, sock, args[1:])
+
+	case "clear":
+		reason := "手动清空缓存"
+		if len(args) >= 2 && strings.HasPrefix(args[1], "--reason=") {
+			reason = strings.TrimPrefix(args[1], "--reason=")
+		}
+		n, err := client.ClearWithReason(reason)
+		if err != nil {
+			fmt.Printf("onepassword-cli-cache is not running (nothing to clear)\n")
+			return 0
+		}
+		fmt.Printf("Cleared %d cached entr(y/ies) and rotated RAM key.\n", n)
+		return 0
+
+	case "real":
+		realBin, err := realop.Find()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		fmt.Println(realBin)
+		return 0
+
+	case "version", "-v", "--version":
+		fmt.Printf("onepassword-cli-cache %s\n", version)
+		return 0
+
+	case "help", "-h", "--help":
+		printUsage()
+		return 0
+
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", args[0])
+		printUsage()
+		return 2
+	}
+}
+
+func runStatus(client *cache.Client, sock string, args []string) int {
+	asJSON := false
+	fast := false
+	for _, a := range args {
+		switch a {
+		case "--json":
+			asJSON = true
+		case "--fast":
+			fast = true
+		}
+	}
+
+	realBin, _ := realop.Find()
+	cfg := config.Load()
+
+	var realVer string
+	if !fast && realBin != "" {
+		realVer, _ = realop.Version(realBin)
+		if cfg.KnownOpVersion == "" && realVer != "" {
+			cfg.KnownOpVersion = realVer
+			_ = config.Save(cfg)
+			_, _ = client.ReloadConfig()
+		}
+	} else {
+		realVer = cfg.KnownOpVersion
+	}
+
+	stats, err := client.Status()
+	knownVer := cfg.KnownOpVersion
+	if err == nil && stats != nil && stats.Config.KnownOpVersion != "" {
+		knownVer = stats.Config.KnownOpVersion
+	}
+	opChanged := !fast && realVer != "" && knownVer != "" && realVer != knownVer
+	running := err == nil && stats != nil
+	verMismatch := running && stats.DaemonVersion != "" && stats.DaemonVersion != version
+
+	if asJSON {
+		out := statusJSON{
+			Version:          version,
+			VersionMismatch:  verMismatch,
+			Running:          running,
+			Socket:           sock,
+			ConfigPath:       config.Path(),
+			RealOp:           realBin,
+			RealOpVersion:    realVer,
+			KnownOpVersion:   knownVer,
+			OpVersionChanged: opChanged,
+			Config:           cfg,
+			Snapshot:         &vaultindex.SnapshotSummary{Active: false},
+			PreauthProgress:  &cache.PreauthProgress{Running: false},
+			Items:            []cache.CachedItemSummary{},
+			Hourly:           []cache.HourlyBucket{},
+			RecentEvents:     []cache.ActivityEvent{},
+		}
+		if running {
+			out.DaemonVersion = stats.DaemonVersion
+			out.PID = stats.PID
+			out.StartedAt = stats.StartedAt
+			out.UptimeSecs = stats.UptimeSeconds
+			out.Entries = stats.Entries
+			out.TotalBytes = stats.TotalBytes
+			out.Inflight = stats.Inflight
+			out.Hits = stats.Hits
+			out.Misses = stats.Misses
+			out.TodayHits = stats.TodayHits
+			out.TodayMisses = stats.TodayMisses
+			out.Socket = stats.Socket
+			out.Config = stats.Config
+			if stats.Snapshot != nil {
+				out.Snapshot = stats.Snapshot
+			}
+			if stats.PreauthProgress != nil {
+				out.PreauthProgress = stats.PreauthProgress
+			}
+			if stats.Items != nil {
+				out.Items = stats.Items
+			}
+			if stats.Hourly != nil {
+				out.Hourly = stats.Hourly
+			}
+			if stats.RecentEvents != nil {
+				out.RecentEvents = stats.RecentEvents
+			}
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(out)
+		return 0
+	}
+
+	if !running {
+		fmt.Printf("Status:      stopped\n")
+		fmt.Printf("Enabled:     %v\n", cfg.Enabled)
+		fmt.Printf("TTL (get):   %s (list: %s)\n", cfg.TTL(), cfg.ListTTL())
+		fmt.Printf("Inflight:    %s\n", cfg.InflightTimeout())
+		fmt.Printf("Config:      %s\n", config.Path())
+		fmt.Printf("Socket:      %s\n", sock)
+		if realBin != "" {
+			fmt.Printf("Real op:     %s (%s)\n", realBin, realVer)
+		}
+		if opChanged {
+			fmt.Printf("Notice:      official op changed (%s -> %s); unknown flags auto-passthrough\n", knownVer, realVer)
+		}
+		return 0
+	}
+
+	fmt.Printf("Status:      running (v%s)\n", stats.DaemonVersion)
+	fmt.Printf("Enabled:     %v\n", stats.Config.Enabled)
+	fmt.Printf("PID:         %d\n", stats.PID)
+	fmt.Printf("Started:     %s (uptime %s)\n", stats.StartedAt, time.Duration(stats.UptimeSeconds)*time.Second)
+	fmt.Printf("TTL (get):   %s (list: %s)\n", time.Duration(stats.DefaultTTLSeconds)*time.Second, stats.Config.ListTTL())
+	fmt.Printf("Inflight:    %s\n", stats.Config.InflightTimeout())
+	fmt.Printf("Entries:     %d / %d (%d bytes, inflight: %d)\n", stats.Entries, stats.Config.MaxEntries, stats.TotalBytes, stats.Inflight)
+	fmt.Printf("Hits/Misses: %d / %d (today: %d / %d)\n", stats.Hits, stats.Misses, stats.TodayHits, stats.TodayMisses)
+	fmt.Printf("Lock Clear:  %v (requires menu bar App running)\n", stats.Config.ClearOnScreenLock)
+	if stats.Snapshot != nil && stats.Snapshot.Active {
+		lockMode := "锁屏清空"
+		if stats.Snapshot.KeepOnLock {
+			lockMode = "挂机模式（锁屏保留）"
+		}
+		fmt.Printf("Preauth:     active · %s · %d items (%d vaults, rem %s, %s)\n",
+			stats.Snapshot.ScopeLabel, stats.Snapshot.ItemCount, stats.Snapshot.VaultCount,
+			time.Duration(stats.Snapshot.RemainingSeconds)*time.Second, lockMode)
+	}
+	fmt.Printf("Config:      %s\n", config.Path())
+	fmt.Printf("Socket:      %s\n", stats.Socket)
+	if realBin != "" {
+		fmt.Printf("Real op:     %s (%s)\n", realBin, realVer)
+	}
+	if verMismatch {
+		fmt.Printf("Warning:     daemon v%s != CLI v%s; run 'onepassword-cli-cache restart'\n", stats.DaemonVersion, version)
+	}
+	if opChanged {
+		fmt.Printf("Notice:      official op changed (%s -> %s); run 'onepassword-cli-cache config ack-op-version' to dismiss\n", knownVer, realVer)
+	}
+	return 0
+}
+
+func runPreauth(client *cache.Client, args []string) int {
+	if len(args) > 0 && args[0] == "cancel" {
+		if err := client.CancelPreauth(); err != nil {
+			fmt.Fprintf(os.Stderr, "取消预授权失败：%v\n", err)
+			return 1
+		}
+		fmt.Println("已取消预授权")
+		return 0
+	}
+
+	// If --detach is passed (used by the macOS GUI App), delegate execution to the
+	// background daemon (PPID=1, clean env) so 1Password Desktop App's ancestor
+	// validation never blocks GUI-spawned `op` calls.
+	for _, a := range args {
+		if a == "--detach" || a == "-detach" {
+			cfg := config.Load()
+			fs := flag.NewFlagSet("preauth", flag.ContinueOnError)
+			scope := fs.String("scope", cfg.PreauthScope, "")
+			ttlRaw := fs.String("ttl", "", "")
+			vaultFilter := fs.String("vault", "", "")
+			tagsRaw := fs.String("tags", "", "")
+			keepOnLock := fs.Bool("keep-on-lock", cfg.PreauthKeepOnLock, "")
+			concurrency := fs.Int("concurrency", 0, "")
+			_ = fs.Bool("detach", true, "")
+			_ = fs.Bool("json", false, "")
+			if err := fs.Parse(args); err != nil {
+				return 2
+			}
+			if err := client.EnsureRunning(); err != nil {
+				fmt.Fprintf(os.Stderr, "启动后台守护进程失败：%v\n", err)
+				return 1
+			}
+			keepVal := *keepOnLock
+			ttlArg := strings.TrimSpace(*ttlRaw)
+			if ttlArg == "" {
+				ttlArg = fmt.Sprintf("%d", cfg.PreauthTTLSeconds)
+			}
+			if err := client.StartPreauth(cache.PreauthRequest{
+				Scope:       *scope,
+				TTL:         ttlArg,
+				Vault:       *vaultFilter,
+				Tags:        *tagsRaw,
+				KeepOnLock:  &keepVal,
+				Concurrency: *concurrency,
+			}); err != nil {
+				fmt.Fprintf(os.Stderr, "%v\n", err)
+				return 1
+			}
+			return 0
+		}
+	}
+
+	self, err := os.Executable()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "cannot determine self binary: %v\n", err)
+		return 1
+	}
+	if resolved, rerr := filepath.EvalSymlinks(self); rerr == nil {
+		self = resolved
+	}
+
+	workerArgs := append([]string{"_preauth-worker"}, args...)
+	env := append(os.Environ(), "OP_CACHE_ACTIVE=1")
+	outBytes, ptyLog, runErr := ptyrun.RunCommandInSharedPTY(self, workerArgs, env)
+	if len(outBytes) > 0 {
+		_, _ = os.Stdout.Write(outBytes)
+	}
+	if runErr != nil {
+		msg := strings.TrimSpace(strings.ReplaceAll(ptyLog, "\r", ""))
+		if msg != "" {
+			fmt.Fprintln(os.Stderr, msg)
+		} else {
+			fmt.Fprintf(os.Stderr, "预授权未完成：%v\n", runErr)
+		}
+		return 1
+	}
+	return 0
+}
+
+func runPreauthWorker(client *cache.Client, args []string) int {
+	cfg := config.Load()
+	fs := flag.NewFlagSet("preauth", flag.ContinueOnError)
+	scope := fs.String("scope", cfg.PreauthScope, "preset scope: work, dev, or all (always excludes bank/card/ID)")
+	ttlRaw := fs.String("ttl", "", "duration e.g. 4h, 8h, 12h (defaults to config preauth_ttl_seconds)")
+	vaultFilter := fs.String("vault", "", "optional vault name or ID filter")
+	tagsRaw := fs.String("tags", "", "optional comma-separated tags filter")
+	keepOnLock := fs.Bool("keep-on-lock", cfg.PreauthKeepOnLock, "keep encrypted RAM snapshot across Mac screen-lock until expiry")
+	concurrency := fs.Int("concurrency", 6, "parallel op item get workers inside shared PTY (1-12)")
+	asJSON := fs.Bool("json", false, "output JSON summary")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	if !cfg.Enabled {
+		fmt.Fprintln(os.Stderr, "缓存当前已暂停，请先启用缓存后再执行一键预授权")
+		return 1
+	}
+
+	ttlSecs := cfg.PreauthTTLSeconds
+	if strings.TrimSpace(*ttlRaw) != "" {
+		parsed, err := config.ParseDurationSeconds(*ttlRaw)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "invalid --ttl: %v\n", err)
+			return 2
+		}
+		if parsed > config.MaxTTLSeconds {
+			parsed = config.MaxTTLSeconds
+		}
+		ttlSecs = parsed
+	}
+
+	workers := *concurrency
+	if workers < 1 {
+		workers = 1
+	} else if workers > 12 {
+		workers = 12
+	}
+
+	realBin, err := realop.Find()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "找不到官方 op 命令：%v\n", err)
+		return 1
+	}
+	if err := client.EnsureRunning(); err != nil {
+		fmt.Fprintf(os.Stderr, "启动后台守护进程失败：%v\n", err)
+		return 1
+	}
+
+	categories := vaultindex.PresetCategories(*scope)
+	var tagsFilter []string
+	for _, t := range strings.Split(*tagsRaw, ",") {
+		if t = strings.TrimSpace(t); t != "" {
+			tagsFilter = append(tagsFilter, t)
+		}
+	}
+
+	scopeLabel := vaultindex.ScopeDisplayName(*scope)
+	if vf := strings.TrimSpace(*vaultFilter); vf != "" {
+		scopeLabel += " · 库:" + vf
+	}
+	if len(tagsFilter) > 0 {
+		scopeLabel += " · 标签:" + strings.Join(tagsFilter, ",")
+	}
+
+	defer client.ReportPreauthProgress(cache.PreauthProgress{Running: false})
+	client.ReportPreauthProgress(cache.PreauthProgress{
+		Running: true,
+		Phase:   "waiting_auth",
+		Scope:   scopeLabel,
+	})
+
+	opEnv := append(os.Environ(), "OP_CACHE_ACTIVE=1")
+
+	// Helper: run official `op` with bounded timeout inheriting our controlling PTY
+	// while capturing clean stdout directly into an isolated RAM buffer.
+	runRealOp := func(timeout time.Duration, opArgs ...string) ([]byte, string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		var outBuf bytes.Buffer
+		var errBuf bytes.Buffer
+		cmd := exec.CommandContext(ctx, realBin, opArgs...)
+		cmd.Env = opEnv
+		cmd.Stdin = os.Stdin
+		cmd.Stdout = &outBuf
+		cmd.Stderr = &errBuf
+		err := cmd.Run()
+		if ctx.Err() == context.DeadlineExceeded {
+			return outBuf.Bytes(), "等待 1Password 授权或响应超时", ctx.Err()
+		}
+		return outBuf.Bytes(), strings.TrimSpace(errBuf.String()), err
+	}
+
+	// Step 1: Unlock PTY session once via `op vault list --format json` (up to 120s for human Touch ID).
+	vaultsRaw, errText, err := runRealOp(120*time.Second, "vault", "list", "--format", "json")
+	if err != nil {
+		if errText != "" {
+			fmt.Fprintf(os.Stderr, "预授权未完成：%s\n", errText)
+		} else {
+			fmt.Fprintf(os.Stderr, "预授权未完成：%v\n", err)
+		}
+		return 1
+	}
+
+	// Best-effort: also warm `op whoami` and `op account list` in the same unlocked PTY
+	// (0 extra Touch ID, ~0.2s) so agents checking login status never stall.
+	var whoamiRaw, accountsRaw []byte
+	if wOut, _, wErr := runRealOp(15*time.Second, "whoami", "--format", "json"); wErr == nil {
+		whoamiRaw = bytes.TrimSpace(wOut)
+	}
+	if aOut, _, aErr := runRealOp(15*time.Second, "account", "list", "--format", "json"); aErr == nil {
+		accountsRaw = bytes.TrimSpace(aOut)
+	}
+
+	client.ReportPreauthProgress(cache.PreauthProgress{
+		Running: true,
+		Phase:   "fetching",
+		Scope:   scopeLabel,
+		Loaded:  0,
+		Total:   0,
+	})
+
+	// Step 2: Fetch non-sensitive item list for the allowed categories.
+	listArgs := []string{"item", "list", "--format", "json", "--categories", strings.Join(categories, ",")}
+	if vf := strings.TrimSpace(*vaultFilter); vf != "" {
+		listArgs = append(listArgs, "--vault", vf)
+	}
+	if len(tagsFilter) > 0 {
+		listArgs = append(listArgs, "--tags", strings.Join(tagsFilter, ","))
+	}
+	itemsRaw, errText, err := runRealOp(60*time.Second, listArgs...)
+	if err != nil {
+		if errText != "" {
+			fmt.Fprintf(os.Stderr, "获取条目清单失败：%s\n", errText)
+		} else {
+			fmt.Fprintf(os.Stderr, "获取条目清单失败：%v\n", err)
+		}
+		return 1
+	}
+
+	summaries, err := vaultindex.ParseItemSummaries(itemsRaw)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "解析条目列表失败：%v\n", err)
+		return 1
+	}
+
+	total := len(summaries)
+	client.ReportPreauthProgress(cache.PreauthProgress{
+		Running: true,
+		Phase:   "fetching",
+		Scope:   scopeLabel,
+		Loaded:  0,
+		Total:   total,
+	})
+
+	// Step 3: Fetch full JSON for all items concurrently inside our shared PTY session.
+	fullMap := make(map[string][]byte, total)
+	defer func() {
+		for k, b := range fullMap {
+			for i := range b {
+				b[i] = 0
+			}
+			delete(fullMap, k)
+		}
+	}()
+
+	var failedCount atomic.Int64
+	var lastFetchErrMu sync.Mutex
+	var lastFetchErr string
+
+	if total > 0 {
+		var mapMu sync.Mutex
+		var loadedCount atomic.Int64
+		var lastReportMu sync.Mutex
+		lastReportAt := time.Now()
+
+		reportProgress := func(force bool) {
+			cur := int(loadedCount.Load())
+			lastReportMu.Lock()
+			if !force && time.Since(lastReportAt) < 250*time.Millisecond {
+				lastReportMu.Unlock()
+				return
+			}
+			lastReportAt = time.Now()
+			lastReportMu.Unlock()
+			client.ReportPreauthProgress(cache.PreauthProgress{
+				Running: true,
+				Phase:   "fetching",
+				Scope:   scopeLabel,
+				Loaded:  cur,
+				Total:   total,
+			})
+		}
+
+		jobs := make(chan vaultindex.ItemMeta, total)
+		for _, it := range summaries {
+			jobs <- it
+		}
+		close(jobs)
+
+		var wg sync.WaitGroup
+		wCount := workers
+		if wCount > total {
+			wCount = total
+		}
+		for i := 0; i < wCount; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for it := range jobs {
+					getArgs := []string{"item", "get", it.ID, "--format", "json"}
+					if it.VaultID != "" {
+						getArgs = append(getArgs, "--vault", it.VaultID)
+					}
+					rawItem, errOut, gerr := runRealOp(30*time.Second, getArgs...)
+					if gerr != nil || len(bytes.TrimSpace(rawItem)) == 0 {
+						// One brief retry for transient hiccups.
+						time.Sleep(350 * time.Millisecond)
+						rawItem, errOut, gerr = runRealOp(30*time.Second, getArgs...)
+					}
+					if gerr == nil && len(bytes.TrimSpace(rawItem)) > 0 {
+						parsed, perr := vaultindex.ParseItemStream(rawItem)
+						for idx := range rawItem {
+							rawItem[idx] = 0
+						}
+						if perr == nil && len(parsed) > 0 {
+							mapMu.Lock()
+							for id, sanitized := range parsed {
+								fullMap[id] = sanitized
+							}
+							mapMu.Unlock()
+						} else {
+							failedCount.Add(1)
+							if perr != nil {
+								lastFetchErrMu.Lock()
+								lastFetchErr = perr.Error()
+								lastFetchErrMu.Unlock()
+							}
+						}
+					} else {
+						for idx := range rawItem {
+							rawItem[idx] = 0
+						}
+						failedCount.Add(1)
+						lastFetchErrMu.Lock()
+						if errOut != "" {
+							lastFetchErr = errOut
+						} else if gerr != nil {
+							lastFetchErr = gerr.Error()
+						}
+						lastFetchErrMu.Unlock()
+					}
+					loadedCount.Add(1)
+					reportProgress(false)
+				}
+			}()
+		}
+		wg.Wait()
+		reportProgress(true)
+	}
+
+	if total > 0 && len(fullMap) == 0 {
+		msg := "所有条目拉取失败，未写入缓存索引"
+		if lastFetchErr != "" {
+			msg += "：" + lastFetchErr
+		}
+		fmt.Fprintln(os.Stderr, msg)
+		return 1
+	}
+
+	client.ReportPreauthProgress(cache.PreauthProgress{
+		Running: true,
+		Phase:   "saving",
+		Scope:   scopeLabel,
+		Loaded:  len(fullMap),
+		Total:   total,
+	})
+
+	callerHint := "终端 · 预授权"
+	if os.Getenv("OP_PREAUTH_SOURCE") == "app" {
+		callerHint = "本应用 · 预授权"
+	}
+
+	payload := &vaultindex.SnapshotPayload{
+		Scope:         strings.ToLower(strings.TrimSpace(*scope)),
+		ScopeLabel:    scopeLabel,
+		CallerHint:    callerHint,
+		Categories:    categories,
+		VaultFilter:   strings.TrimSpace(*vaultFilter),
+		TagsFilter:    tagsFilter,
+		AccountScope:  vaultindex.AccountScopeKey(nil, os.Environ()),
+		TTLSeconds:    ttlSecs,
+		KeepOnLock:    *keepOnLock,
+		Incomplete:    failedCount.Load() > 0,
+		VaultsRaw:     append([]byte(nil), bytes.TrimSpace(vaultsRaw)...),
+		WhoamiRaw:     append([]byte(nil), whoamiRaw...),
+		AccountsRaw:   append([]byte(nil), accountsRaw...),
+		ItemSummaries: summaries,
+		ItemFullJSONs: fullMap,
+	}
+
+	summary, err := client.PutSnapshot(payload)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "写入加密内存索引失败：%v\n", err)
+		return 1
+	}
+
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(summary)
+		return 0
+	}
+
+	fmt.Printf("一键预授权完成：%s\n", summary.ScopeLabel)
+	fmt.Printf("  已装入加密内存：%d 条（%d 个保险库，%d 字节）\n", summary.ItemCount, summary.VaultCount, summary.TotalBytes)
+	fmt.Printf("  有效期：%s，锁屏保留（挂机模式）：%v\n", time.Duration(summary.TTLSeconds)*time.Second, summary.KeepOnLock)
+	return 0
+}
+
+func runWarmup(client *cache.Client, args []string) int {
+	sub := "run"
+	rest := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub = args[0]
+		rest = args[1:]
+	}
+
+	switch sub {
+	case "list":
+		cfg := config.Load()
+		asJSON := len(rest) > 0 && rest[0] == "--json"
+		if asJSON {
+			items := cfg.WarmupItems
+			if items == nil {
+				items = []config.WarmupItem{}
+			}
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(items)
+			return 0
+		}
+		if len(cfg.WarmupItems) == 0 {
+			fmt.Println("No warmup items configured.")
+			return 0
+		}
+		for _, it := range cfg.WarmupItems {
+			state := "on"
+			if !it.Enabled {
+				state = "off"
+			}
+			fmt.Printf("[%s] %s  %-18s  op %s\n", state, it.ID, it.Label, strings.Join(it.Args, " "))
+		}
+		return 0
+
+	case "add":
+		fs := flag.NewFlagSet("warmup add", flag.ContinueOnError)
+		label := fs.String("label", "", "display label for this warmup item")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		opArgs := fs.Args()
+		if len(opArgs) > 0 && opArgs[0] == "op" {
+			opArgs = opArgs[1:]
+		}
+		if len(opArgs) == 0 {
+			fmt.Fprintln(os.Stderr, "usage: onepassword-cli-cache warmup add --label <name> -- <op args...>")
+			return 2
+		}
+		dec := classify.Analyze(opArgs, nil)
+		if dec.Action != classify.ActionCacheable {
+			fmt.Fprintf(os.Stderr, "warmup only accepts cacheable read-only commands (got %s for %q)\n", dec.Action.String(), strings.Join(opArgs, " "))
+			return 2
+		}
+		lbl := strings.TrimSpace(*label)
+		if lbl == "" {
+			if dec.TargetHint != "" {
+				lbl = dec.TargetHint
+			} else {
+				lbl = dec.Summary
+			}
+		}
+
+		cfg := config.Load()
+		item := config.WarmupItem{
+			ID:      shortRandomID(),
+			Label:   lbl,
+			Args:    opArgs,
+			Enabled: true,
+		}
+		cfg.WarmupItems = append(cfg.WarmupItems, item)
+		if err := config.Save(cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "save config failed: %v\n", err)
+			return 1
+		}
+		_, _ = client.ReloadConfig()
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(item)
+		return 0
+
+	case "remove", "rm", "delete":
+		if len(rest) < 1 {
+			fmt.Fprintln(os.Stderr, "usage: onepassword-cli-cache warmup remove <id>")
+			return 2
+		}
+		id := rest[0]
+		cfg := config.Load()
+		next := make([]config.WarmupItem, 0, len(cfg.WarmupItems))
+		found := false
+		for _, it := range cfg.WarmupItems {
+			if it.ID == id {
+				found = true
+				continue
+			}
+			next = append(next, it)
+		}
+		if !found {
+			fmt.Fprintf(os.Stderr, "warmup item %q not found\n", id)
+			return 1
+		}
+		cfg.WarmupItems = next
+		if err := config.Save(cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "save config failed: %v\n", err)
+			return 1
+		}
+		_, _ = client.ReloadConfig()
+		fmt.Printf("Removed warmup item %s\n", id)
+		return 0
+
+	case "toggle":
+		if len(rest) < 2 {
+			fmt.Fprintln(os.Stderr, "usage: onepassword-cli-cache warmup toggle <id> <true|false>")
+			return 2
+		}
+		id := rest[0]
+		val, err := strconv.ParseBool(rest[1])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "invalid boolean %q\n", rest[1])
+			return 2
+		}
+		cfg := config.Load()
+		found := false
+		for i := range cfg.WarmupItems {
+			if cfg.WarmupItems[i].ID == id {
+				cfg.WarmupItems[i].Enabled = val
+				found = true
+				break
+			}
+		}
+		if !found {
+			fmt.Fprintf(os.Stderr, "warmup item %q not found\n", id)
+			return 1
+		}
+		if err := config.Save(cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "save config failed: %v\n", err)
+			return 1
+		}
+		_, _ = client.ReloadConfig()
+		fmt.Printf("Updated warmup item %s enabled=%v\n", id, val)
+		return 0
+
+	case "run":
+		fs := flag.NewFlagSet("warmup run", flag.ContinueOnError)
+		asJSON := fs.Bool("json", false, "output JSON summary")
+		ttlOverride := fs.String("ttl", "", "optional TTL override for this warmup batch")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		return executeWarmupBatch(client, *asJSON, *ttlOverride)
+
+	default:
+		fmt.Fprintf(os.Stderr, "unknown warmup subcommand: %s\n", sub)
+		return 2
+	}
+}
+
+// executeWarmupBatch runs all enabled warmup items sequentially inside a SINGLE shared PTY
+// (via macOS `/usr/bin/script -q /dev/null`) so 1Password CLI shares one controlling TTY session
+// and prompts Touch ID only once for the whole batch.
+func executeWarmupBatch(client *cache.Client, asJSON bool, ttlOverride string) int {
+	cfg := config.Load()
+	if !cfg.Enabled {
+		fmt.Fprintln(os.Stderr, "cache is currently disabled; enable it before running warmup")
+		return 1
+	}
+
+	var active []config.WarmupItem
+	for _, it := range cfg.WarmupItems {
+		if it.Enabled && len(it.Args) > 0 {
+			active = append(active, it)
+		}
+	}
+
+	res := warmupRunResult{
+		Total:   len(active),
+		Results: make([]warmupItemResult, 0, len(active)),
+	}
+	if len(active) == 0 {
+		if asJSON {
+			_ = json.NewEncoder(os.Stdout).Encode(res)
+		} else {
+			fmt.Println("No enabled warmup items configured.")
+		}
+		return 0
+	}
+
+	if err := client.EnsureRunning(); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to start daemon: %v\n", err)
+		return 1
+	}
+
+	// Locate the wrapper `op` binary adjacent to ourselves.
+	self, _ := os.Executable()
+	if resolved, err := filepath.EvalSymlinks(self); err == nil {
+		self = resolved
+	}
+	opWrapper := filepath.Join(filepath.Dir(self), "op")
+	if _, err := os.Stat(opWrapper); err != nil {
+		opWrapper = "op"
+	}
+
+	// Build a single shell script executed inside one shared PTY (`/usr/bin/script -q /dev/null`).
+	// Secret stdout is discarded to /dev/null; only structured per-item exit markers are printed.
+	var sb strings.Builder
+	for _, it := range active {
+		sb.WriteString(shellQuote(opWrapper))
+		for _, a := range it.Args {
+			sb.WriteByte(' ')
+			sb.WriteString(shellQuote(a))
+		}
+		sb.WriteString(" >/dev/null 2>&1\n")
+		sb.WriteString(fmt.Sprintf("printf 'WARMUP_RESULT:%s:%%d\\n' $?\n", it.ID))
+	}
+
+	env := os.Environ()
+	if strings.TrimSpace(ttlOverride) != "" {
+		env = append(env, "OP_CACHE_TTL="+strings.TrimSpace(ttlOverride))
+	}
+
+	rawOut, _ := ptyrun.RunInSharedPTY(sb.String(), env)
+
+	exitMap := make(map[string]int, len(active))
+	for _, line := range strings.Split(strings.ReplaceAll(rawOut, "\r", ""), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "WARMUP_RESULT:") {
+			continue
+		}
+		parts := strings.Split(line, ":")
+		if len(parts) == 3 {
+			if code, err := strconv.Atoi(parts[2]); err == nil {
+				exitMap[parts[1]] = code
+			}
+		}
+	}
+
+	for _, it := range active {
+		code, ok := exitMap[it.ID]
+		if ok && code == 0 {
+			res.Succeeded++
+			res.Results = append(res.Results, warmupItemResult{ID: it.ID, Label: it.Label, OK: true})
+		} else {
+			res.Failed++
+			errMsg := "未返回执行结果"
+			if ok {
+				errMsg = fmt.Sprintf("退出码 %d", code)
+			}
+			res.Results = append(res.Results, warmupItemResult{ID: it.ID, Label: it.Label, OK: false, Error: errMsg})
+		}
+	}
+
+	if asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(res)
+	} else {
+		fmt.Printf("Warmup complete: %d/%d succeeded\n", res.Succeeded, res.Total)
+		for _, r := range res.Results {
+			if r.OK {
+				fmt.Printf("  [OK]   %s\n", r.Label)
+			} else {
+				fmt.Printf("  [FAIL] %s (%s)\n", r.Label, r.Error)
+			}
+		}
+	}
+	if res.Failed > 0 {
+		return 1
+	}
+	return 0
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func shortRandomID() string {
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	return "w-" + hex.EncodeToString(b[:])
+}
+
+func runConfig(client *cache.Client, args []string) int {
+	if len(args) == 0 || args[0] == "show" {
+		asJSON := false
+		for _, a := range args {
+			if a == "--json" {
+				asJSON = true
+			}
+		}
+		cfg := config.Load()
+		if asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(cfg)
+			return 0
+		}
+		fmt.Printf("Config path:      %s\n", config.Path())
+		fmt.Printf("enabled:          %v\n", cfg.Enabled)
+		fmt.Printf("ttl:              %s (%ds)\n", cfg.TTL(), cfg.TTLSeconds)
+		fmt.Printf("list_ttl:         %s (%ds)\n", cfg.ListTTL(), cfg.ListTTLSeconds)
+		fmt.Printf("inflight_timeout: %s (%ds)\n", cfg.InflightTimeout(), cfg.InflightTimeoutSeconds)
+		fmt.Printf("max_entries:      %d\n", cfg.MaxEntries)
+		fmt.Printf("max_entry_bytes:  %d\n", cfg.MaxEntryBytes)
+		fmt.Printf("max_total_bytes:  %d\n", cfg.MaxTotalBytes)
+		fmt.Printf("clear_on_lock:    %v\n", cfg.ClearOnScreenLock)
+		fmt.Printf("preauth_scope:    %s\n", cfg.PreauthScope)
+		fmt.Printf("preauth_ttl:      %s (%ds)\n", time.Duration(cfg.PreauthTTLSeconds)*time.Second, cfg.PreauthTTLSeconds)
+		fmt.Printf("preauth_keep_lock:%v\n", cfg.PreauthKeepOnLock)
+		fmt.Printf("known_op_version: %s\n", cfg.KnownOpVersion)
+		fmt.Printf("warmup_items:     %d\n", len(cfg.WarmupItems))
+		return 0
+	}
+
+	if args[0] == "path" {
+		fmt.Println(config.Path())
+		return 0
+	}
+
+	if args[0] == "reset" {
+		old := config.Load()
+		cfg := config.Default()
+		cfg.WarmupItems = old.WarmupItems // preserve user's warmup list on parameter reset
+		if realBin, err := realop.Find(); err == nil {
+			if realVer, err := realop.Version(realBin); err == nil {
+				cfg.KnownOpVersion = realVer
+			}
+		}
+		if err := config.Save(cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "config reset failed: %v\n", err)
+			return 1
+		}
+		_, _ = client.ReloadConfig()
+		fmt.Printf("Reset config to defaults at %s\n", config.Path())
+		return 0
+	}
+
+	if args[0] == "ack-op-version" {
+		realBin, err := realop.Find()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ack-op-version failed: %v\n", err)
+			return 1
+		}
+		realVer, err := realop.Version(realBin)
+		if err != nil || realVer == "" {
+			fmt.Fprintf(os.Stderr, "failed to query official op version: %v\n", err)
+			return 1
+		}
+		cfg := config.Load()
+		cfg.KnownOpVersion = realVer
+		if err := config.Save(cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "save config failed: %v\n", err)
+			return 1
+		}
+		_, _ = client.ReloadConfig()
+		fmt.Printf("Acknowledged official op version %s\n", realVer)
+		return 0
+	}
+
+	if args[0] == "set" {
+		fs := flag.NewFlagSet("config set", flag.ContinueOnError)
+		enabledStr := fs.String("enabled", "", "enable or disable caching (true/false)")
+		ttlStr := fs.String("ttl", "", "get/read cache TTL (e.g. 4h, 30m, or seconds)")
+		listTTLStr := fs.String("list-ttl", "", "list/whoami cache TTL (e.g. 60s, 2m, or seconds)")
+		inflightStr := fs.String("inflight", "", "single-flight wait timeout (e.g. 180s, 3m, or seconds)")
+		maxEntries := fs.Int("max-entries", -1, "maximum cached entries (16..4096)")
+		maxEntryBytes := fs.Int("max-entry-bytes", -1, "maximum entry size in bytes")
+		clearOnLockStr := fs.String("clear-on-lock", "", "clear cache on macOS screen lock/sleep (true/false)")
+		preauthScopeStr := fs.String("preauth-scope", "", "default preauth scope (work/dev/all)")
+		preauthTTLStr := fs.String("preauth-ttl", "", "default preauth duration (e.g. 4h, 8h, 12h)")
+		preauthKeepStr := fs.String("preauth-keep-on-lock", "", "default preauth keep-on-lock (true/false)")
+
+		if err := fs.Parse(args[1:]); err != nil {
+			return 2
+		}
+
+		cfg := config.Load()
+		justDisabled := false
+		if *enabledStr != "" {
+			v, err := strconv.ParseBool(*enabledStr)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "invalid --enabled value %q: %v\n", *enabledStr, err)
+				return 2
+			}
+			if cfg.Enabled && !v {
+				justDisabled = true
+			}
+			cfg.Enabled = v
+		}
+		if *ttlStr != "" {
+			secs, err := config.ParseDurationSeconds(*ttlStr)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "invalid --ttl: %v\n", err)
+				return 2
+			}
+			cfg.TTLSeconds = secs
+		}
+		if *listTTLStr != "" {
+			secs, err := config.ParseDurationSeconds(*listTTLStr)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "invalid --list-ttl: %v\n", err)
+				return 2
+			}
+			cfg.ListTTLSeconds = secs
+		}
+		if *inflightStr != "" {
+			secs, err := config.ParseDurationSeconds(*inflightStr)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "invalid --inflight: %v\n", err)
+				return 2
+			}
+			cfg.InflightTimeoutSeconds = secs
+		}
+		if *maxEntries >= 0 {
+			cfg.MaxEntries = *maxEntries
+		}
+		if *maxEntryBytes >= 0 {
+			cfg.MaxEntryBytes = *maxEntryBytes
+		}
+		if *clearOnLockStr != "" {
+			v, err := strconv.ParseBool(*clearOnLockStr)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "invalid --clear-on-lock value %q: %v\n", *clearOnLockStr, err)
+				return 2
+			}
+			cfg.ClearOnScreenLock = v
+		}
+		if *preauthScopeStr != "" {
+			s := strings.ToLower(strings.TrimSpace(*preauthScopeStr))
+			if s != "work" && s != "dev" && s != "all" {
+				fmt.Fprintf(os.Stderr, "invalid --preauth-scope %q (use work, dev, or all)\n", *preauthScopeStr)
+				return 2
+			}
+			cfg.PreauthScope = s
+		}
+		if *preauthTTLStr != "" {
+			secs, err := config.ParseDurationSeconds(*preauthTTLStr)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "invalid --preauth-ttl: %v\n", err)
+				return 2
+			}
+			cfg.PreauthTTLSeconds = secs
+		}
+		if *preauthKeepStr != "" {
+			v, err := strconv.ParseBool(*preauthKeepStr)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "invalid --preauth-keep-on-lock %q: %v\n", *preauthKeepStr, err)
+				return 2
+			}
+			cfg.PreauthKeepOnLock = v
+		}
+
+		if err := config.Save(cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "save config failed: %v\n", err)
+			return 1
+		}
+		if justDisabled {
+			_, _ = client.ClearWithReason("暂停缓存自动清空")
+		}
+		_, _ = client.ReloadConfig()
+
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(cfg)
+		return 0
+	}
+
+	fmt.Fprintf(os.Stderr, "unknown config subcommand: %s\n", args[0])
+	return 2
+}
+
+func runDoctor(client *cache.Client, sock string) int {
+	fmt.Printf("onepassword-cli-cache doctor (v%s)\n", version)
+	fmt.Println("----------------------------------------")
+
+	opInPath, err := exec.LookPath("op")
+	if err != nil {
+		fmt.Printf("[FAIL] 'op' not found in PATH: %v\n", err)
+	} else {
+		self, _ := os.Executable()
+		selfReal := realop.ResolvedPath(self)
+		opReal := realop.ResolvedPath(opInPath)
+		if selfReal != "" && opReal == selfReal {
+			fmt.Printf("[OK]   PATH resolves 'op' -> %s (wrapper active)\n", opInPath)
+		} else {
+			fmt.Printf("[WARN] PATH resolves 'op' -> %s (NOT wrapper! Ensure ~/.local/bin precedes /opt/homebrew/bin)\n", opInPath)
+		}
+	}
+
+	realBin, err := realop.Find()
+	if err != nil {
+		fmt.Printf("[FAIL] Official op not found: %v\n", err)
+	} else {
+		realVer, _ := realop.Version(realBin)
+		fmt.Printf("[OK]   Official op -> %s (resolved: %s, version: %s)\n", realBin, realop.ResolvedPath(realBin), realVer)
+	}
+
+	fmt.Printf("[INFO] Socket path (%d bytes): %s\n", len(sock), sock)
+	if len(sock) >= 100 {
+		fmt.Printf("[WARN] Socket path is close to macOS 104-byte sun_path limit!\n")
+	}
+	if stats, err := client.Status(); err != nil {
+		fmt.Printf("[INFO] Daemon: stopped (will auto-start lazily on first cached read)\n")
+	} else {
+		if stats.DaemonVersion != version {
+			fmt.Printf("[WARN] Daemon running v%s != CLI v%s (run 'onepassword-cli-cache restart')\n", stats.DaemonVersion, version)
+		} else {
+			fmt.Printf("[OK]   Daemon running v%s (pid=%d, entries=%d/%d, bytes=%d)\n",
+				stats.DaemonVersion, stats.PID, stats.Entries, stats.Config.MaxEntries, stats.TotalBytes)
+		}
+	}
+
+	appPath := "/Applications/1Password CLI Cache.app"
+	if _, err := os.Stat(appPath); err == nil {
+		out, _ := exec.Command("pgrep", "-x", "OnePasswordCLICache").Output()
+		if len(strings.TrimSpace(string(out))) > 0 {
+			fmt.Printf("[OK]   macOS App installed & running (screen-lock auto-clear active)\n")
+		} else {
+			fmt.Printf("[WARN] macOS App installed at %s but NOT running (screen-lock auto-clear inactive)\n", appPath)
+		}
+	} else {
+		fmt.Printf("[INFO] macOS App not installed at %s\n", appPath)
+	}
+
+	fmt.Println("[NOTE] Passthrough commands (not cached): op run, op inject, op document get, op plugin run, --otp")
+	fmt.Println("[NOTE] GUI apps or non-login shells that skip ~/.zshrc may bypass ~/.local/bin/op unless PATH is exported in ~/.zshenv")
+	return 0
+}
+
+func runShim(client *cache.Client, sock string, args []string) int {
+	sub := "status"
+	if len(args) > 0 {
+		sub = args[0]
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		fmt.Fprintf(os.Stderr, "cannot resolve home directory: %v\n", err)
+		return 1
+	}
+	shimDir := filepath.Join(home, ".local", "bin")
+	shimPath := filepath.Join(shimDir, "op")
+
+	switch sub {
+	case "install":
+		target := resolveStableSelfPath(home)
+		if err := os.MkdirAll(shimDir, 0o755); err != nil {
+			fmt.Fprintf(os.Stderr, "failed to create %s: %v\n", shimDir, err)
+			return 1
+		}
+		if fi, err := os.Lstat(shimPath); err == nil {
+			if fi.Mode()&os.ModeSymlink == 0 {
+				fmt.Fprintf(os.Stderr, "refusing to overwrite non-symlink file at %s\n", shimPath)
+				return 1
+			}
+			_ = os.Remove(shimPath)
+		}
+		if err := os.Symlink(target, shimPath); err != nil {
+			fmt.Fprintf(os.Stderr, "failed to create symlink %s -> %s: %v\n", shimPath, target, err)
+			return 1
+		}
+		fmt.Printf("Installed transparent op shim: %s -> %s\n", shimPath, target)
+
+		// If daemon is already running an older version, restart cleanly so version matches.
+		if st, err := client.Status(); err == nil && st.DaemonVersion != version {
+			_ = client.Shutdown()
+			client.WaitStopped(3 * time.Second)
+			_ = client.EnsureRunning()
+		}
+
+		// Verify PATH precedence.
+		resolvedOp, _ := exec.LookPath("op")
+		if resolvedOp != shimPath {
+			fmt.Printf("\n[NOTE] Your PATH currently resolves 'op' to %q instead of %s.\n", resolvedOp, shimPath)
+			fmt.Println("Add ~/.local/bin before Homebrew in your shell profile (~/.zshrc):")
+			fmt.Println(`  echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc`)
+		} else {
+			fmt.Println("[OK]   PATH resolves 'op' to the cache shim.")
+		}
+		return 0
+
+	case "uninstall":
+		_ = client.Shutdown()
+		fi, err := os.Lstat(shimPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				fmt.Printf("No shim found at %s.\n", shimPath)
+				return 0
+			}
+			fmt.Fprintf(os.Stderr, "lstat %s: %v\n", shimPath, err)
+			return 1
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			fmt.Fprintf(os.Stderr, "refusing to remove non-symlink %s\n", shimPath)
+			return 1
+		}
+		dest, _ := os.Readlink(shimPath)
+		if !strings.Contains(filepath.Base(dest), "onepassword-cli-cache") {
+			fmt.Fprintf(os.Stderr, "refusing to remove %s (points to %s, not onepassword-cli-cache)\n", shimPath, dest)
+			return 1
+		}
+		if err := os.Remove(shimPath); err != nil {
+			fmt.Fprintf(os.Stderr, "remove %s: %v\n", shimPath, err)
+			return 1
+		}
+		fmt.Printf("Removed op shim %s and stopped daemon.\n", shimPath)
+		return 0
+
+	case "status":
+		if dest, err := os.Readlink(shimPath); err == nil {
+			fmt.Printf("Shim:    %s -> %s\n", shimPath, dest)
+		} else {
+			fmt.Printf("Shim:    not installed (%s)\n", shimPath)
+		}
+		if resolvedOp, err := exec.LookPath("op"); err == nil {
+			fmt.Printf("PATH op: %s\n", resolvedOp)
+		} else {
+			fmt.Println("PATH op: not found")
+		}
+		return 0
+
+	default:
+		fmt.Fprintln(os.Stderr, "usage: onepassword-cli-cache shim [install|uninstall|status]")
+		return 2
+	}
+}
+
+// resolveStableSelfPath prefers a stable Homebrew/local launcher path over a versioned
+// Cellar path so `brew upgrade` automatically upgrades the `~/.local/bin/op` shim target.
+func resolveStableSelfPath(home string) string {
+	selfAbs, _ := os.Executable()
+	selfReal, _ := filepath.EvalSymlinks(selfAbs)
+
+	candidates := []string{
+		"/opt/homebrew/bin/onepassword-cli-cache",
+		"/usr/local/bin/onepassword-cli-cache",
+		filepath.Join(home, ".local", "bin", "onepassword-cli-cache"),
+	}
+	if p, err := exec.LookPath("onepassword-cli-cache"); err == nil {
+		candidates = append([]string{p}, candidates...)
+	}
+	for _, c := range candidates {
+		if c == "" {
+			continue
+		}
+		if realC, err := filepath.EvalSymlinks(c); err == nil && selfReal != "" && realC == selfReal {
+			return c
+		}
+	}
+	if selfAbs != "" {
+		return selfAbs
+	}
+	return "/opt/homebrew/bin/onepassword-cli-cache"
+}
+
+func runDaemon() {
+	cfg := config.Load()
+	d := cache.NewDaemonWithConfig(cache.SocketPath(), cfg)
+	if err := d.Run(); err != nil {
+		fmt.Fprintf(os.Stderr, "onepassword-cli-cache daemon: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func printUsage() {
+	fmt.Print(`onepassword-cli-cache — In-memory encrypted read-through cache for 1Password CLI (op)
+
+Usage:
+  onepassword-cli-cache preauth [--scope=work|dev|all] [--ttl=8h] [--vault=...] [--tags=...] [--keep-on-lock=true]
+  onepassword-cli-cache status [--json] [--fast]  Show status, stats, snapshot, chart buckets, and audit log
+  onepassword-cli-cache warmup [run|list|add|remove|toggle]  Pre-authorize explicit custom commands in one PTY
+  onepassword-cli-cache delete <id>               Delete a single cached entry by ID
+  onepassword-cli-cache clear                     Shred RAM key and clear all cached entries
+  onepassword-cli-cache doctor                    Diagnose PATH, official op, daemon, and App status
+  onepassword-cli-cache shim install|uninstall|status  Install/remove transparent ~/.local/bin/op shim (for Homebrew)
+  onepassword-cli-cache config show|set|reset|ack-op-version
+  onepassword-cli-cache start|stop|restart        Manage background daemon
+  onepassword-cli-cache real                      Print resolved path to official op binary
+  onepassword-cli-cache version                   Print version
+`)
+}

@@ -1,0 +1,95 @@
+import Foundation
+
+// Compiles alongside macos/Sources/CacheService.swift to verify that EVERY real JSON payload
+// emitted by `onepassword-cli-cache status --json` decodes cleanly with zero errors or missing fields.
+
+@main
+struct SwiftContractVerifier {
+    static func main() {
+        guard CommandLine.arguments.count >= 2 else {
+            fputs("usage: verify_swift_contract <json-dir>\n", stderr)
+            exit(2)
+        }
+        let dir = CommandLine.arguments[1]
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(atPath: dir).filter({ $0.hasSuffix(".json") }).sorted(), !files.isEmpty else {
+            fputs("no JSON payloads found in \(dir)\n", stderr)
+            exit(1)
+        }
+
+        let decoder = JSONDecoder()
+        var passed = 0
+        var failed = 0
+
+        for file in files {
+            let path = "\(dir)/\(file)"
+            do {
+                let data = try Data(contentsOf: URL(fileURLWithPath: path))
+                let payload = try decoder.decode(StatusPayload.self, from: data)
+                // Sanity-check key expectations per fixture
+                if file.contains("01_stopped") {
+                    guard payload.running == false else { throw NSError(domain: "Contract", code: 1, userInfo: [NSLocalizedDescriptionKey: "expected running=false"]) }
+                }
+                if file.contains("04_preauth_active") {
+                    guard payload.snapshot?.active == true,
+                          (payload.snapshot?.itemCount ?? 0) >= 2,
+                          (payload.snapshot?.items.count ?? 0) >= 2 else {
+                        throw NSError(domain: "Contract", code: 2, userInfo: [NSLocalizedDescriptionKey: "expected active snapshot with items"])
+                    }
+                }
+                if file.contains("05_with_ondemand") {
+                    guard !payload.items.isEmpty else {
+                        throw NSError(domain: "Contract", code: 3, userInfo: [NSLocalizedDescriptionKey: "expected non-empty on-demand items"])
+                    }
+                }
+                print("  [PASS] Swift decode \(file) (ver=\(payload.version), running=\(payload.running), snapItems=\(payload.snapshot?.items.count ?? 0), entries=\(payload.entries), events=\(payload.recentEvents.count))")
+                passed += 1
+            } catch {
+                print("  [FAIL] Swift decode \(file): \(error)")
+                failed += 1
+            }
+        }
+
+        // Also test synthetic op_version_changed + expiring soon payload
+        let synthetic = """
+        {
+          "version": "0.7.0",
+          "daemon_version": "0.7.0",
+          "running": true,
+          "op_version_changed": true,
+          "known_op_version": "2.43.0",
+          "real_op_version": "2.44.0",
+          "snapshot": {
+            "active": true,
+            "item_count": 10,
+            "remaining_seconds": 600,
+            "ttl_seconds": 28800,
+            "keep_on_lock": true,
+            "items": [{"id": "i1", "title": "GitLab", "vault_name": "Personal", "category": "LOGIN"}]
+          },
+          "preauth_progress": {
+            "running": false,
+            "last_error": "用户取消指纹"
+          }
+        }
+        """.data(using: .utf8)!
+        do {
+            let p = try decoder.decode(StatusPayload.self, from: synthetic)
+            guard p.opVersionChanged,
+                  p.knownOpVersion == "2.43.0",
+                  p.realOpVersion == "2.44.0",
+                  p.snapshot?.items.first?.title == "GitLab",
+                  p.preauthProgress?.lastError == "用户取消指纹" else {
+                throw NSError(domain: "Contract", code: 4, userInfo: [NSLocalizedDescriptionKey: "synthetic mismatch"])
+            }
+            print("  [PASS] Swift decode synthetic upgrade + error + expiring banner payload")
+            passed += 1
+        } catch {
+            print("  [FAIL] Swift decode synthetic: \(error)")
+            failed += 1
+        }
+
+        print("\nSwift Contract Summary: \(passed) passed, \(failed) failed")
+        exit(failed == 0 ? 0 : 1)
+    }
+}

@@ -1,0 +1,368 @@
+package wrapper
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/xiaoquanidea/1password-cli-cache/internal/cache"
+	"github.com/xiaoquanidea/1password-cli-cache/internal/classify"
+	"github.com/xiaoquanidea/1password-cli-cache/internal/config"
+	"github.com/xiaoquanidea/1password-cli-cache/internal/realop"
+	"github.com/xiaoquanidea/1password-cli-cache/internal/vaultindex"
+)
+
+// Options configures a wrapper invocation (making it easy to unit-test without syscall.Exec).
+type Options struct {
+	RealBin string
+	Args    []string
+	Env     []string
+	Stdin   io.Reader
+	Stdout  io.Writer
+	Stderr  io.Writer
+	Client  *cache.Client
+	Config  *config.Config
+	TTL     time.Duration
+	UseExec bool
+	Debug   bool
+}
+
+// Run executes an `op` command according to classification rules and returns the exit code.
+func Run(opts Options) int {
+	if opts.Env == nil {
+		opts.Env = os.Environ()
+	}
+	if opts.Stdin == nil {
+		opts.Stdin = os.Stdin
+	}
+	if opts.Stdout == nil {
+		opts.Stdout = os.Stdout
+	}
+	if opts.Stderr == nil {
+		opts.Stderr = os.Stderr
+	}
+
+	// Recursion guard: if we were somehow invoked recursively, immediately exec real op.
+	if hasEnv(opts.Env, "OP_CACHE_ACTIVE") {
+		return runPassthrough(opts)
+	}
+
+	var cfg config.Config
+	if opts.Config != nil {
+		cfg = opts.Config.Clamp()
+	} else {
+		cfg = config.Load()
+	}
+
+	decision := classify.Analyze(opts.Args, opts.Env)
+	if opts.Debug {
+		fmt.Fprintf(opts.Stderr, "[onepassword-cli-cache] action=%s cmd=%q\n", decision.Action.String(), decision.Summary)
+	}
+
+	// Even when caching is paused (cfg.Enabled == false), mutating commands MUST still
+	// clear any existing daemon entries so stale secrets never resurrect on re-enable.
+	if decision.Action == classify.ActionMutate {
+		code := runSubprocess(opts, opts.Stdout)
+		if opts.Client != nil {
+			_, _ = opts.Client.ClearWithReason("写操作自动失效 (" + decision.Summary + ")")
+			if opts.Debug {
+				fmt.Fprintln(opts.Stderr, "[onepassword-cli-cache] invalidated cache after mutating command")
+			}
+		}
+		return code
+	}
+
+	if !cfg.Enabled {
+		if opts.Debug {
+			fmt.Fprintln(opts.Stderr, "[onepassword-cli-cache] disabled via config -> passthrough")
+		}
+		return runPassthrough(opts)
+	}
+
+	if decision.Action == classify.ActionCacheable {
+		return runCacheable(opts, cfg, decision)
+	}
+
+	return runPassthrough(opts)
+}
+
+func runCacheable(opts Options, cfg config.Config, decision classify.Decision) int {
+	if opts.Client == nil {
+		return runPassthrough(opts)
+	}
+	if err := opts.Client.EnsureRunning(); err != nil {
+		if opts.Debug {
+			fmt.Fprintf(opts.Stderr, "[onepassword-cli-cache] daemon unavailable (%v), falling back to real op\n", err)
+		}
+		return runPassthrough(opts)
+	}
+
+	resolvedReal := realop.ResolvedPath(opts.RealBin)
+	key := classify.CacheKey(opts.Args, opts.Env, resolvedReal)
+	acctScope := vaultindex.AccountScopeKey(opts.Args, opts.Env)
+	envFormat := strings.ToLower(strings.TrimSpace(envValue(opts.Env, "OP_FORMAT")))
+	bypassSnap := isTruthyEnv(opts.Env, "OP_INCLUDE_ARCHIVE") ||
+		isTruthyEnv(opts.Env, "OP_ISO_TIMESTAMPS") ||
+		strings.TrimSpace(envValue(opts.Env, "OP_ENCODING")) != ""
+
+	var queryArgs []string
+	if !bypassSnap {
+		queryArgs = opts.Args
+	}
+	res, data, token, err := opts.Client.AcquireWithQuery(key, queryArgs, acctScope, envFormat, cfg.InflightTimeout()+10*time.Second)
+	if err != nil {
+		if opts.Debug {
+			fmt.Fprintf(opts.Stderr, "[onepassword-cli-cache] acquire error (%v), falling back to real op\n", err)
+		}
+		return runPassthrough(opts)
+	}
+
+	if res == cache.AcquireHit {
+		if opts.Debug {
+			fmt.Fprintln(opts.Stderr, "[onepassword-cli-cache] cache HIT")
+		}
+		_, writeErr := opts.Stdout.Write(data)
+		zeroSlice(data)
+		if writeErr != nil {
+			if errors.Is(writeErr, syscall.EPIPE) {
+				return 141
+			}
+			return 1
+		}
+		return 0
+	}
+
+	if res == cache.AcquireTimeout {
+		if opts.Debug {
+			fmt.Fprintln(opts.Stderr, "[onepassword-cli-cache] inflight wait timeout -> direct passthrough")
+		}
+		return runPassthrough(opts)
+	}
+
+	if opts.Debug {
+		fmt.Fprintln(opts.Stderr, "[onepassword-cli-cache] cache MISS -> invoking real op")
+	}
+
+	limit := cfg.MaxEntryBytes
+	if limit <= 0 {
+		limit = cache.MaxEntryBytes
+	}
+	capBuf := &cappedBuffer{limit: limit}
+	multiOut := io.MultiWriter(opts.Stdout, capBuf)
+	code := runSubprocess(opts, multiOut)
+
+	captured := capBuf.buf.Bytes()
+	defer zeroSlice(captured)
+
+	if code == 0 && !capBuf.exceeded &&
+		!classify.ContainsOTPOutput(decision.CmdKey, captured) &&
+		!classify.ContainsExcludedCategoryOutput(decision.CmdKey, captured) {
+		ttl := effectiveTTL(opts, cfg, decision)
+		hint := enrichTargetHint(decision.CmdKey, decision.TargetHint, captured)
+		if err := opts.Client.PutWithHint(key, token, ttl, captured, decision.Summary, hint); err != nil {
+			if opts.Debug {
+				fmt.Fprintf(opts.Stderr, "[onepassword-cli-cache] put error: %v\n", err)
+			}
+			opts.Client.Abort(key, token)
+		}
+	} else {
+		if code == 0 && opts.Debug && classify.ContainsOTPOutput(decision.CmdKey, captured) {
+			fmt.Fprintln(opts.Stderr, "[onepassword-cli-cache] skipped caching output containing OTP/TOTP")
+		}
+		if code == 0 && opts.Debug && classify.ContainsExcludedCategoryOutput(decision.CmdKey, captured) {
+			fmt.Fprintln(opts.Stderr, "[onepassword-cli-cache] skipped caching excluded financial/identity category")
+		}
+		opts.Client.Abort(key, token)
+	}
+	return code
+}
+
+// enrichTargetHint turns opaque 1Password UUIDs (e.g. "item1111111111111111111111")
+// into human-readable non-sensitive item/vault titles parsed from JSON stdout metadata.
+func enrichTargetHint(cmdKey, fallbackHint string, stdout []byte) string {
+	trimmed := bytes.TrimSpace(stdout)
+	if len(trimmed) == 0 {
+		return fallbackHint
+	}
+	switch cmdKey {
+	case "item get":
+		if trimmed[0] == '{' {
+			var meta struct {
+				Title string `json:"title"`
+				Vault struct {
+					Name string `json:"name"`
+				} `json:"vault"`
+			}
+			if err := json.Unmarshal(trimmed, &meta); err == nil && strings.TrimSpace(meta.Title) != "" {
+				if strings.TrimSpace(meta.Vault.Name) != "" {
+					return fmt.Sprintf("%s (%s)", meta.Title, meta.Vault.Name)
+				}
+				return meta.Title
+			}
+		}
+	case "vault get":
+		if trimmed[0] == '{' {
+			var meta struct {
+				Name string `json:"name"`
+			}
+			if err := json.Unmarshal(trimmed, &meta); err == nil && strings.TrimSpace(meta.Name) != "" {
+				return meta.Name
+			}
+		}
+	case "item list", "vault list":
+		if trimmed[0] == '[' {
+			var arr []json.RawMessage
+			if err := json.Unmarshal(trimmed, &arr); err == nil {
+				return fmt.Sprintf("共 %d 项", len(arr))
+			}
+		}
+	}
+	return fallbackHint
+}
+
+func effectiveTTL(opts Options, cfg config.Config, decision classify.Decision) time.Duration {
+	if opts.TTL > 0 {
+		return opts.TTL
+	}
+	if raw := strings.TrimSpace(envValue(opts.Env, "OP_CACHE_TTL")); raw != "" {
+		return cache.ParseTTL(raw, cfg.TTL())
+	}
+	if decision.IsList {
+		return cfg.ListTTL()
+	}
+	return cfg.TTL()
+}
+
+func runPassthrough(opts Options) int {
+	childEnv := append(append([]string(nil), opts.Env...), "OP_CACHE_ACTIVE=1")
+	if opts.UseExec {
+		argv := append([]string{opts.RealBin}, opts.Args...)
+		err := syscall.Exec(opts.RealBin, argv, childEnv)
+		fmt.Fprintf(opts.Stderr, "onepassword-cli-cache: failed to exec %s: %v\n", opts.RealBin, err)
+		return 127
+	}
+	optsCopy := opts
+	optsCopy.Env = childEnv
+	return runSubprocess(optsCopy, opts.Stdout)
+}
+
+func runSubprocess(opts Options, stdout io.Writer) int {
+	cmd := exec.Command(opts.RealBin, opts.Args...)
+	cmd.Env = append(append([]string(nil), opts.Env...), "OP_CACHE_ACTIVE=1")
+	cmd.Stdin = opts.Stdin
+	cmd.Stdout = stdout
+	cmd.Stderr = opts.Stderr
+
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(opts.Stderr, "onepassword-cli-cache: failed to start %s: %v\n", opts.RealBin, err)
+		return 127
+	}
+
+	sigCh := make(chan os.Signal, 3)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	doneCh := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case sig := <-sigCh:
+				if cmd.Process != nil {
+					_ = cmd.Process.Signal(sig)
+				}
+			case <-doneCh:
+				return
+			}
+		}
+	}()
+
+	err := cmd.Wait()
+	close(doneCh)
+	signal.Stop(sigCh)
+
+	if err == nil {
+		return 0
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			return 128 + int(ws.Signal())
+		}
+		return exitErr.ExitCode()
+	}
+	if errors.Is(err, syscall.EPIPE) {
+		return 141
+	}
+	return 1
+}
+
+// IsTerminal reports whether f is attached to a character device (TTY).
+func IsTerminal(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return fi.Mode()&os.ModeCharDevice != 0
+}
+
+type cappedBuffer struct {
+	buf      bytes.Buffer
+	limit    int
+	exceeded bool
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if !c.exceeded {
+		if c.buf.Len()+len(p) > c.limit {
+			c.exceeded = true
+			zeroSlice(c.buf.Bytes())
+			c.buf.Reset()
+		} else {
+			c.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func zeroSlice(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}
+
+func hasEnv(env []string, key string) bool {
+	prefix := key + "="
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTruthyEnv(env []string, key string) bool {
+	switch strings.ToLower(strings.TrimSpace(envValue(env, key))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
+func envValue(env []string, key string) string {
+	prefix := key + "="
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			return kv[len(prefix):]
+		}
+	}
+	return ""
+}

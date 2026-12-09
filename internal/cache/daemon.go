@@ -1,0 +1,1448 @@
+package cache
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/xiaoquanidea/1password-cli-cache/internal/config"
+	"github.com/xiaoquanidea/1password-cli-cache/internal/vaultindex"
+)
+
+type snapshotItem struct {
+	ciphertext []byte // AES-256-GCM nonce || ciphertext (encrypted under snapshotAEAD)
+	plainSize  int
+}
+
+type encryptedSnapshot struct {
+	scope       string
+	scopeLabel  string
+	categories  []string
+	vaultFilter string
+	tagsFilter  []string
+	index       *vaultindex.IndexState
+	cipherItems map[string]snapshotItem
+	totalBytes  int64
+	createdAt   time.Time
+	expiresAt   time.Time
+	ttlSeconds  int64
+	keepOnLock  bool
+}
+
+type cacheEntry struct {
+	id         string
+	ciphertext []byte // AES-256-GCM nonce || ciphertext
+	plainSize  int
+	ttlSeconds int64
+	expiresAt  time.Time
+	createdAt  time.Time
+	summary    string
+	targetHint string
+}
+
+type inflightCall struct {
+	token     string
+	done      chan struct{}
+	expiresAt time.Time
+	gen       uint64
+	peerPID   int
+	caller    string
+}
+
+type hourStat struct {
+	hits   uint64
+	misses uint64
+}
+
+// Daemon holds cached op outputs strictly in RAM (encrypted under an ephemeral mlock'd key)
+// and serves requests over a per-user Unix domain socket protected by flock + peer UID checks.
+type Daemon struct {
+	sockPath  string
+	startedAt time.Time
+
+	mu              sync.Mutex
+	cfg             config.Config
+	masterKey       []byte
+	aead            cipher.AEAD
+	snapshotKey     []byte
+	snapshotAEAD    cipher.AEAD
+	stopping        bool
+	generation      uint64
+	nextEntryID     uint64
+	nextEventID     uint64
+	totalBytes      int64
+	entries         map[string]*cacheEntry
+	inflight        map[string]*inflightCall
+	snapshot        *encryptedSnapshot
+	preauthProgress PreauthProgress
+	preauthSeq      uint64
+	preauthGen      uint64
+	preauthPID      int
+	preauthPGID     int
+	preauthErrUntil time.Time
+	hits            uint64
+	misses          uint64
+	todayDate       string
+	todayHits       uint64
+	todayMisses     uint64
+	hourly          map[string]*hourStat // key: "2006-01-02T15"
+	events          []ActivityEvent
+
+	lockFile  *os.File
+	listener  net.Listener
+	stopCh    chan struct{}
+	stoppedCh chan struct{}
+	stopOnce  sync.Once
+}
+
+func NewDaemon(sockPath string, defaultTTL time.Duration) *Daemon {
+	cfg := config.Load()
+	if defaultTTL > 0 {
+		cfg.TTLSeconds = int64(defaultTTL.Seconds())
+	}
+	return NewDaemonWithConfig(sockPath, cfg)
+}
+
+func NewDaemonWithConfig(sockPath string, cfg config.Config) *Daemon {
+	cfg = cfg.Clamp()
+	now := time.Now()
+	d := &Daemon{
+		sockPath:  sockPath,
+		startedAt: now,
+		cfg:       cfg,
+		entries:   make(map[string]*cacheEntry),
+		inflight:  make(map[string]*inflightCall),
+		todayDate: now.Format("2006-01-02"),
+		hourly:    make(map[string]*hourStat),
+		events:    make([]ActivityEvent, 0, MaxEvents),
+		stopCh:    make(chan struct{}),
+		stoppedCh: make(chan struct{}),
+	}
+	d.initKeyLocked()
+	d.initSnapshotKeyLocked()
+	return d
+}
+
+func (d *Daemon) initKeyLocked() {
+	if len(d.masterKey) == 0 {
+		d.masterKey = make([]byte, 32)
+		lockMemory(d.masterKey)
+	} else {
+		zeroBytes(d.masterKey)
+	}
+	if _, err := rand.Read(d.masterKey); err != nil {
+		panic("op-cache: failed to generate random memory key: " + err.Error())
+	}
+	block, err := aes.NewCipher(d.masterKey)
+	if err != nil {
+		panic(err)
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		panic(err)
+	}
+	d.aead = aead
+}
+
+func (d *Daemon) initSnapshotKeyLocked() {
+	if len(d.snapshotKey) == 0 {
+		d.snapshotKey = make([]byte, 32)
+		lockMemory(d.snapshotKey)
+	} else {
+		zeroBytes(d.snapshotKey)
+	}
+	if _, err := rand.Read(d.snapshotKey); err != nil {
+		panic("op-cache: failed to generate random snapshot key: " + err.Error())
+	}
+	block, err := aes.NewCipher(d.snapshotKey)
+	if err != nil {
+		panic(err)
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		panic(err)
+	}
+	d.snapshotAEAD = aead
+}
+
+func (d *Daemon) encryptLocked(plain []byte) ([]byte, error) {
+	if d.aead == nil {
+		return nil, errors.New("daemon stopping")
+	}
+	nonce := make([]byte, d.aead.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	return d.aead.Seal(nonce, nonce, plain, nil), nil
+}
+
+func (d *Daemon) decryptLocked(sealed []byte) ([]byte, error) {
+	if d.aead == nil {
+		return nil, errors.New("daemon stopping")
+	}
+	ns := d.aead.NonceSize()
+	if len(sealed) < ns {
+		return nil, errors.New("corrupted ciphertext")
+	}
+	return d.aead.Open(nil, sealed[:ns], sealed[ns:], nil)
+}
+
+func (d *Daemon) encryptSnapshotLocked(plain []byte) ([]byte, error) {
+	if d.snapshotAEAD == nil {
+		return nil, errors.New("daemon stopping")
+	}
+	nonce := make([]byte, d.snapshotAEAD.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	return d.snapshotAEAD.Seal(nonce, nonce, plain, nil), nil
+}
+
+func (d *Daemon) decryptSnapshotLocked(sealed []byte) ([]byte, error) {
+	if d.snapshotAEAD == nil {
+		return nil, errors.New("daemon stopping")
+	}
+	ns := d.snapshotAEAD.NonceSize()
+	if len(sealed) < ns {
+		return nil, errors.New("corrupted ciphertext")
+	}
+	return d.snapshotAEAD.Open(nil, sealed[:ns], sealed[ns:], nil)
+}
+
+func (d *Daemon) recordMetricLocked(now time.Time, isHit bool) {
+	day := now.Format("2006-01-02")
+	if day != d.todayDate {
+		d.todayDate = day
+		d.todayHits = 0
+		d.todayMisses = 0
+	}
+	hk := now.Format("2006-01-02T15")
+	hs, ok := d.hourly[hk]
+	if !ok {
+		hs = &hourStat{}
+		d.hourly[hk] = hs
+		// Prune buckets older than 36 hours.
+		cutoff := now.Add(-36 * time.Hour).Format("2006-01-02T15")
+		for k := range d.hourly {
+			if k < cutoff {
+				delete(d.hourly, k)
+			}
+		}
+	}
+	if isHit {
+		d.hits++
+		d.todayHits++
+		hs.hits++
+	} else {
+		d.misses++
+		d.todayMisses++
+		hs.misses++
+	}
+}
+
+func (d *Daemon) appendEventLocked(now time.Time, caller, cmd, hint, outcome string, sizeBytes int) {
+	d.nextEventID++
+	if caller == "" {
+		caller = "op"
+	}
+	if cmd == "" {
+		cmd = "op"
+	}
+	ev := ActivityEvent{
+		ID:         fmt.Sprintf("ev-%d", d.nextEventID),
+		Timestamp:  now.Format(time.RFC3339),
+		Caller:     caller,
+		Command:    cmd,
+		TargetHint: hint,
+		Outcome:    outcome,
+		SizeBytes:  sizeBytes,
+	}
+	if len(d.events) >= MaxEvents {
+		copy(d.events, d.events[1:])
+		d.events[len(d.events)-1] = ev
+	} else {
+		d.events = append(d.events, ev)
+	}
+}
+
+// Start creates the 0700 directory, acquires an exclusive flock, and listens on a 0600 Unix socket.
+func (d *Daemon) Start() error {
+	disableCoreDumps()
+
+	dir := filepath.Dir(d.sockPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create socket dir: %w", err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return fmt.Errorf("chmod socket dir: %w", err)
+	}
+
+	lockPath := filepath.Join(dir, "daemon.lock")
+	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return fmt.Errorf("open lock file: %w", err)
+	}
+	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = lf.Close()
+		return errors.New("daemon already running on " + d.sockPath)
+	}
+
+	_ = os.Remove(d.sockPath)
+
+	oldMask := syscall.Umask(0o077)
+	ln, err := net.Listen("unix", d.sockPath)
+	syscall.Umask(oldMask)
+	if err != nil {
+		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		_ = lf.Close()
+		return fmt.Errorf("listen unix socket: %w", err)
+	}
+	if err := os.Chmod(d.sockPath, 0o600); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(d.sockPath)
+		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		_ = lf.Close()
+		return fmt.Errorf("chmod socket: %w", err)
+	}
+
+	d.lockFile = lf
+	d.listener = ln
+
+	go d.sweepLoop()
+	go d.acceptLoop()
+	return nil
+}
+
+// Run starts the daemon and blocks until shutdown signal or Stop().
+func (d *Daemon) Run() error {
+	if err := d.Start(); err != nil {
+		return err
+	}
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	select {
+	case <-sigCh:
+		d.Stop()
+	case <-d.stopCh:
+	}
+	<-d.stoppedCh
+	return nil
+}
+
+// Stop shuts down the daemon, shreds the memory keys and all cached ciphertexts, kills any active preauth worker, and releases the socket + flock.
+func (d *Daemon) Stop() {
+	d.stopOnce.Do(func() {
+		defer close(d.stoppedCh)
+		close(d.stopCh)
+		if d.listener != nil {
+			_ = d.listener.Close()
+		}
+		d.mu.Lock()
+		d.stopping = true
+		d.preauthSeq++
+		pgid := d.preauthPGID
+		pid := d.preauthPID
+		d.preauthProgress = PreauthProgress{}
+		d.preauthPID = 0
+		d.preauthPGID = 0
+		d.generation++
+		for k, e := range d.entries {
+			zeroBytes(e.ciphertext)
+			delete(d.entries, k)
+		}
+		d.shredSnapshotLocked()
+		d.totalBytes = 0
+		for k, in := range d.inflight {
+			close(in.done)
+			delete(d.inflight, k)
+		}
+		zeroBytes(d.masterKey)
+		zeroBytes(d.snapshotKey)
+		d.aead = nil
+		d.snapshotAEAD = nil
+		d.mu.Unlock()
+
+		killPreauthProcess(pgid, pid)
+
+		_ = os.Remove(d.sockPath)
+		if d.lockFile != nil {
+			_ = syscall.Flock(int(d.lockFile.Fd()), syscall.LOCK_UN)
+			_ = d.lockFile.Close()
+		}
+	})
+}
+
+func killPreauthProcess(pgid, pid int) {
+	if pgid > 0 {
+		_ = syscall.Kill(-pgid, syscall.SIGTERM)
+	}
+	if pid > 0 && pid != pgid {
+		if g, err := syscall.Getpgid(pid); err == nil && g == pid && g != syscall.Getpgrp() {
+			_ = syscall.Kill(-g, syscall.SIGTERM)
+		} else {
+			_ = syscall.Kill(pid, syscall.SIGTERM)
+		}
+	}
+}
+
+func (d *Daemon) acceptLoop() {
+	for {
+		conn, err := d.listener.Accept()
+		if err != nil {
+			select {
+			case <-d.stopCh:
+				return
+			default:
+				continue
+			}
+		}
+		go d.handleConn(conn)
+	}
+}
+
+func (d *Daemon) sweepLoop() {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	tickCount := 0
+	for {
+		select {
+		case <-d.stopCh:
+			return
+		case now := <-ticker.C:
+			tickCount++
+			d.mu.Lock()
+			for k, in := range d.inflight {
+				if !now.Before(in.expiresAt) || (in.peerPID > 0 && !processAlive(in.peerPID)) {
+					close(in.done)
+					delete(d.inflight, k)
+				}
+			}
+			if d.preauthProgress.Running && d.preauthPID > 0 && !processAlive(d.preauthPID) {
+				d.preauthProgress = PreauthProgress{}
+				d.preauthPID = 0
+				d.preauthPGID = 0
+			}
+			d.expireSnapshotLocked(now)
+			if tickCount%15 == 0 {
+				for k, e := range d.entries {
+					if !now.Before(e.expiresAt) {
+						d.deleteEntryLocked(k, e)
+					}
+				}
+			}
+			d.mu.Unlock()
+		}
+	}
+}
+
+func (d *Daemon) handleConn(conn net.Conn) {
+	defer conn.Close()
+
+	if err := verifyPeerUID(conn); err != nil {
+		return
+	}
+	callerPID := peerPID(conn)
+
+	d.mu.Lock()
+	deadlineDur := d.cfg.InflightTimeout() + 20*time.Second
+	maxWireBytes := d.cfg.MaxTotalBytes*4/3 + 512*1024
+	if maxWireBytes < 32*1024*1024 {
+		maxWireBytes = 32 * 1024 * 1024
+	}
+	d.mu.Unlock()
+	if deadlineDur < 60*time.Second {
+		deadlineDur = 60 * time.Second
+	}
+	_ = conn.SetDeadline(time.Now().Add(deadlineDur))
+
+	limited := io.LimitReader(conn, maxWireBytes)
+	reader := bufio.NewReaderSize(limited, 32*1024)
+	line, err := reader.ReadBytes('\n')
+	if err != nil {
+		zeroBytes(line)
+		return
+	}
+	defer zeroBytes(line)
+
+	var req Request
+	if err := json.Unmarshal(line, &req); err != nil {
+		d.writeResp(conn, Response{Status: "error", Error: "invalid json"})
+		return
+	}
+	defer zeroBytes(req.Data)
+	defer func() {
+		if req.Snapshot != nil {
+			for k, b := range req.Snapshot.ItemFullJSONs {
+				zeroBytes(b)
+				delete(req.Snapshot.ItemFullJSONs, k)
+			}
+		}
+	}()
+
+	switch req.Op {
+	case "acquire":
+		caller := resolveCallerName(callerPID)
+		resp := d.handleAcquire(req.Key, req.Args, req.AccountScope, req.DefaultFormat, callerPID, caller)
+		defer zeroBytes(resp.Data)
+		d.writeResp(conn, resp)
+	case "put":
+		resp := d.handlePut(req)
+		d.writeResp(conn, resp)
+	case "put_snapshot":
+		caller := resolveCallerName(callerPID)
+		resp := d.handlePutSnapshot(req.Snapshot, caller)
+		d.writeResp(conn, resp)
+	case "preauth_progress":
+		d.handlePreauthProgress(req.Progress, callerPID)
+		d.writeResp(conn, Response{Status: "ok"})
+	case "start_preauth":
+		resp := d.handleStartPreauth(req.Preauth)
+		d.writeResp(conn, resp)
+	case "cancel_preauth":
+		d.handleCancelPreauth()
+		d.writeResp(conn, Response{Status: "ok"})
+	case "abort":
+		resp := d.handleAbort(req.Key, req.Token)
+		d.writeResp(conn, resp)
+	case "clear":
+		caller := resolveCallerName(callerPID)
+		n := d.handleClear(caller, req.Reason, req.Source)
+		d.writeResp(conn, Response{Status: "ok", Cleared: n})
+	case "delete":
+		caller := resolveCallerName(callerPID)
+		ok := d.handleDelete(req.ID, caller)
+		d.writeResp(conn, Response{Status: "ok", Deleted: ok})
+	case "delete_snapshot_item":
+		caller := resolveCallerName(callerPID)
+		ok := d.handleDeleteSnapshotItem(req.ID, caller)
+		d.writeResp(conn, Response{Status: "ok", Deleted: ok})
+	case "reload_config":
+		stats := d.handleReloadConfig()
+		d.writeResp(conn, Response{Status: "ok", Stats: stats})
+	case "status":
+		stats := d.handleStatus()
+		d.writeResp(conn, Response{Status: "ok", Stats: stats})
+	case "shutdown":
+		d.writeResp(conn, Response{Status: "ok"})
+		go d.Stop()
+	default:
+		d.writeResp(conn, Response{Status: "error", Error: "unknown op"})
+	}
+}
+
+func (d *Daemon) handleAcquire(key string, args []string, accountScope, defaultFormat string, callerPID int, caller string) Response {
+	if key == "" {
+		return Response{Status: "error", Error: "empty key"}
+	}
+
+	for {
+		now := time.Now()
+		d.mu.Lock()
+		if d.stopping {
+			d.mu.Unlock()
+			return Response{Status: "error", Error: "daemon stopping"}
+		}
+		waitTimeout := d.cfg.InflightTimeout()
+
+		if e, ok := d.entries[key]; ok {
+			if now.Before(e.expiresAt) {
+				plain, err := d.decryptLocked(e.ciphertext)
+				if err == nil {
+					d.recordMetricLocked(now, true)
+					d.appendEventLocked(now, caller, e.summary, e.targetHint, "hit", e.plainSize)
+					d.mu.Unlock()
+					return Response{Status: "hit", Data: plain}
+				}
+			}
+			d.deleteEntryLocked(key, e)
+		}
+
+		// Try resolving directly from the active encrypted vault snapshot before triggering Touch ID.
+		if len(args) > 0 && d.snapshot != nil {
+			d.expireSnapshotLocked(now)
+			if d.snapshot != nil {
+				res := d.snapshot.index.Resolve(vaultindex.QueryInput{
+					Args:          args,
+					AccountScope:  accountScope,
+					DefaultFormat: defaultFormat,
+				}, func(itemID string) ([]byte, error) {
+					si, ok := d.snapshot.cipherItems[itemID]
+					if !ok {
+						return nil, errors.New("item not in snapshot")
+					}
+					return d.decryptSnapshotLocked(si.ciphertext)
+				})
+				if res.Matched {
+					d.recordMetricLocked(now, true)
+					d.appendEventLocked(now, caller, res.Summary, res.TargetHint, "hit", len(res.Output))
+					d.mu.Unlock()
+					return Response{Status: "hit", Data: res.Output}
+				}
+			}
+		}
+
+		if in, ok := d.inflight[key]; ok {
+			if now.Before(in.expiresAt) && (in.peerPID == 0 || processAlive(in.peerPID)) {
+				done := in.done
+				d.mu.Unlock()
+				select {
+				case <-done:
+					continue
+				case <-d.stopCh:
+					return Response{Status: "error", Error: "daemon stopping"}
+				case <-time.After(waitTimeout):
+					return Response{Status: "timeout"}
+				}
+			}
+			close(in.done)
+			delete(d.inflight, key)
+		}
+
+		tok := randomToken()
+		d.inflight[key] = &inflightCall{
+			token:     tok,
+			done:      make(chan struct{}),
+			expiresAt: now.Add(waitTimeout),
+			gen:       d.generation,
+			peerPID:   callerPID,
+			caller:    caller,
+		}
+		d.recordMetricLocked(now, false)
+		d.mu.Unlock()
+		return Response{Status: "miss", Token: tok}
+	}
+}
+
+func (d *Daemon) handlePut(req Request) Response {
+	if req.Key == "" || req.Token == "" {
+		return Response{Status: "error", Error: "missing key or inflight token"}
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if d.stopping {
+		return Response{Status: "error", Error: "daemon stopping"}
+	}
+
+	in, ok := d.inflight[req.Key]
+	if !ok || in.token != req.Token {
+		return Response{Status: "error", Error: "invalid or expired inflight token"}
+	}
+
+	defer func() {
+		close(in.done)
+		delete(d.inflight, req.Key)
+	}()
+
+	if in.gen != d.generation {
+		return Response{Status: "ok"}
+	}
+
+	ttlSecs := d.cfg.TTLSeconds
+	if req.TTLSeconds > 0 {
+		ttlSecs = req.TTLSeconds
+		if ttlSecs > config.MaxTTLSeconds {
+			ttlSecs = config.MaxTTLSeconds
+		}
+	}
+	ttl := time.Duration(ttlSecs) * time.Second
+
+	if len(req.Data) <= d.cfg.MaxEntryBytes {
+		sealed, err := d.encryptLocked(req.Data)
+		if err != nil {
+			return Response{Status: "error", Error: "encrypt failed"}
+		}
+
+		if old, exists := d.entries[req.Key]; exists {
+			d.deleteEntryLocked(req.Key, old)
+		}
+		d.evictToFitLocked(int64(len(req.Data)))
+
+		now := time.Now()
+		d.nextEntryID++
+		d.entries[req.Key] = &cacheEntry{
+			id:         fmt.Sprintf("e-%d", d.nextEntryID),
+			ciphertext: sealed,
+			plainSize:  len(req.Data),
+			ttlSeconds: ttlSecs,
+			createdAt:  now,
+			expiresAt:  now.Add(ttl),
+			summary:    req.Summary,
+			targetHint: req.TargetHint,
+		}
+		d.totalBytes += int64(len(req.Data))
+		d.appendEventLocked(now, in.caller, req.Summary, req.TargetHint, "miss", len(req.Data))
+	}
+
+	return Response{Status: "ok"}
+}
+
+func (d *Daemon) deleteEntryLocked(key string, e *cacheEntry) {
+	d.totalBytes -= int64(e.plainSize)
+	if d.totalBytes < 0 {
+		d.totalBytes = 0
+	}
+	zeroBytes(e.ciphertext)
+	delete(d.entries, key)
+}
+
+func (d *Daemon) snapshotBytesLocked() int64 {
+	if d.snapshot == nil {
+		return 0
+	}
+	return d.snapshot.totalBytes
+}
+
+func (d *Daemon) evictToFitLocked(incomingBytes int64) {
+	for len(d.entries) >= d.cfg.MaxEntries || (d.totalBytes+d.snapshotBytesLocked()+incomingBytes > d.cfg.MaxTotalBytes && len(d.entries) > 0) {
+		if !d.evictOldestLocked() {
+			break
+		}
+	}
+}
+
+func (d *Daemon) evictOldestLocked() bool {
+	var oldestKey string
+	var oldestTime time.Time
+	for k, e := range d.entries {
+		if oldestKey == "" || e.createdAt.Before(oldestTime) {
+			oldestKey = k
+			oldestTime = e.createdAt
+		}
+	}
+	if oldestKey == "" {
+		return false
+	}
+	d.deleteEntryLocked(oldestKey, d.entries[oldestKey])
+	return true
+}
+
+func (d *Daemon) handleAbort(key, token string) Response {
+	if key == "" || token == "" {
+		return Response{Status: "ok"}
+	}
+	d.mu.Lock()
+	if in, ok := d.inflight[key]; ok && in.token == token {
+		close(in.done)
+		delete(d.inflight, key)
+	}
+	d.mu.Unlock()
+	return Response{Status: "ok"}
+}
+
+func (d *Daemon) handleDelete(id, caller string) bool {
+	if id == "" {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for k, e := range d.entries {
+		if e.id == id {
+			summary := e.summary
+			hint := e.targetHint
+			d.deleteEntryLocked(k, e)
+			d.appendEventLocked(time.Now(), caller, summary, hint, "delete", 0)
+			return true
+		}
+	}
+	return false
+}
+
+func (d *Daemon) handleStartPreauth(pr *PreauthRequest) Response {
+	d.mu.Lock()
+	if d.stopping {
+		d.mu.Unlock()
+		return Response{Status: "error", Error: "daemon stopping"}
+	}
+	if !d.cfg.Enabled {
+		d.mu.Unlock()
+		return Response{Status: "error", Error: "缓存当前已暂停，请先启用缓存"}
+	}
+	if d.preauthProgress.Running {
+		if d.preauthPID > 0 && !processAlive(d.preauthPID) {
+			d.preauthProgress = PreauthProgress{}
+			d.preauthPID = 0
+			d.preauthPGID = 0
+		} else {
+			d.mu.Unlock()
+			return Response{Status: "ok"}
+		}
+	}
+	cfgSnap := d.cfg
+	scope := cfgSnap.PreauthScope
+	ttlStr := fmt.Sprintf("%d", cfgSnap.PreauthTTLSeconds)
+	keepOnLock := cfgSnap.PreauthKeepOnLock
+	vaultFilter := ""
+	tagsFilter := ""
+	concurrency := 0
+	if pr != nil {
+		if s := strings.TrimSpace(pr.Scope); s != "" {
+			scope = s
+		}
+		if t := strings.TrimSpace(pr.TTL); t != "" {
+			ttlStr = t
+		}
+		if pr.KeepOnLock != nil {
+			keepOnLock = *pr.KeepOnLock
+		}
+		vaultFilter = strings.TrimSpace(pr.Vault)
+		tagsFilter = strings.TrimSpace(pr.Tags)
+		concurrency = pr.Concurrency
+	}
+	if scope == "" {
+		scope = vaultindex.ScopeWork
+	}
+	scopeLabel := vaultindex.ScopeDisplayName(scope)
+	d.preauthSeq++
+	mySeq := d.preauthSeq
+	d.preauthGen = d.generation
+	d.preauthProgress = PreauthProgress{
+		Running: true,
+		Phase:   "waiting_auth",
+		Scope:   scopeLabel,
+	}
+	d.preauthErrUntil = time.Time{}
+	d.mu.Unlock()
+
+	self, err := os.Executable()
+	if err != nil {
+		d.setPreauthErrorIfSeq(mySeq, "无法定位 CLI 可执行文件："+err.Error())
+		return Response{Status: "error", Error: err.Error()}
+	}
+	if resolved, rerr := filepath.EvalSymlinks(self); rerr == nil {
+		self = resolved
+	}
+
+	args := []string{
+		"preauth",
+		"--scope=" + scope,
+		fmt.Sprintf("--keep-on-lock=%v", keepOnLock),
+	}
+	if ttlStr != "" {
+		args = append(args, "--ttl="+ttlStr)
+	}
+	if vaultFilter != "" {
+		args = append(args, "--vault="+vaultFilter)
+	}
+	if tagsFilter != "" {
+		args = append(args, "--tags="+tagsFilter)
+	}
+	if concurrency > 0 {
+		args = append(args, fmt.Sprintf("--concurrency=%d", concurrency))
+	}
+
+	cmd := exec.Command(self, args...)
+	home, _ := os.UserHomeDir()
+	basePath := fmt.Sprintf("%s/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", home)
+	if curPath := os.Getenv("PATH"); curPath != "" {
+		basePath = basePath + ":" + curPath
+	}
+	cmd.Env = []string{
+		"HOME=" + home,
+		"USER=" + os.Getenv("USER"),
+		"LOGNAME=" + os.Getenv("LOGNAME"),
+		"PATH=" + basePath,
+		"TERM=xterm-256color",
+		"TMPDIR=" + os.TempDir(),
+		"OP_CACHE_SOCK=" + d.sockPath,
+		"OP_CACHE_CONFIG=" + config.Path(),
+		"OP_PREAUTH_SOURCE=app",
+	}
+	if realBinEnv := strings.TrimSpace(os.Getenv("OP_REAL_BIN")); realBinEnv != "" {
+		cmd.Env = append(cmd.Env, "OP_REAL_BIN="+realBinEnv)
+	}
+	cmd.Dir = home
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	var errBuf bytes.Buffer
+	cmd.Stderr = &errBuf
+
+	if err := cmd.Start(); err != nil {
+		d.setPreauthErrorIfSeq(mySeq, "启动预授权失败："+err.Error())
+		return Response{Status: "error", Error: err.Error()}
+	}
+
+	pid := cmd.Process.Pid
+	d.mu.Lock()
+	if d.stopping || d.preauthSeq != mySeq {
+		// Cancelled or daemon stopping while cmd.Start() was in flight -> kill immediately.
+		d.mu.Unlock()
+		_ = syscall.Kill(-pid, syscall.SIGTERM)
+		go func() { _ = cmd.Wait() }()
+		return Response{Status: "ok"}
+	}
+	d.preauthPID = pid
+	d.preauthPGID = pid
+	d.mu.Unlock()
+
+	go func() {
+		waitErr := cmd.Wait()
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		// Ignore stale exit from an older/cancelled run so we never clobber a newer run or flash errors after Cancel.
+		if d.preauthSeq != mySeq {
+			return
+		}
+		if d.preauthPGID == pid {
+			d.preauthPGID = 0
+		}
+		if d.preauthPID == pid {
+			d.preauthPID = 0
+		}
+		if waitErr != nil {
+			msg := strings.TrimSpace(errBuf.String())
+			if msg == "" {
+				msg = "预授权未完成或已取消"
+			}
+			d.preauthProgress = PreauthProgress{
+				Running:   false,
+				LastError: msg,
+			}
+			d.preauthErrUntil = time.Now().Add(15 * time.Second)
+		} else {
+			d.preauthProgress.Running = false
+		}
+	}()
+
+	return Response{Status: "ok"}
+}
+
+func (d *Daemon) handleCancelPreauth() {
+	d.mu.Lock()
+	d.preauthSeq++
+	pgid := d.preauthPGID
+	pid := d.preauthPID
+	d.preauthProgress = PreauthProgress{}
+	d.preauthPID = 0
+	d.preauthPGID = 0
+	d.preauthErrUntil = time.Time{}
+	d.mu.Unlock()
+
+	killPreauthProcess(pgid, pid)
+}
+
+func (d *Daemon) setPreauthErrorIfSeq(seq uint64, msg string) {
+	d.mu.Lock()
+	if d.preauthSeq == seq {
+		d.preauthProgress = PreauthProgress{Running: false, LastError: msg}
+		d.preauthPID = 0
+		d.preauthPGID = 0
+		d.preauthErrUntil = time.Now().Add(15 * time.Second)
+	}
+	d.mu.Unlock()
+}
+
+func (d *Daemon) handlePreauthProgress(p *PreauthProgress, callerPID int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.stopping {
+		return
+	}
+	if p == nil || !p.Running {
+		// Only clear progress if it belongs to a CLI-run preauth or matches current runner.
+		if d.preauthPGID > 0 && callerPID != d.preauthPID && callerPID != d.preauthPGID {
+			// Check if callerPID is a child of current preauth (skip clobbering if another run owns it).
+			if !d.preauthProgress.Running {
+				return
+			}
+		}
+		lastErr := ""
+		if p != nil && p.LastError != "" {
+			lastErr = p.LastError
+			d.preauthErrUntil = time.Now().Add(15 * time.Second)
+		}
+		d.preauthProgress = PreauthProgress{Running: false, LastError: lastErr}
+		if d.preauthPGID == 0 {
+			d.preauthPID = 0
+		}
+		return
+	}
+	// If a daemon-launched run was cancelled (preauthPGID == 0 and Running == false) and a late
+	// progress packet arrives from a dying worker, ignore it if its phase isn't initial waiting_auth.
+	if !d.preauthProgress.Running && d.preauthPGID == 0 && p.Phase != "waiting_auth" && p.Phase != "fetching" {
+		return
+	}
+	wasRunning := d.preauthProgress.Running
+	d.preauthProgress = *p
+	d.preauthErrUntil = time.Time{}
+	if !wasRunning && d.preauthPGID == 0 {
+		d.preauthGen = d.generation
+		if callerPID > 0 {
+			d.preauthPID = callerPID
+			if g, err := syscall.Getpgid(callerPID); err == nil && g == callerPID && g != syscall.Getpgrp() {
+				d.preauthPGID = g
+			}
+		}
+	}
+}
+
+func (d *Daemon) shredSnapshotLocked() {
+	if d.snapshot == nil {
+		return
+	}
+	for id, si := range d.snapshot.cipherItems {
+		zeroBytes(si.ciphertext)
+		delete(d.snapshot.cipherItems, id)
+	}
+	d.snapshot = nil
+}
+
+func (d *Daemon) expireSnapshotLocked(now time.Time) {
+	if d.snapshot == nil || now.Before(d.snapshot.expiresAt) {
+		return
+	}
+	cnt := len(d.snapshot.cipherItems)
+	d.shredSnapshotLocked()
+	if !d.stopping {
+		d.initSnapshotKeyLocked()
+	}
+	d.appendEventLocked(now, "daemon", "预授权到期自动销毁", fmt.Sprintf("%d 条", cnt), "clear", 0)
+}
+
+func (d *Daemon) handlePutSnapshot(payload *vaultindex.SnapshotPayload, caller string) Response {
+	if payload == nil {
+		return Response{Status: "error", Error: "empty snapshot"}
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if d.stopping {
+		return Response{Status: "error", Error: "daemon stopping"}
+	}
+	if !d.cfg.Enabled {
+		return Response{Status: "error", Error: "cache is disabled"}
+	}
+	// If a full clear/mutation occurred after this preauth run started, discard stale snapshot.
+	if (d.preauthProgress.Running || d.preauthPGID > 0) && d.preauthGen != d.generation {
+		d.preauthProgress = PreauthProgress{}
+		d.preauthPID = 0
+		d.preauthPGID = 0
+		return Response{Status: "error", Error: "缓存已在预授权期间被清空，本次快照已丢弃"}
+	}
+
+	ttlSecs := payload.TTLSeconds
+	if ttlSecs <= 0 {
+		ttlSecs = d.cfg.PreauthTTLSeconds
+	}
+	if ttlSecs > config.MaxTTLSeconds {
+		ttlSecs = config.MaxTTLSeconds
+	}
+
+	vaults, err := vaultindex.ParseVaults(payload.VaultsRaw)
+	if err != nil {
+		return Response{Status: "error", Error: err.Error()}
+	}
+
+	// Rotate snapshot key fresh for the new snapshot (old snapshot shredded below).
+	d.shredSnapshotLocked()
+	d.initSnapshotKeyLocked()
+
+	cipherItems := make(map[string]snapshotItem, len(payload.ItemFullJSONs))
+	var snapBytes int64
+	budgetTruncated := false
+	for id, plain := range payload.ItemFullJSONs {
+		need := int64(len(plain))
+		for d.totalBytes+snapBytes+need > d.cfg.MaxTotalBytes && len(d.entries) > 0 {
+			if !d.evictOldestLocked() {
+				break
+			}
+		}
+		if d.totalBytes+snapBytes+need > d.cfg.MaxTotalBytes {
+			budgetTruncated = true
+			break
+		}
+		sealed, err := d.encryptSnapshotLocked(plain)
+		if err != nil {
+			for k, si := range cipherItems {
+				zeroBytes(si.ciphertext)
+				delete(cipherItems, k)
+			}
+			return Response{Status: "error", Error: "encrypt snapshot item failed"}
+		}
+		cipherItems[id] = snapshotItem{ciphertext: sealed, plainSize: len(plain)}
+		snapBytes += need
+	}
+
+	// Only retain summaries whose full JSON made it into cipherItems.
+	keptMeta := make([]vaultindex.ItemMeta, 0, len(payload.ItemSummaries))
+	for _, m := range payload.ItemSummaries {
+		if _, ok := cipherItems[m.ID]; ok {
+			keptMeta = append(keptMeta, m)
+		}
+	}
+
+	incomplete := payload.Incomplete || budgetTruncated || (len(payload.ItemSummaries) > len(keptMeta))
+	now := time.Now()
+	d.snapshot = &encryptedSnapshot{
+		scope:       payload.Scope,
+		scopeLabel:  payload.ScopeLabel,
+		categories:  payload.Categories,
+		vaultFilter: payload.VaultFilter,
+		tagsFilter:  payload.TagsFilter,
+		index: &vaultindex.IndexState{
+			AccountScope: payload.AccountScope,
+			Categories:   payload.Categories,
+			VaultFilter:  payload.VaultFilter,
+			TagsFilter:   payload.TagsFilter,
+			Incomplete:   incomplete,
+			Vaults:       vaults,
+			VaultsRaw:    payload.VaultsRaw,
+			WhoamiRaw:    payload.WhoamiRaw,
+			AccountsRaw:  payload.AccountsRaw,
+			Items:        keptMeta,
+		},
+		cipherItems: cipherItems,
+		totalBytes:  snapBytes,
+		createdAt:   now,
+		expiresAt:   now.Add(time.Duration(ttlSecs) * time.Second),
+		ttlSeconds:  ttlSecs,
+		keepOnLock:  payload.KeepOnLock,
+	}
+
+	d.preauthProgress = PreauthProgress{}
+	d.preauthPID = 0
+	d.preauthPGID = 0
+	label := payload.ScopeLabel
+	if label == "" {
+		label = "全量预授权"
+	}
+	eventCaller := caller
+	if strings.TrimSpace(payload.CallerHint) != "" {
+		eventCaller = strings.TrimSpace(payload.CallerHint)
+	}
+	d.appendEventLocked(now, eventCaller, "一键预授权", fmt.Sprintf("%s · %d 条", label, len(cipherItems)), "preauth", int(snapBytes))
+	summary := d.snapshotSummaryLocked(now)
+	return Response{Status: "ok", Snapshot: summary}
+}
+
+func (d *Daemon) handleDeleteSnapshotItem(itemID, caller string) bool {
+	if itemID == "" {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.snapshot == nil {
+		return false
+	}
+	si, exists := d.snapshot.cipherItems[itemID]
+	if !exists {
+		return false
+	}
+	d.snapshot.totalBytes -= int64(si.plainSize)
+	if d.snapshot.totalBytes < 0 {
+		d.snapshot.totalBytes = 0
+	}
+	zeroBytes(si.ciphertext)
+	delete(d.snapshot.cipherItems, itemID)
+
+	title := itemID
+	nextItems := make([]vaultindex.ItemMeta, 0, len(d.snapshot.index.Items))
+	for _, it := range d.snapshot.index.Items {
+		if it.ID == itemID {
+			if it.Title != "" {
+				if it.VaultName != "" {
+					title = fmt.Sprintf("%s (%s)", it.Title, it.VaultName)
+				} else {
+					title = it.Title
+				}
+			}
+			continue
+		}
+		nextItems = append(nextItems, it)
+	}
+	d.snapshot.index.Items = nextItems
+	d.snapshot.index.Incomplete = true
+
+	// If the last item was removed, retire the empty snapshot cleanly and rotate snapshot key.
+	if len(d.snapshot.cipherItems) == 0 {
+		d.shredSnapshotLocked()
+		d.initSnapshotKeyLocked()
+	}
+
+	d.appendEventLocked(time.Now(), caller, "移出预授权索引", title, "delete", 0)
+	return true
+}
+
+func (d *Daemon) snapshotSummaryLocked(now time.Time) *vaultindex.SnapshotSummary {
+	d.expireSnapshotLocked(now)
+	if d.snapshot == nil {
+		return &vaultindex.SnapshotSummary{Active: false}
+	}
+	rem := int64(d.snapshot.expiresAt.Sub(now).Seconds())
+	if rem < 0 {
+		rem = 0
+	}
+	views := make([]vaultindex.SnapshotItemView, 0, len(d.snapshot.index.Items))
+	for _, it := range d.snapshot.index.Items {
+		views = append(views, vaultindex.SnapshotItemView{
+			ID:        it.ID,
+			Title:     it.Title,
+			VaultName: it.VaultName,
+			Category:  it.Category,
+			Tags:      it.Tags,
+		})
+	}
+	sort.Slice(views, func(i, j int) bool {
+		li := strings.ToLower(views[i].Title)
+		lj := strings.ToLower(views[j].Title)
+		if li == lj {
+			return views[i].ID < views[j].ID
+		}
+		return li < lj
+	})
+	return &vaultindex.SnapshotSummary{
+		Active:           true,
+		Scope:            d.snapshot.scope,
+		ScopeLabel:       d.snapshot.scopeLabel,
+		Categories:       d.snapshot.categories,
+		VaultFilter:      d.snapshot.vaultFilter,
+		TagsFilter:       d.snapshot.tagsFilter,
+		ItemCount:        len(d.snapshot.cipherItems),
+		VaultCount:       len(d.snapshot.index.Vaults),
+		TotalBytes:       d.snapshot.totalBytes,
+		CreatedAt:        d.snapshot.createdAt.Format(time.RFC3339),
+		ExpiresAt:        d.snapshot.expiresAt.Format(time.RFC3339),
+		TTLSeconds:       d.snapshot.ttlSeconds,
+		RemainingSeconds: rem,
+		KeepOnLock:       d.snapshot.keepOnLock,
+		Items:            views,
+	}
+}
+
+func (d *Daemon) handleClear(caller, reason, source string) int {
+	d.mu.Lock()
+	now := time.Now()
+
+	// Authoritative daemon-side check for clear_on_screen_lock (immune to stale App config).
+	if source == "screen_lock" && !d.cfg.ClearOnScreenLock {
+		d.mu.Unlock()
+		return 0
+	}
+
+	// Prune already-expired entries and expired snapshot first so emptiness/counts are exact.
+	for k, e := range d.entries {
+		if !now.Before(e.expiresAt) {
+			d.deleteEntryLocked(k, e)
+		}
+	}
+	d.expireSnapshotLocked(now)
+
+	// Unattended mode: on screen_lock with active keepOnLock snapshot, STILL shred on-demand
+	// d.entries (rotating d.masterKey!) while keeping ONLY the encrypted pre-auth snapshot.
+	if source == "screen_lock" && d.snapshot != nil && d.snapshot.keepOnLock {
+		clearedEntries := len(d.entries)
+		if clearedEntries > 0 {
+			d.generation++
+			for k, e := range d.entries {
+				zeroBytes(e.ciphertext)
+				delete(d.entries, k)
+			}
+			d.totalBytes = 0
+			d.initKeyLocked()
+		}
+		rem := time.Duration(int64(d.snapshot.expiresAt.Sub(now).Seconds())) * time.Second
+		hint := fmt.Sprintf("剩余 %s", rem)
+		if clearedEntries > 0 {
+			hint = fmt.Sprintf("已清 %d 条临时缓存 · 索引剩余 %s", clearedEntries, rem)
+		}
+		d.appendEventLocked(now, caller, "锁屏保留（挂机模式）", hint, "keep", 0)
+		d.mu.Unlock()
+		return clearedEntries
+	}
+
+	// Skip noisy audit events when screen-lock fires while RAM is already completely empty.
+	if source == "screen_lock" && len(d.entries) == 0 && d.snapshot == nil {
+		d.mu.Unlock()
+		return 0
+	}
+
+	d.generation++
+	// Full clear also cancels any in-flight preauth so pre-clear secrets can never resurrect.
+	d.preauthSeq++
+	pgid := d.preauthPGID
+	pid := d.preauthPID
+	if d.preauthProgress.Running {
+		d.preauthProgress = PreauthProgress{}
+		d.preauthPID = 0
+		d.preauthPGID = 0
+	}
+
+	n := len(d.entries)
+	snapN := 0
+	if d.snapshot != nil {
+		snapN = len(d.snapshot.cipherItems)
+		d.shredSnapshotLocked()
+	}
+	for k, e := range d.entries {
+		zeroBytes(e.ciphertext)
+		delete(d.entries, k)
+	}
+	d.totalBytes = 0
+	d.initKeyLocked()
+	d.initSnapshotKeyLocked()
+	if reason == "" {
+		reason = "清空缓存"
+	}
+	hint := fmt.Sprintf("%d 条", n)
+	if snapN > 0 {
+		hint = fmt.Sprintf("%d 条 + 索引 %d 条", n, snapN)
+	}
+	d.appendEventLocked(now, caller, reason, hint, "clear", 0)
+	d.mu.Unlock()
+
+	if pgid > 0 || pid > 0 {
+		killPreauthProcess(pgid, pid)
+	}
+	return n + snapN
+}
+
+func (d *Daemon) handleReloadConfig() *DaemonStats {
+	newCfg := config.Load()
+	d.mu.Lock()
+	d.cfg = newCfg
+	for len(d.entries) > d.cfg.MaxEntries || (d.totalBytes+d.snapshotBytesLocked() > d.cfg.MaxTotalBytes && len(d.entries) > 0) {
+		if !d.evictOldestLocked() {
+			break
+		}
+	}
+	d.mu.Unlock()
+	return d.handleStatus()
+}
+
+func (d *Daemon) handleStatus() *DaemonStats {
+	now := time.Now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if now.Format("2006-01-02") != d.todayDate {
+		d.todayDate = now.Format("2006-01-02")
+		d.todayHits = 0
+		d.todayMisses = 0
+	}
+
+	items := make([]CachedItemSummary, 0, len(d.entries))
+	for k, e := range d.entries {
+		if !now.Before(e.expiresAt) {
+			d.deleteEntryLocked(k, e)
+			continue
+		}
+		rem := int64(e.expiresAt.Sub(now).Seconds())
+		if rem < 0 {
+			rem = 0
+		}
+		summary := e.summary
+		if summary == "" {
+			summary = "op"
+		}
+		items = append(items, CachedItemSummary{
+			ID:               e.id,
+			Summary:          summary,
+			TargetHint:       e.targetHint,
+			CreatedAt:        e.createdAt.Format(time.RFC3339),
+			ExpiresAt:        e.expiresAt.Format(time.RFC3339),
+			TTLSeconds:       e.ttlSeconds,
+			RemainingSeconds: rem,
+			SizeBytes:        e.plainSize,
+		})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].CreatedAt == items[j].CreatedAt {
+			return items[i].ID < items[j].ID
+		}
+		return items[i].CreatedAt > items[j].CreatedAt
+	})
+
+	// Build last 12 hours chart series (chronological).
+	hourly := make([]HourlyBucket, 0, 12)
+	for offset := 11; offset >= 0; offset-- {
+		t := now.Add(-time.Duration(offset) * time.Hour)
+		hk := t.Format("2006-01-02T15")
+		b := HourlyBucket{Hour: t.Format("15:00")}
+		if hs, ok := d.hourly[hk]; ok {
+			b.Hits = hs.hits
+			b.Misses = hs.misses
+		}
+		hourly = append(hourly, b)
+	}
+
+	// Copy recent events newest-first.
+	recent := make([]ActivityEvent, 0, len(d.events))
+	for i := len(d.events) - 1; i >= 0; i-- {
+		recent = append(recent, d.events[i])
+	}
+
+	snapSummary := d.snapshotSummaryLocked(now)
+	totalMem := d.totalBytes
+	if snapSummary.Active {
+		totalMem += snapSummary.TotalBytes
+	}
+
+	progCopy := d.preauthProgress
+	if !progCopy.Running && progCopy.LastError != "" && !d.preauthErrUntil.IsZero() && now.After(d.preauthErrUntil) {
+		d.preauthProgress.LastError = ""
+		progCopy.LastError = ""
+	}
+	return &DaemonStats{
+		DaemonVersion:     DaemonVersion,
+		ProtocolVersion:   ProtocolVersion,
+		PID:               os.Getpid(),
+		StartedAt:         d.startedAt.Format(time.RFC3339),
+		UptimeSeconds:     int64(now.Sub(d.startedAt).Seconds()),
+		DefaultTTLSeconds: d.cfg.TTLSeconds,
+		Entries:           len(d.entries),
+		TotalBytes:        totalMem,
+		Inflight:          len(d.inflight),
+		Hits:              d.hits,
+		Misses:            d.misses,
+		TodayHits:         d.todayHits,
+		TodayMisses:       d.todayMisses,
+		Socket:            d.sockPath,
+		Config:            d.cfg,
+		Snapshot:          snapSummary,
+		PreauthProgress:   &progCopy,
+		Items:             items,
+		Hourly:            hourly,
+		RecentEvents:      recent,
+	}
+}
+
+func (d *Daemon) writeResp(conn net.Conn, resp Response) {
+	b, err := json.Marshal(resp)
+	if err != nil {
+		return
+	}
+	orig := b
+	b = append(b, '\n')
+	defer func() {
+		zeroBytes(orig)
+		zeroBytes(b)
+	}()
+	_, _ = conn.Write(b)
+}
+
+func randomToken() string {
+	var buf [16]byte
+	_, _ = rand.Read(buf[:])
+	return hex.EncodeToString(buf[:])
+}

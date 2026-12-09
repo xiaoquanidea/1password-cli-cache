@@ -1,0 +1,145 @@
+package classify
+
+import "testing"
+
+func TestClassify(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		env  []string
+		want Action
+	}{
+		{"empty", nil, nil, ActionPassthrough},
+		{"help flag", []string{"item", "get", "foo", "--help"}, nil, ActionPassthrough},
+		{"help on mutate does not clear", []string{"item", "delete", "--help"}, nil, ActionPassthrough},
+		{"version flag", []string{"--version"}, nil, ActionPassthrough},
+		{"debug flag on read", []string{"item", "get", "foo", "--debug"}, nil, ActionPassthrough},
+		{"OP_DEBUG=true on read", []string{"item", "get", "foo"}, []string{"OP_DEBUG=true"}, ActionPassthrough},
+		{"op cache false flag", []string{"item", "get", "foo", "--cache=false"}, nil, ActionPassthrough},
+		{"op cache FALSE uppercase", []string{"item", "get", "foo", "--cache=FALSE"}, nil, ActionPassthrough},
+		{"OP_NO_CACHE", []string{"item", "get", "foo"}, []string{"OP_NO_CACHE=1"}, ActionPassthrough},
+		{"OP_CACHE_DISABLE", []string{"read", "op://Private/App/pass"}, []string{"OP_CACHE_DISABLE=true"}, ActionPassthrough},
+		{"OP_CACHE=false", []string{"read", "op://Private/App/pass"}, []string{"OP_CACHE=false"}, ActionPassthrough},
+
+		{"item get basic", []string{"item", "get", "abc123", "--format", "json"}, nil, ActionCacheable},
+		{"item get with global flags before subcmd", []string{"--account", "my", "--format", "json", "item", "get", "abc123"}, nil, ActionCacheable},
+		{"item get fields", []string{"item", "get", "Netflix", "--fields", "label=username,label=password", "--reveal"}, nil, ActionCacheable},
+		{"item get share-link passthrough", []string{"item", "get", "abc123", "--share-link"}, nil, ActionPassthrough},
+		{"item get otp flag", []string{"item", "get", "Google", "--otp"}, nil, ActionPassthrough},
+		{"item get otp field type", []string{"item", "get", "Google", "--fields", "type=otp"}, nil, ActionPassthrough},
+		{"item get otp field short", []string{"item", "get", "Google", "--fields", "otp"}, nil, ActionPassthrough},
+		{"item get otp field chinese", []string{"item", "get", "Google", "--fields", "label=验证码"}, nil, ActionPassthrough},
+		{"item get stdin dash", []string{"item", "get", "-"}, nil, ActionPassthrough},
+		{"item get stdin implicit", []string{"item", "get", "--format", "json"}, nil, ActionPassthrough},
+		{"item list", []string{"item", "list", "--format", "json"}, nil, ActionCacheable},
+		{"item ls alias", []string{"item", "ls", "--format", "json"}, nil, ActionCacheable},
+		{"item list with categories", []string{"item", "list", "--categories", "Login", "--vault", "Private"}, nil, ActionCacheable},
+
+		{"read basic", []string{"read", "op://Private/GitLab/password"}, nil, ActionCacheable},
+		{"read no newline", []string{"read", "-n", "op://Private/GitLab/password"}, nil, ActionCacheable},
+		{"read combined -nf", []string{"read", "-nf", "op://Private/GitLab/password"}, nil, ActionCacheable},
+		{"read combined -no passthrough", []string{"read", "-no", "/tmp/x", "op://Private/GitLab/password"}, nil, ActionPassthrough},
+		{"read otp attr", []string{"read", "op://Private/GitLab/one-time password?attribute=otp"}, nil, ActionPassthrough},
+		{"read otp url-encoded", []string{"read", "op://Private/GitLab/one-time%20password?attribute%3Dotp"}, nil, ActionPassthrough},
+		{"read otp chinese", []string{"read", "op://Private/GitLab/动态码"}, nil, ActionPassthrough},
+		{"read out-file", []string{"read", "-o", "/tmp/x", "op://Private/GitLab/key"}, nil, ActionPassthrough},
+		{"read out-file eq", []string{"read", "--out-file=/tmp/x", "op://Private/GitLab/key"}, nil, ActionPassthrough},
+
+		{"vault list", []string{"vault", "list", "--format", "json"}, nil, ActionCacheable},
+		{"vault ls alias", []string{"vault", "ls"}, nil, ActionCacheable},
+		{"vault get", []string{"vault", "get", "Private"}, nil, ActionCacheable},
+		{"account list", []string{"account", "list"}, nil, ActionCacheable},
+		{"account get no args", []string{"account", "get"}, nil, ActionCacheable},
+		{"user get --me", []string{"user", "get", "--me"}, nil, ActionCacheable},
+		{"whoami", []string{"whoami"}, nil, ActionCacheable},
+
+		{"run passthrough", []string{"run", "--", "env"}, nil, ActionPassthrough},
+		{"inject passthrough", []string{"inject", "-i", "in.tpl"}, nil, ActionPassthrough},
+		{"plugin run passthrough", []string{"plugin", "run", "--", "aws", "sts", "get-caller-identity"}, nil, ActionPassthrough},
+		{"service-account ratelimit passthrough", []string{"service-account", "ratelimit"}, nil, ActionPassthrough},
+		{"document get passthrough", []string{"document", "get", "mydoc"}, nil, ActionPassthrough},
+
+		{"signin mutate", []string{"signin", "--account", "work"}, nil, ActionMutate},
+		{"signout mutate", []string{"signout"}, nil, ActionMutate},
+		{"item edit mutate", []string{"item", "edit", "foo", "password=bar"}, nil, ActionMutate},
+		{"item edit mutate even with OP_NO_CACHE", []string{"item", "edit", "foo", "password=bar"}, []string{"OP_NO_CACHE=1"}, ActionMutate},
+		{"item delete mutate even with --debug", []string{"item", "delete", "foo", "--debug"}, nil, ActionMutate},
+		{"item create mutate", []string{"item", "create", "--category=login"}, nil, ActionMutate},
+		{"vault delete mutate", []string{"vault", "delete", "temp"}, nil, ActionMutate},
+
+		// Future-proofing: unknown commands and unknown flags pass through safely;
+		// unknown management subcommands conservatively clear cache.
+		{"future top-level command", []string{"passkey", "list"}, nil, ActionPassthrough},
+		{"future unknown global flag", []string{"--new-global-flag", "val", "item", "get", "foo"}, nil, ActionPassthrough},
+		{"future unknown flag on item get", []string{"item", "get", "foo", "--future-flag"}, nil, ActionPassthrough},
+		{"future unknown value flag on read", []string{"read", "--future-out", "/tmp/x", "op://Private/App/pass"}, nil, ActionPassthrough},
+		{"future unknown management subcommand", []string{"item", "rotate", "foo"}, nil, ActionMutate},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Classify(tc.args, tc.env)
+			if got != tc.want {
+				t.Fatalf("Classify(%v) = %v, want %v", tc.args, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTieredListClassification(t *testing.T) {
+	if !Analyze([]string{"item", "list"}, nil).IsList {
+		t.Fatal("item list should be IsList=true")
+	}
+	if !Analyze([]string{"item", "ls"}, nil).IsList {
+		t.Fatal("item ls should be IsList=true")
+	}
+	if !Analyze([]string{"whoami"}, nil).IsList {
+		t.Fatal("whoami should be IsList=true")
+	}
+	if Analyze([]string{"item", "get", "abc"}, nil).IsList {
+		t.Fatal("item get should be IsList=false")
+	}
+	if Analyze([]string{"read", "op://Personal/App/pass"}, nil).IsList {
+		t.Fatal("op read should be IsList=false")
+	}
+}
+
+func TestContainsOTPOutput(t *testing.T) {
+	if !ContainsOTPOutput("item get", []byte(`{"fields":[{"type":"OTP","totp":"123456"}]}`)) {
+		t.Fatal("expected JSON OTP field to be detected")
+	}
+	if !ContainsOTPOutput("read", []byte("otpauth://totp/Example:alice?secret=JBSWY3DPEHPK3PXP")) {
+		t.Fatal("expected otpauth URI to be detected")
+	}
+	if ContainsOTPOutput("item get", []byte(`{"fields":[{"type":"CONCEALED","value":"hunter2"}]}`)) {
+		t.Fatal("normal password JSON should not trigger OTP filter")
+	}
+}
+
+func TestCacheKeyIsolation(t *testing.T) {
+	k1 := CacheKey([]string{"item", "get", "foo"}, []string{"OP_ACCOUNT=a", "HOME=/Users/a"}, "/opt/homebrew/Caskroom/1password-cli/2.43.0/op")
+	k2 := CacheKey([]string{"item", "get", "foo"}, []string{"OP_ACCOUNT=b", "HOME=/Users/a"}, "/opt/homebrew/Caskroom/1password-cli/2.43.0/op")
+	k3 := CacheKey([]string{"item", "get", "foo"}, []string{"OP_ACCOUNT=a", "HOME=/Users/a", "OP_CACHE_DEBUG=1"}, "/opt/homebrew/Caskroom/1password-cli/2.43.0/op")
+	k4 := CacheKey([]string{"item", "get", "foo"}, []string{"OP_ACCOUNT=a", "HOME=/Users/a"}, "/opt/homebrew/Caskroom/1password-cli/2.44.0/op")
+	k5 := CacheKey([]string{"item", "get", "foo"}, []string{"OP_ACCOUNT=a", "HOME=/Users/b"}, "/opt/homebrew/Caskroom/1password-cli/2.43.0/op")
+
+	if k1 == k2 {
+		t.Fatal("different OP_ACCOUNT must produce different cache keys")
+	}
+	if k1 != k3 {
+		t.Fatal("wrapper-only env vars should not change cache key")
+	}
+	if k1 == k4 {
+		t.Fatal("different real op binary path (version upgrade) must produce different cache keys")
+	}
+	if k1 == k5 {
+		t.Fatal("different HOME must produce different cache keys")
+	}
+}
+
+func TestSummaryNeverLeaksUnknownFlagArgs(t *testing.T) {
+	s := Summary([]string{"--unknown-flag", "super-secret-value", "item", "get", "foo"})
+	if s != "op" {
+		t.Fatalf("Summary leaked unknown flag arg: got %q", s)
+	}
+}
