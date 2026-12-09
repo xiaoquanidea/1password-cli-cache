@@ -40,7 +40,7 @@
 brew tap xiaoquanidea/1password-cli-cache https://github.com/xiaoquanidea/1password-cli-cache
 
 # 2. 安装 CLI（以及可选的 macOS 独立主窗口 & 菜单栏 App）
-brew install xiaoquanidea/1password-cli-cache/onepassword-cli-cache
+brew install --formula xiaoquanidea/1password-cli-cache/onepassword-cli-cache
 brew install --cask --no-quarantine xiaoquanidea/1password-cli-cache/onepassword-cli-cache
 
 # 3. 安装透明包装软链接 ~/.local/bin/op（不覆盖官方 /opt/homebrew/bin/op）
@@ -63,7 +63,7 @@ open -a "1Password CLI Cache"
 
 ```bash
 brew update
-brew upgrade xiaoquanidea/1password-cli-cache/onepassword-cli-cache
+brew upgrade --formula xiaoquanidea/1password-cli-cache/onepassword-cli-cache
 brew upgrade --cask --no-quarantine xiaoquanidea/1password-cli-cache/onepassword-cli-cache
 onepassword-cli-cache restart
 ```

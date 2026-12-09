@@ -41,7 +41,7 @@ Every push to `main` automatically builds Universal macOS binaries, publishes a 
 brew tap xiaoquanidea/1password-cli-cache https://github.com/xiaoquanidea/1password-cli-cache
 
 # 2. Install the CLI (and optionally the macOS Dashboard & Menu Bar App)
-brew install xiaoquanidea/1password-cli-cache/onepassword-cli-cache
+brew install --formula xiaoquanidea/1password-cli-cache/onepassword-cli-cache
 brew install --cask --no-quarantine xiaoquanidea/1password-cli-cache/onepassword-cli-cache
 
 # 3. Install the transparent ~/.local/bin/op shim (does not overwrite official /opt/homebrew/bin/op)
@@ -64,7 +64,7 @@ open -a "1Password CLI Cache"
 
 ```bash
 brew update
-brew upgrade xiaoquanidea/1password-cli-cache/onepassword-cli-cache
+brew upgrade --formula xiaoquanidea/1password-cli-cache/onepassword-cli-cache
 brew upgrade --cask --no-quarantine xiaoquanidea/1password-cli-cache/onepassword-cli-cache
 onepassword-cli-cache restart
 ```

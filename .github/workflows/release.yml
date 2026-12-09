@@ -210,7 +210,7 @@ jobs:
             desc "Native macOS dashboard and menu bar app for onepassword-cli-cache"
             homepage "https://github.com/${{ github.repository }}"
 
-            depends_on macos: ">= :ventura"
+            depends_on macos: :ventura
             depends_on formula: "${{ github.repository }}/onepassword-cli-cache"
 
             app "1Password CLI Cache.app"

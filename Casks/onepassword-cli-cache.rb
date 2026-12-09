@@ -7,7 +7,7 @@ cask "onepassword-cli-cache" do
   desc "Native macOS dashboard and menu bar app for onepassword-cli-cache"
   homepage "https://github.com/xiaoquanidea/1password-cli-cache"
 
-  depends_on macos: ">= :ventura"
+  depends_on macos: :ventura
   depends_on formula: "xiaoquanidea/1password-cli-cache/onepassword-cli-cache"
 
   app "1Password CLI Cache.app"
