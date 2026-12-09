@@ -1,14 +1,14 @@
 INSTALL_DIR ?= $(HOME)/.local/bin
 APP_INSTALL_DIR ?= /Applications
-BINARY := onepassword-cli-cache
+BINARY := 1password-cli-cache
 APP_NAME := 1Password CLI Cache.app
-APP_EXEC := OnePasswordCLICache
+APP_EXEC := 1PasswordCLICache
 
 .PHONY: build test verify-e2e verify-all install uninstall build-app install-app uninstall-app install-all clean
 
 build:
 	@mkdir -p bin
-	go build -trimpath -o bin/$(BINARY) ./cmd/onepassword-cli-cache
+	go build -trimpath -o bin/$(BINARY) ./cmd/1password-cli-cache
 
 test:
 	go test -race -v ./...
@@ -83,7 +83,7 @@ install-app: build-app
 
 uninstall-app:
 	-pkill -x "$(APP_EXEC)" 2>/dev/null || true
-	rm -f "$(HOME)/Library/LaunchAgents/com.xiaoquanidea.onepassword-cli-cache.app.plist"
+	rm -f "$(HOME)/Library/LaunchAgents/com.xiaoquanidea.1password-cli-cache.app.plist"
 	rm -rf "$(APP_INSTALL_DIR)/$(APP_NAME)"
 	@echo "Removed $(APP_INSTALL_DIR)/$(APP_NAME)"
 

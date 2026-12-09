@@ -21,24 +21,23 @@ Eliminate repetitive Touch ID prompts when terminals, scripts, and AI coding age
 
 ## Quick Start (Homebrew)
 
-Every push to `main` automatically builds Universal macOS binaries, publishes a GitHub Release, and updates the Homebrew Formula & Cask in this repository.
+Every push to `main` automatically builds Universal macOS binaries (both CLI & App), publishes a GitHub Release, and updates the Homebrew Cask in this repository.
 
 ```bash
 # 1. Tap this repository (if prompted by Homebrew trust policy, run: brew trust xiaoquanidea/1password-cli-cache)
 brew tap xiaoquanidea/1password-cli-cache https://github.com/xiaoquanidea/1password-cli-cache
 
-# 2. Install CLI + optional macOS Dashboard & Menu Bar App
-brew install --formula xiaoquanidea/1password-cli-cache/onepassword-cli-cache
-brew install --cask --no-quarantine xiaoquanidea/1password-cli-cache/onepassword-cli-cache
+# 2. Install BOTH the CLI (`1password-cli-cache`) and the macOS App (`1Password CLI Cache.app`)
+brew install --cask --no-quarantine xiaoquanidea/1password-cli-cache/1password-cli-cache
 
 # 3. Install the transparent ~/.local/bin/op shim (does not overwrite official /opt/homebrew/bin/op)
-onepassword-cli-cache shim install
+1password-cli-cache shim install
 
 # 4. Ensure ~/.local/bin precedes Homebrew in PATH (~/.zshrc)
 export PATH="$HOME/.local/bin:$PATH"
 
 # 5. Verify & open the App
-onepassword-cli-cache doctor
+1password-cli-cache doctor
 open -a "1Password CLI Cache"
 ```
 
@@ -52,14 +51,12 @@ open -a "1Password CLI Cache"
 ```bash
 # Upgrade to the latest release
 brew update
-brew upgrade --formula xiaoquanidea/1password-cli-cache/onepassword-cli-cache
-brew upgrade --cask --no-quarantine xiaoquanidea/1password-cli-cache/onepassword-cli-cache
-onepassword-cli-cache restart
+brew upgrade --cask --no-quarantine xiaoquanidea/1password-cli-cache/1password-cli-cache
+1password-cli-cache restart
 
 # Uninstall completely
-onepassword-cli-cache shim uninstall
-brew uninstall --cask onepassword-cli-cache
-brew uninstall onepassword-cli-cache
+1password-cli-cache shim uninstall
+brew uninstall --cask 1password-cli-cache
 brew untap xiaoquanidea/1password-cli-cache
 ```
 
@@ -90,17 +87,17 @@ Like `ssh-agent` or `sudo` timestamp caching, any **non-sandboxed local process 
 ## Management Commands
 
 ```bash
-onepassword-cli-cache preauth [--scope=work|dev|all] [--ttl=8h] [--keep-on-lock=true]
-onepassword-cli-cache status [--json] [--fast]   # Show daemon status, snapshot, stats, and audit log
-onepassword-cli-cache delete-index <item-id>     # Evict a single item from the pre-auth encrypted index
-onepassword-cli-cache delete <entry-id>          # Evict a single on-demand cached entry
-onepassword-cli-cache clear                      # Shred RAM keys and wipe all cached secrets immediately
-onepassword-cli-cache shim install|uninstall|status
-onepassword-cli-cache doctor                     # Diagnose PATH, official op, daemon, and App status
-onepassword-cli-cache config show|set|reset|ack-op-version
-onepassword-cli-cache start|stop|restart         # Manage background daemon
-onepassword-cli-cache real                       # Print resolved official op binary path
-onepassword-cli-cache version                    # Print version
+1password-cli-cache preauth [--scope=work|dev|all] [--ttl=8h] [--keep-on-lock=true]
+1password-cli-cache status [--json] [--fast]   # Show daemon status, snapshot, stats, and audit log
+1password-cli-cache delete-index <item-id>     # Evict a single item from the pre-auth encrypted index
+1password-cli-cache delete <entry-id>          # Evict a single on-demand cached entry
+1password-cli-cache clear                      # Shred RAM keys and wipe all cached secrets immediately
+1password-cli-cache shim install|uninstall|status
+1password-cli-cache doctor                     # Diagnose PATH, official op, daemon, and App status
+1password-cli-cache config show|set|reset|ack-op-version
+1password-cli-cache start|stop|restart         # Manage background daemon
+1password-cli-cache real                       # Print resolved official op binary path
+1password-cli-cache version                    # Print version
 ```
 
 ## Environment Variables
@@ -108,7 +105,7 @@ onepassword-cli-cache version                    # Print version
 | Variable | Default | Description |
 |---|---|---|
 | `OP_CACHE_TTL` | config (`4h`) | Override on-demand cache lifetime (`2h`, `30m`, or seconds) |
-| `OP_CACHE_CONFIG` | `~/.config/onepassword-cli-cache/config.json` | Override config file path |
+| `OP_CACHE_CONFIG` | `~/.config/1password-cli-cache/config.json` | Override config file path |
 | `OP_NO_CACHE=1` | unset | Bypass cache for a single command |
 | `OP_CACHE_DISABLE=1` | unset | Alias for `OP_NO_CACHE=1` |
 | `OP_CACHE_DEBUG=1` | unset | Print cache hit/miss/action diagnostics to stderr |
@@ -121,7 +118,7 @@ Requires macOS 13+, Go 1.25+, and Xcode Command Line Tools.
 
 ```bash
 make verify-all      # Run Go -race tests, isolated E2E suite, and Swift contract tests
-make install-all     # Install ~/.local/bin/onepassword-cli-cache, ~/.local/bin/op, and /Applications/1Password CLI Cache.app
+make install-all     # Install ~/.local/bin/1password-cli-cache, ~/.local/bin/op, and /Applications/1Password CLI Cache.app
 open -a "1Password CLI Cache"
 ```
 

@@ -463,14 +463,14 @@ final class CacheService: ObservableObject {
     var cliBinaryPath: String {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let candidates = [
-            "\(home)/.local/bin/onepassword-cli-cache",
-            "/opt/homebrew/bin/onepassword-cli-cache",
-            "/usr/local/bin/onepassword-cli-cache",
+            "\(home)/.local/bin/1password-cli-cache",
+            "/opt/homebrew/bin/1password-cli-cache",
+            "/usr/local/bin/1password-cli-cache",
         ]
         for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
             return path
         }
-        return "\(home)/.local/bin/onepassword-cli-cache"
+        return "\(home)/.local/bin/1password-cli-cache"
     }
 
     var defaultSocketPath: String {
@@ -755,7 +755,7 @@ final class CacheService: ObservableObject {
     }
 
     func setLaunchAtLogin(_ enable: Bool) {
-        let legacyPlist = "\(FileManager.default.homeDirectoryForCurrentUser.path)/Library/LaunchAgents/com.xiaoquanidea.onepassword-cli-cache.app.plist"
+        let legacyPlist = "\(FileManager.default.homeDirectoryForCurrentUser.path)/Library/LaunchAgents/com.xiaoquanidea.1password-cli-cache.app.plist"
         try? FileManager.default.removeItem(atPath: legacyPlist)
 
         do {
@@ -782,7 +782,7 @@ final class CacheService: ObservableObject {
     }
 
     func revealConfigFile() {
-        let path = status?.configPath ?? "\(FileManager.default.homeDirectoryForCurrentUser.path)/.config/onepassword-cli-cache/config.json"
+        let path = status?.configPath ?? "\(FileManager.default.homeDirectoryForCurrentUser.path)/.config/1password-cli-cache/config.json"
         let fileURL = URL(fileURLWithPath: path)
         if FileManager.default.fileExists(atPath: path) {
             NSWorkspace.shared.activateFileViewerSelecting([fileURL])

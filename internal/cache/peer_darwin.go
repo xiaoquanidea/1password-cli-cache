@@ -162,7 +162,7 @@ func resolveCallerNameUncached(pid int) string {
 		fullComm := strings.TrimSpace(line[spIdx+1:])
 		comm := filepath.Base(strings.TrimPrefix(fullComm, "-"))
 
-		if comm != "" && comm != "op" && comm != "onepassword-cli-cache" {
+		if comm != "" && comm != "op" && comm != "1password-cli-cache" {
 			if fallback == "" {
 				fallback = friendlyAppName(comm)
 			}
@@ -248,7 +248,7 @@ func isKnownAgentOrApp(lower string) bool {
 		lower == "agy",
 		strings.Contains(lower, "grok"),
 		strings.Contains(lower, "cursor"),
-		strings.Contains(lower, "onepasswordclicache"),
+		strings.Contains(lower, "1passwordclicache"),
 		strings.Contains(lower, "rex"),
 		lower == "terminal",
 		strings.Contains(lower, "iterm"),
@@ -263,7 +263,7 @@ func isKnownAgentOrApp(lower string) bool {
 func friendlyAppName(comm string) string {
 	lower := strings.ToLower(comm)
 	switch {
-	case lower == "onepasswordclicache":
+	case lower == "1passwordclicache":
 		return "本应用"
 	case lower == "agy" || strings.Contains(lower, "antigravity"):
 		return "AGY"

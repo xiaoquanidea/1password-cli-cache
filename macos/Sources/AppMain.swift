@@ -3,7 +3,7 @@ import Carbon
 import SwiftUI
 import UserNotifications
 
-private let reopenDashboardNotification = NSNotification.Name("com.xiaoquanidea.onepassword-cli-cache.openDashboard")
+private let reopenDashboardNotification = NSNotification.Name("com.xiaoquanidea.1password-cli-cache.openDashboard")
 
 @MainActor
 final class DashboardWindowManager: NSObject, NSWindowDelegate {
@@ -149,7 +149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 }
 
 @main
-struct OnePasswordCLICacheApp: App {
+struct CLICacheApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @ObservedObject private var service = AppStore.service
 

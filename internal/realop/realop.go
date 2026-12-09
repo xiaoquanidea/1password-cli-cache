@@ -21,7 +21,7 @@ func Find() (string, error) {
 			return "", errors.New("OP_REAL_BIN does not point to an executable file: " + explicit)
 		}
 		if selfReal != "" && evalPath(explicit) == selfReal {
-			return "", errors.New("OP_REAL_BIN points to onepassword-cli-cache itself (would recurse): " + explicit)
+			return "", errors.New("OP_REAL_BIN points to 1password-cli-cache itself (would recurse): " + explicit)
 		}
 		return explicit, nil
 	}

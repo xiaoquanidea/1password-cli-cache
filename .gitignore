@@ -1,5 +1,5 @@
 /bin/
-/onepassword-cli-cache
+/1password-cli-cache
 *.test
 *.out
 .DS_Store

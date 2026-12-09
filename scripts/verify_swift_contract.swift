@@ -1,7 +1,7 @@
 import Foundation
 
 // Compiles alongside macos/Sources/CacheService.swift to verify that EVERY real JSON payload
-// emitted by `onepassword-cli-cache status --json` decodes cleanly with zero errors or missing fields.
+// emitted by `1password-cli-cache status --json` decodes cleanly with zero errors or missing fields.
 
 @main
 struct SwiftContractVerifier {

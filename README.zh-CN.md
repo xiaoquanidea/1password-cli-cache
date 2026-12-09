@@ -21,24 +21,23 @@
 
 ## 快速开始（Homebrew，推荐）
 
-本仓库已配置 GitHub Actions：每次推送代码到 `main` 分支都会自动跑全量测试、编译 macOS Universal 二进制、发布 GitHub Release 并自动更新仓库内的 Homebrew Formula 与 Cask，支持直接用 `brew` 一键安装和升级。
+本仓库已配置 GitHub Actions：每次推送代码到 `main` 分支都会自动跑全量测试、编译 macOS Universal 安装包（同时包含 CLI 与 App）、发布 GitHub Release 并自动更新仓库内的 Homebrew Cask，支持直接用 `brew` 一键安装和升级。
 
 ```bash
 # 1. 添加本仓库为 Homebrew Tap（如提示信任 Tap，按提示执行 brew trust xiaoquanidea/1password-cli-cache）
 brew tap xiaoquanidea/1password-cli-cache https://github.com/xiaoquanidea/1password-cli-cache
 
-# 2. 安装 CLI（以及可选的 macOS 独立主窗口 & 菜单栏 App）
-brew install --formula xiaoquanidea/1password-cli-cache/onepassword-cli-cache
-brew install --cask --no-quarantine xiaoquanidea/1password-cli-cache/onepassword-cli-cache
+# 2. 一键同时安装 CLI（1password-cli-cache）与 macOS App（1Password CLI Cache.app）
+brew install --cask --no-quarantine xiaoquanidea/1password-cli-cache/1password-cli-cache
 
 # 3. 安装透明包装软链接 ~/.local/bin/op（不覆盖官方 /opt/homebrew/bin/op）
-onepassword-cli-cache shim install
+1password-cli-cache shim install
 
 # 4. 确保 ~/.local/bin 在 PATH 中位于 Homebrew 之前（写入 ~/.zshrc）
 export PATH="$HOME/.local/bin:$PATH"
 
 # 5. 自检并打开 App
-onepassword-cli-cache doctor
+1password-cli-cache doctor
 open -a "1Password CLI Cache"
 ```
 
@@ -52,14 +51,12 @@ open -a "1Password CLI Cache"
 ```bash
 # 一键更新升级到最新版
 brew update
-brew upgrade --formula xiaoquanidea/1password-cli-cache/onepassword-cli-cache
-brew upgrade --cask --no-quarantine xiaoquanidea/1password-cli-cache/onepassword-cli-cache
-onepassword-cli-cache restart
+brew upgrade --cask --no-quarantine xiaoquanidea/1password-cli-cache/1password-cli-cache
+1password-cli-cache restart
 
 # 完全卸载
-onepassword-cli-cache shim uninstall
-brew uninstall --cask onepassword-cli-cache
-brew uninstall onepassword-cli-cache
+1password-cli-cache shim uninstall
+brew uninstall --cask 1password-cli-cache
 brew untap xiaoquanidea/1password-cli-cache
 ```
 
@@ -89,17 +86,17 @@ brew untap xiaoquanidea/1password-cli-cache
 ## 常用管理命令
 
 ```bash
-onepassword-cli-cache preauth [--scope=work|dev|all] [--ttl=8h] [--keep-on-lock=true]
-onepassword-cli-cache status [--json] [--fast]   # 查看状态、预授权索引、统计与近期审计
-onepassword-cli-cache delete-index <item-id>     # 从预授权索引中移出单条凭据
-onepassword-cli-cache delete <entry-id>          # 移出单条按需缓存
-onepassword-cli-cache clear                      # 立即碎纸清空全部缓存并轮换内存密钥
-onepassword-cli-cache shim install|uninstall|status  # 安装/卸载透明 ~/.local/bin/op 软链接
-onepassword-cli-cache doctor                     # 一键自检 PATH、官方 op、守护进程与 App 状态
-onepassword-cli-cache config show|set|reset|ack-op-version
-onepassword-cli-cache start|stop|restart         # 管理后台守护进程
-onepassword-cli-cache real                       # 输出底层官方 op 真实路径
-onepassword-cli-cache version                    # 输出版本号
+1password-cli-cache preauth [--scope=work|dev|all] [--ttl=8h] [--keep-on-lock=true]
+1password-cli-cache status [--json] [--fast]   # 查看状态、预授权索引、统计与近期审计
+1password-cli-cache delete-index <item-id>     # 从预授权索引中移出单条凭据
+1password-cli-cache delete <entry-id>          # 移出单条按需缓存
+1password-cli-cache clear                      # 立即碎纸清空全部缓存并轮换内存密钥
+1password-cli-cache shim install|uninstall|status  # 安装/卸载透明 ~/.local/bin/op 软链接
+1password-cli-cache doctor                     # 一键自检 PATH、官方 op、守护进程与 App 状态
+1password-cli-cache config show|set|reset|ack-op-version
+1password-cli-cache start|stop|restart         # 管理后台守护进程
+1password-cli-cache real                       # 输出底层官方 op 真实路径
+1password-cli-cache version                    # 输出版本号
 ```
 
 ## 环境变量
@@ -107,7 +104,7 @@ onepassword-cli-cache version                    # 输出版本号
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `OP_CACHE_TTL` | 取配置文件（默认 `4h`） | 覆盖按需缓存时长（支持 `2h`、`30m` 或秒数） |
-| `OP_CACHE_CONFIG` | `~/.config/onepassword-cli-cache/config.json` | 覆盖配置文件路径 |
+| `OP_CACHE_CONFIG` | `~/.config/1password-cli-cache/config.json` | 覆盖配置文件路径 |
 | `OP_NO_CACHE=1` | 未设置 | 单次命令绕过缓存 |
 | `OP_CACHE_DISABLE=1` | 未设置 | `OP_NO_CACHE=1` 的别名 |
 | `OP_CACHE_DEBUG=1` | 未设置 | 向 `stderr` 输出命中/未命中/透传诊断信息 |
@@ -120,7 +117,7 @@ onepassword-cli-cache version                    # 输出版本号
 
 ```bash
 make verify-all      # 运行 Go -race 测试、隔离 E2E 套件与 Swift 契约解码测试
-make install-all     # 安装 ~/.local/bin/onepassword-cli-cache、~/.local/bin/op 与 /Applications/1Password CLI Cache.app
+make install-all     # 安装 ~/.local/bin/1password-cli-cache、~/.local/bin/op 与 /Applications/1Password CLI Cache.app
 open -a "1Password CLI Cache"
 ```
 

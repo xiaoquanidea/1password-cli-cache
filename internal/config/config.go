@@ -43,7 +43,7 @@ type WarmupItem struct {
 	Enabled bool     `json:"enabled"`
 }
 
-// Config stores persistent user settings for onepassword-cli-cache.
+// Config stores persistent user settings for 1password-cli-cache.
 type Config struct {
 	Enabled                bool         `json:"enabled"`
 	TTLSeconds             int64        `json:"ttl_seconds"`
@@ -78,16 +78,16 @@ func Default() Config {
 	}
 }
 
-// Path returns the config file path (~/.config/onepassword-cli-cache/config.json).
+// Path returns the config file path (~/.config/1password-cli-cache/config.json).
 func Path() string {
 	if custom := strings.TrimSpace(os.Getenv("OP_CACHE_CONFIG")); custom != "" {
 		return custom
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
-		return filepath.Join(os.TempDir(), fmt.Sprintf("onepassword-cli-cache-%d", os.Getuid()), "config.json")
+		return filepath.Join(os.TempDir(), fmt.Sprintf("1password-cli-cache-%d", os.Getuid()), "config.json")
 	}
-	return filepath.Join(home, ".config", "onepassword-cli-cache", "config.json")
+	return filepath.Join(home, ".config", "1password-cli-cache", "config.json")
 }
 
 // Load reads config from disk, filling defaults for missing file or unset numeric fields.

@@ -992,7 +992,7 @@ struct DashboardView: View {
 
                         HStack(spacing: 12) {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("配置文件：\(service.status?.configPath ?? "~/.config/onepassword-cli-cache/config.json")")
+                                Text("配置文件：\(service.status?.configPath ?? "~/.config/1password-cli-cache/config.json")")
                                     .font(.system(size: 11, design: .monospaced))
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)

@@ -16,7 +16,7 @@ import (
 func buildTestBinary(t *testing.T) (cliBin, opSymlink string) {
 	t.Helper()
 	dir := t.TempDir()
-	cliBin = filepath.Join(dir, "onepassword-cli-cache")
+	cliBin = filepath.Join(dir, "1password-cli-cache")
 	cmd := exec.Command("go", "build", "-o", cliBin, ".")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build failed: %v\n%s", err, string(out))

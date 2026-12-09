@@ -50,7 +50,7 @@ func (c *Client) EnsureRunning() error {
 		return nil
 	}
 	if c.selfBin == "" {
-		return errors.New("cannot determine onepassword-cli-cache binary path")
+		return errors.New("cannot determine 1password-cli-cache binary path")
 	}
 
 	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
@@ -77,7 +77,7 @@ func (c *Client) EnsureRunning() error {
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	return errors.New("timed out waiting for onepassword-cli-cache daemon")
+	return errors.New("timed out waiting for 1password-cli-cache daemon")
 }
 
 func sanitizedDaemonEnv(sockPath string) []string {

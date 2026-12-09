@@ -64,7 +64,7 @@ func Run(opts Options) int {
 
 	decision := classify.Analyze(opts.Args, opts.Env)
 	if opts.Debug {
-		fmt.Fprintf(opts.Stderr, "[onepassword-cli-cache] action=%s cmd=%q\n", decision.Action.String(), decision.Summary)
+		fmt.Fprintf(opts.Stderr, "[1password-cli-cache] action=%s cmd=%q\n", decision.Action.String(), decision.Summary)
 	}
 
 	// Even when caching is paused (cfg.Enabled == false), mutating commands MUST still
@@ -74,7 +74,7 @@ func Run(opts Options) int {
 		if opts.Client != nil {
 			_, _ = opts.Client.ClearWithReason("写操作自动失效 (" + decision.Summary + ")")
 			if opts.Debug {
-				fmt.Fprintln(opts.Stderr, "[onepassword-cli-cache] invalidated cache after mutating command")
+				fmt.Fprintln(opts.Stderr, "[1password-cli-cache] invalidated cache after mutating command")
 			}
 		}
 		return code
@@ -82,7 +82,7 @@ func Run(opts Options) int {
 
 	if !cfg.Enabled {
 		if opts.Debug {
-			fmt.Fprintln(opts.Stderr, "[onepassword-cli-cache] disabled via config -> passthrough")
+			fmt.Fprintln(opts.Stderr, "[1password-cli-cache] disabled via config -> passthrough")
 		}
 		return runPassthrough(opts)
 	}
@@ -100,7 +100,7 @@ func runCacheable(opts Options, cfg config.Config, decision classify.Decision) i
 	}
 	if err := opts.Client.EnsureRunning(); err != nil {
 		if opts.Debug {
-			fmt.Fprintf(opts.Stderr, "[onepassword-cli-cache] daemon unavailable (%v), falling back to real op\n", err)
+			fmt.Fprintf(opts.Stderr, "[1password-cli-cache] daemon unavailable (%v), falling back to real op\n", err)
 		}
 		return runPassthrough(opts)
 	}
@@ -120,14 +120,14 @@ func runCacheable(opts Options, cfg config.Config, decision classify.Decision) i
 	res, data, token, err := opts.Client.AcquireWithQuery(key, queryArgs, acctScope, envFormat, cfg.InflightTimeout()+10*time.Second)
 	if err != nil {
 		if opts.Debug {
-			fmt.Fprintf(opts.Stderr, "[onepassword-cli-cache] acquire error (%v), falling back to real op\n", err)
+			fmt.Fprintf(opts.Stderr, "[1password-cli-cache] acquire error (%v), falling back to real op\n", err)
 		}
 		return runPassthrough(opts)
 	}
 
 	if res == cache.AcquireHit {
 		if opts.Debug {
-			fmt.Fprintln(opts.Stderr, "[onepassword-cli-cache] cache HIT")
+			fmt.Fprintln(opts.Stderr, "[1password-cli-cache] cache HIT")
 		}
 		_, writeErr := opts.Stdout.Write(data)
 		zeroSlice(data)
@@ -142,13 +142,13 @@ func runCacheable(opts Options, cfg config.Config, decision classify.Decision) i
 
 	if res == cache.AcquireTimeout {
 		if opts.Debug {
-			fmt.Fprintln(opts.Stderr, "[onepassword-cli-cache] inflight wait timeout -> direct passthrough")
+			fmt.Fprintln(opts.Stderr, "[1password-cli-cache] inflight wait timeout -> direct passthrough")
 		}
 		return runPassthrough(opts)
 	}
 
 	if opts.Debug {
-		fmt.Fprintln(opts.Stderr, "[onepassword-cli-cache] cache MISS -> invoking real op")
+		fmt.Fprintln(opts.Stderr, "[1password-cli-cache] cache MISS -> invoking real op")
 	}
 
 	limit := cfg.MaxEntryBytes
@@ -169,16 +169,16 @@ func runCacheable(opts Options, cfg config.Config, decision classify.Decision) i
 		hint := enrichTargetHint(decision.CmdKey, decision.TargetHint, captured)
 		if err := opts.Client.PutWithHint(key, token, ttl, captured, decision.Summary, hint); err != nil {
 			if opts.Debug {
-				fmt.Fprintf(opts.Stderr, "[onepassword-cli-cache] put error: %v\n", err)
+				fmt.Fprintf(opts.Stderr, "[1password-cli-cache] put error: %v\n", err)
 			}
 			opts.Client.Abort(key, token)
 		}
 	} else {
 		if code == 0 && opts.Debug && classify.ContainsOTPOutput(decision.CmdKey, captured) {
-			fmt.Fprintln(opts.Stderr, "[onepassword-cli-cache] skipped caching output containing OTP/TOTP")
+			fmt.Fprintln(opts.Stderr, "[1password-cli-cache] skipped caching output containing OTP/TOTP")
 		}
 		if code == 0 && opts.Debug && classify.ContainsExcludedCategoryOutput(decision.CmdKey, captured) {
-			fmt.Fprintln(opts.Stderr, "[onepassword-cli-cache] skipped caching excluded financial/identity category")
+			fmt.Fprintln(opts.Stderr, "[1password-cli-cache] skipped caching excluded financial/identity category")
 		}
 		opts.Client.Abort(key, token)
 	}
@@ -246,7 +246,7 @@ func runPassthrough(opts Options) int {
 	if opts.UseExec {
 		argv := append([]string{opts.RealBin}, opts.Args...)
 		err := syscall.Exec(opts.RealBin, argv, childEnv)
-		fmt.Fprintf(opts.Stderr, "onepassword-cli-cache: failed to exec %s: %v\n", opts.RealBin, err)
+		fmt.Fprintf(opts.Stderr, "1password-cli-cache: failed to exec %s: %v\n", opts.RealBin, err)
 		return 127
 	}
 	optsCopy := opts
@@ -262,7 +262,7 @@ func runSubprocess(opts Options, stdout io.Writer) int {
 	cmd.Stderr = opts.Stderr
 
 	if err := cmd.Start(); err != nil {
-		fmt.Fprintf(opts.Stderr, "onepassword-cli-cache: failed to start %s: %v\n", opts.RealBin, err)
+		fmt.Fprintf(opts.Stderr, "1password-cli-cache: failed to start %s: %v\n", opts.RealBin, err)
 		return 127
 	}
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Comprehensive isolated End-to-End verification suite for onepassword-cli-cache.
+Comprehensive isolated End-to-End verification suite for 1password-cli-cache.
 Tests the REAL compiled binary + REAL daemon + REAL Unix socket + REAL PTY
 using an isolated temp socket, temp config, and stateful fake `op` binary
 (zero impact on the user's live daemon/cache and zero real Touch ID popups).
@@ -18,7 +18,7 @@ import textwrap
 import time
 from pathlib import Path
 
-BIN_PATH = Path(os.environ.get("OP_CACHE_BIN", str(Path.home() / ".local/bin/onepassword-cli-cache")))
+BIN_PATH = Path(os.environ.get("OP_CACHE_BIN", str(Path.home() / ".local/bin/1password-cli-cache")))
 
 FAKE_OP_SCRIPT = r'''#!/usr/bin/env python3
 import json, os, sys, time
@@ -230,7 +230,7 @@ class Runner:
         self.fake_log = self.tmpdir / "fake-op.log"
         self.fake_opts = self.tmpdir / "fake-op-opts.json"
         self.op_symlink = self.tmpdir / "bin" / "op"
-        self.cli_copy = self.tmpdir / "bin" / "onepassword-cli-cache"
+        self.cli_copy = self.tmpdir / "bin" / "1password-cli-cache"
         self.export_dir = Path(os.environ.get("OP_VERIFY_EXPORT_DIR", "")) if os.environ.get("OP_VERIFY_EXPORT_DIR") else None
 
     def set_fake_opts(self, **kwargs):

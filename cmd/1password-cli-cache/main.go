@@ -88,7 +88,7 @@ func main() {
 func runOpWrapper(args []string) int {
 	realBin, err := realop.Find()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "onepassword-cli-cache: %v\n", err)
+		fmt.Fprintf(os.Stderr, "1password-cli-cache: %v\n", err)
 		return 127
 	}
 
@@ -124,40 +124,40 @@ func runCLI(args []string) int {
 
 	case "start":
 		if err := client.EnsureRunning(); err != nil {
-			fmt.Fprintf(os.Stderr, "onepassword-cli-cache start failed: %v\n", err)
+			fmt.Fprintf(os.Stderr, "1password-cli-cache start failed: %v\n", err)
 			return 1
 		}
 		stats, err := client.Status()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "onepassword-cli-cache started, status error: %v\n", err)
+			fmt.Fprintf(os.Stderr, "1password-cli-cache started, status error: %v\n", err)
 			return 1
 		}
-		fmt.Printf("onepassword-cli-cache daemon running (pid=%d, version=%s, ttl=%s, socket=%s)\n",
+		fmt.Printf("1password-cli-cache daemon running (pid=%d, version=%s, ttl=%s, socket=%s)\n",
 			stats.PID, stats.DaemonVersion, time.Duration(stats.DefaultTTLSeconds)*time.Second, stats.Socket)
 		return 0
 
 	case "stop":
 		if err := client.Shutdown(); err != nil {
-			fmt.Fprintf(os.Stderr, "onepassword-cli-cache is not running (%v)\n", err)
+			fmt.Fprintf(os.Stderr, "1password-cli-cache is not running (%v)\n", err)
 			return 0
 		}
 		client.WaitStopped(3 * time.Second)
-		fmt.Println("onepassword-cli-cache daemon stopped and memory shredded.")
+		fmt.Println("1password-cli-cache daemon stopped and memory shredded.")
 		return 0
 
 	case "restart":
 		_ = client.Shutdown()
 		client.WaitStopped(3 * time.Second)
 		if err := client.EnsureRunning(); err != nil {
-			fmt.Fprintf(os.Stderr, "onepassword-cli-cache restart failed: %v\n", err)
+			fmt.Fprintf(os.Stderr, "1password-cli-cache restart failed: %v\n", err)
 			return 1
 		}
 		stats, err := client.Status()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "onepassword-cli-cache restarted, status error: %v\n", err)
+			fmt.Fprintf(os.Stderr, "1password-cli-cache restarted, status error: %v\n", err)
 			return 1
 		}
-		fmt.Printf("onepassword-cli-cache daemon restarted (pid=%d, version=%s, ttl=%s, socket=%s)\n",
+		fmt.Printf("1password-cli-cache daemon restarted (pid=%d, version=%s, ttl=%s, socket=%s)\n",
 			stats.PID, stats.DaemonVersion, time.Duration(stats.DefaultTTLSeconds)*time.Second, stats.Socket)
 		return 0
 
@@ -178,7 +178,7 @@ func runCLI(args []string) int {
 
 	case "delete":
 		if len(args) < 2 {
-			fmt.Fprintln(os.Stderr, "usage: onepassword-cli-cache delete <entry-id>")
+			fmt.Fprintln(os.Stderr, "usage: 1password-cli-cache delete <entry-id>")
 			return 2
 		}
 		deleted, err := client.Delete(args[1])
@@ -195,7 +195,7 @@ func runCLI(args []string) int {
 
 	case "delete-index":
 		if len(args) < 2 {
-			fmt.Fprintln(os.Stderr, "usage: onepassword-cli-cache delete-index <item-id>")
+			fmt.Fprintln(os.Stderr, "usage: 1password-cli-cache delete-index <item-id>")
 			return 2
 		}
 		deleted, err := client.DeleteSnapshotItem(args[1])
@@ -223,7 +223,7 @@ func runCLI(args []string) int {
 		}
 		n, err := client.ClearWithReason(reason)
 		if err != nil {
-			fmt.Printf("onepassword-cli-cache is not running (nothing to clear)\n")
+			fmt.Printf("1password-cli-cache is not running (nothing to clear)\n")
 			return 0
 		}
 		fmt.Printf("Cleared %d cached entr(y/ies) and rotated RAM key.\n", n)
@@ -239,7 +239,7 @@ func runCLI(args []string) int {
 		return 0
 
 	case "version", "-v", "--version":
-		fmt.Printf("onepassword-cli-cache %s\n", version)
+		fmt.Printf("1password-cli-cache %s\n", version)
 		return 0
 
 	case "help", "-h", "--help":
@@ -383,10 +383,10 @@ func runStatus(client *cache.Client, sock string, args []string) int {
 		fmt.Printf("Real op:     %s (%s)\n", realBin, realVer)
 	}
 	if verMismatch {
-		fmt.Printf("Warning:     daemon v%s != CLI v%s; run 'onepassword-cli-cache restart'\n", stats.DaemonVersion, version)
+		fmt.Printf("Warning:     daemon v%s != CLI v%s; run '1password-cli-cache restart'\n", stats.DaemonVersion, version)
 	}
 	if opChanged {
-		fmt.Printf("Notice:      official op changed (%s -> %s); run 'onepassword-cli-cache config ack-op-version' to dismiss\n", knownVer, realVer)
+		fmt.Printf("Notice:      official op changed (%s -> %s); run '1password-cli-cache config ack-op-version' to dismiss\n", knownVer, realVer)
 	}
 	return 0
 }
@@ -836,7 +836,7 @@ func runWarmup(client *cache.Client, args []string) int {
 			opArgs = opArgs[1:]
 		}
 		if len(opArgs) == 0 {
-			fmt.Fprintln(os.Stderr, "usage: onepassword-cli-cache warmup add --label <name> -- <op args...>")
+			fmt.Fprintln(os.Stderr, "usage: 1password-cli-cache warmup add --label <name> -- <op args...>")
 			return 2
 		}
 		dec := classify.Analyze(opArgs, nil)
@@ -873,7 +873,7 @@ func runWarmup(client *cache.Client, args []string) int {
 
 	case "remove", "rm", "delete":
 		if len(rest) < 1 {
-			fmt.Fprintln(os.Stderr, "usage: onepassword-cli-cache warmup remove <id>")
+			fmt.Fprintln(os.Stderr, "usage: 1password-cli-cache warmup remove <id>")
 			return 2
 		}
 		id := rest[0]
@@ -902,7 +902,7 @@ func runWarmup(client *cache.Client, args []string) int {
 
 	case "toggle":
 		if len(rest) < 2 {
-			fmt.Fprintln(os.Stderr, "usage: onepassword-cli-cache warmup toggle <id> <true|false>")
+			fmt.Fprintln(os.Stderr, "usage: 1password-cli-cache warmup toggle <id> <true|false>")
 			return 2
 		}
 		id := rest[0]
@@ -1261,7 +1261,7 @@ func runConfig(client *cache.Client, args []string) int {
 }
 
 func runDoctor(client *cache.Client, sock string) int {
-	fmt.Printf("onepassword-cli-cache doctor (v%s)\n", version)
+	fmt.Printf("1password-cli-cache doctor (v%s)\n", version)
 	fmt.Println("----------------------------------------")
 
 	opInPath, err := exec.LookPath("op")
@@ -1294,7 +1294,7 @@ func runDoctor(client *cache.Client, sock string) int {
 		fmt.Printf("[INFO] Daemon: stopped (will auto-start lazily on first cached read)\n")
 	} else {
 		if stats.DaemonVersion != version {
-			fmt.Printf("[WARN] Daemon running v%s != CLI v%s (run 'onepassword-cli-cache restart')\n", stats.DaemonVersion, version)
+			fmt.Printf("[WARN] Daemon running v%s != CLI v%s (run '1password-cli-cache restart')\n", stats.DaemonVersion, version)
 		} else {
 			fmt.Printf("[OK]   Daemon running v%s (pid=%d, entries=%d/%d, bytes=%d)\n",
 				stats.DaemonVersion, stats.PID, stats.Entries, stats.Config.MaxEntries, stats.TotalBytes)
@@ -1303,7 +1303,7 @@ func runDoctor(client *cache.Client, sock string) int {
 
 	appPath := "/Applications/1Password CLI Cache.app"
 	if _, err := os.Stat(appPath); err == nil {
-		out, _ := exec.Command("pgrep", "-x", "OnePasswordCLICache").Output()
+		out, _ := exec.Command("pgrep", "-x", "1PasswordCLICache").Output()
 		if len(strings.TrimSpace(string(out))) > 0 {
 			fmt.Printf("[OK]   macOS App installed & running (screen-lock auto-clear active)\n")
 		} else {
@@ -1385,8 +1385,8 @@ func runShim(client *cache.Client, sock string, args []string) int {
 			return 1
 		}
 		dest, _ := os.Readlink(shimPath)
-		if !strings.Contains(filepath.Base(dest), "onepassword-cli-cache") {
-			fmt.Fprintf(os.Stderr, "refusing to remove %s (points to %s, not onepassword-cli-cache)\n", shimPath, dest)
+		if !strings.Contains(filepath.Base(dest), "1password-cli-cache") {
+			fmt.Fprintf(os.Stderr, "refusing to remove %s (points to %s, not 1password-cli-cache)\n", shimPath, dest)
 			return 1
 		}
 		if err := os.Remove(shimPath); err != nil {
@@ -1410,7 +1410,7 @@ func runShim(client *cache.Client, sock string, args []string) int {
 		return 0
 
 	default:
-		fmt.Fprintln(os.Stderr, "usage: onepassword-cli-cache shim [install|uninstall|status]")
+		fmt.Fprintln(os.Stderr, "usage: 1password-cli-cache shim [install|uninstall|status]")
 		return 2
 	}
 }
@@ -1422,11 +1422,11 @@ func resolveStableSelfPath(home string) string {
 	selfReal, _ := filepath.EvalSymlinks(selfAbs)
 
 	candidates := []string{
-		"/opt/homebrew/bin/onepassword-cli-cache",
-		"/usr/local/bin/onepassword-cli-cache",
-		filepath.Join(home, ".local", "bin", "onepassword-cli-cache"),
+		"/opt/homebrew/bin/1password-cli-cache",
+		"/usr/local/bin/1password-cli-cache",
+		filepath.Join(home, ".local", "bin", "1password-cli-cache"),
 	}
-	if p, err := exec.LookPath("onepassword-cli-cache"); err == nil {
+	if p, err := exec.LookPath("1password-cli-cache"); err == nil {
 		candidates = append([]string{p}, candidates...)
 	}
 	for _, c := range candidates {
@@ -1440,32 +1440,32 @@ func resolveStableSelfPath(home string) string {
 	if selfAbs != "" {
 		return selfAbs
 	}
-	return "/opt/homebrew/bin/onepassword-cli-cache"
+	return "/opt/homebrew/bin/1password-cli-cache"
 }
 
 func runDaemon() {
 	cfg := config.Load()
 	d := cache.NewDaemonWithConfig(cache.SocketPath(), cfg)
 	if err := d.Run(); err != nil {
-		fmt.Fprintf(os.Stderr, "onepassword-cli-cache daemon: %v\n", err)
+		fmt.Fprintf(os.Stderr, "1password-cli-cache daemon: %v\n", err)
 		os.Exit(1)
 	}
 }
 
 func printUsage() {
-	fmt.Print(`onepassword-cli-cache — In-memory encrypted read-through cache for 1Password CLI (op)
+	fmt.Print(`1password-cli-cache — In-memory encrypted read-through cache for 1Password CLI (op)
 
 Usage:
-  onepassword-cli-cache preauth [--scope=work|dev|all] [--ttl=8h] [--vault=...] [--tags=...] [--keep-on-lock=true]
-  onepassword-cli-cache status [--json] [--fast]  Show status, stats, snapshot, chart buckets, and audit log
-  onepassword-cli-cache warmup [run|list|add|remove|toggle]  Pre-authorize explicit custom commands in one PTY
-  onepassword-cli-cache delete <id>               Delete a single cached entry by ID
-  onepassword-cli-cache clear                     Shred RAM key and clear all cached entries
-  onepassword-cli-cache doctor                    Diagnose PATH, official op, daemon, and App status
-  onepassword-cli-cache shim install|uninstall|status  Install/remove transparent ~/.local/bin/op shim (for Homebrew)
-  onepassword-cli-cache config show|set|reset|ack-op-version
-  onepassword-cli-cache start|stop|restart        Manage background daemon
-  onepassword-cli-cache real                      Print resolved path to official op binary
-  onepassword-cli-cache version                   Print version
+  1password-cli-cache preauth [--scope=work|dev|all] [--ttl=8h] [--vault=...] [--tags=...] [--keep-on-lock=true]
+  1password-cli-cache status [--json] [--fast]  Show status, stats, snapshot, chart buckets, and audit log
+  1password-cli-cache warmup [run|list|add|remove|toggle]  Pre-authorize explicit custom commands in one PTY
+  1password-cli-cache delete <id>               Delete a single cached entry by ID
+  1password-cli-cache clear                     Shred RAM key and clear all cached entries
+  1password-cli-cache doctor                    Diagnose PATH, official op, daemon, and App status
+  1password-cli-cache shim install|uninstall|status  Install/remove transparent ~/.local/bin/op shim (for Homebrew)
+  1password-cli-cache config show|set|reset|ack-op-version
+  1password-cli-cache start|stop|restart        Manage background daemon
+  1password-cli-cache real                      Print resolved path to official op binary
+  1password-cli-cache version                   Print version
 `)
 }
