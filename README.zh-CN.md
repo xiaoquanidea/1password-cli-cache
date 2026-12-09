@@ -1,12 +1,67 @@
-# onepassword-cli-cache
+<div align="center">
 
-<p align="center">
-  <a href="README.md">English</a> · <strong>简体中文</strong>
-</p>
+<img src="docs/assets/icon.png" width="88" height="88" alt="1Password CLI Cache Icon" />
 
-`onepassword-cli-cache` 是一个面向 macOS 开发机的 **纯内存 AES-256-GCM 加密** 1Password CLI（`op`）透明缓存包装层与后台守护进程（Go 零外部依赖），并配套原生 SwiftUI 独立主窗口与菜单栏应用（`1Password CLI Cache.app`）。
+# 1password-cli-cache
+
+**纯内存 AES-256-GCM 加密的 1Password CLI (`op`) 透明缓存层 + 原生 macOS 独立主窗口与菜单栏 App**
+
+[![Release](https://img.shields.io/github/v/release/xiaoquanidea/1password-cli-cache?style=flat-square&logo=github)](https://github.com/xiaoquanidea/1password-cli-cache/releases)
+[![Build](https://img.shields.io/github/actions/workflow/status/xiaoquanidea/1password-cli-cache/release.yml?branch=main&style=flat-square&label=build)](https://github.com/xiaoquanidea/1password-cli-cache/actions/workflows/release.yml)
+[![Platform](https://img.shields.io/badge/platform-macOS%2013%2B%20(Universal)-000000?style=flat-square&logo=apple)](https://github.com/xiaoquanidea/1password-cli-cache/releases)
+[![License](https://img.shields.io/github/license/xiaoquanidea/1password-cli-cache?style=flat-square)](LICENSE)
+
+[English](README.md) · **简体中文**
+
+</div>
+
+---
 
 专为多终端、自动化脚本及 AI Coding Agent 频繁在新子 Shell 中调用 `op` 导致反复弹出 Touch ID 指纹框的场景设计——无需拆分现有 `Private` 保险库，也无需给每个新项目维护 `.env` 引用文件。
+
+## 快速开始（Homebrew，推荐）
+
+本仓库已配置 GitHub Actions：每次推送代码到 `main` 分支都会自动跑全量测试、编译 macOS Universal 二进制、发布 GitHub Release 并自动更新仓库内的 Homebrew Formula 与 Cask，支持直接用 `brew` 一键安装和升级。
+
+```bash
+# 1. 添加本仓库为 Homebrew Tap（如提示信任 Tap，按提示执行 brew trust xiaoquanidea/1password-cli-cache）
+brew tap xiaoquanidea/1password-cli-cache https://github.com/xiaoquanidea/1password-cli-cache
+
+# 2. 安装 CLI（以及可选的 macOS 独立主窗口 & 菜单栏 App）
+brew install --formula xiaoquanidea/1password-cli-cache/onepassword-cli-cache
+brew install --cask --no-quarantine xiaoquanidea/1password-cli-cache/onepassword-cli-cache
+
+# 3. 安装透明包装软链接 ~/.local/bin/op（不覆盖官方 /opt/homebrew/bin/op）
+onepassword-cli-cache shim install
+
+# 4. 确保 ~/.local/bin 在 PATH 中位于 Homebrew 之前（写入 ~/.zshrc）
+export PATH="$HOME/.local/bin:$PATH"
+
+# 5. 自检并打开 App
+onepassword-cli-cache doctor
+open -a "1Password CLI Cache"
+```
+
+> **关于 macOS Gatekeeper 提示**：由于应用采用自签名（ad-hoc signing，无付费 Apple Developer 证书），建议安装 Cask 时加上 `--no-quarantine`。如首次打开被系统拦截，可执行：
+> ```bash
+> xattr -dr com.apple.quarantine "/Applications/1Password CLI Cache.app"
+> ```
+
+### 更新与卸载
+
+```bash
+# 一键更新升级到最新版
+brew update
+brew upgrade --formula xiaoquanidea/1password-cli-cache/onepassword-cli-cache
+brew upgrade --cask --no-quarantine xiaoquanidea/1password-cli-cache/onepassword-cli-cache
+onepassword-cli-cache restart
+
+# 完全卸载
+onepassword-cli-cache shim uninstall
+brew uninstall --cask onepassword-cli-cache
+brew uninstall onepassword-cli-cache
+brew untap xiaoquanidea/1password-cli-cache
+```
 
 ## 核心特性
 
@@ -30,62 +85,6 @@
 - 银行卡、信用卡、证件与实时验证码强制不进缓存，访问即触发官方 Touch ID；
 - 纯内存运行、绝不落盘，且每次调用都会记下调用方脚本/Agent 与条目标题，异常一眼可见；
 - 建议日常使用默认按需缓存，仅在离开电脑挂机跑长任务时启用一键预授权（优先选「纯开发运维」范围）。
-
-## 通过 Homebrew 安装（推荐）
-
-本仓库配置了 GitHub Actions：每次推送到 `main` 分支都会自动跑全量测试、编译 macOS Universal 二进制、发布 GitHub Release 并自动更新仓库内的 Homebrew Formula 与 Cask，支持直接用 `brew` 一键安装和升级。
-
-```bash
-# 1. 添加本仓库为 Homebrew Tap
-brew tap xiaoquanidea/1password-cli-cache https://github.com/xiaoquanidea/1password-cli-cache
-
-# 2. 安装 CLI（以及可选的 macOS 独立主窗口 & 菜单栏 App）
-brew install --formula xiaoquanidea/1password-cli-cache/onepassword-cli-cache
-brew install --cask --no-quarantine xiaoquanidea/1password-cli-cache/onepassword-cli-cache
-
-# 3. 安装透明包装软链接 ~/.local/bin/op（不覆盖官方 /opt/homebrew/bin/op）
-onepassword-cli-cache shim install
-
-# 4. 确保 ~/.local/bin 在 PATH 中位于 Homebrew 之前（写入 ~/.zshrc）
-export PATH="$HOME/.local/bin:$PATH"
-
-# 5. 自检并打开 App
-onepassword-cli-cache doctor
-open -a "1Password CLI Cache"
-```
-
-> **关于 macOS Gatekeeper 提示**：由于应用采用自签名（ad-hoc signing，无付费 Apple Developer 证书），建议安装 Cask 时加上 `--no-quarantine`。如首次打开被系统拦截，可执行：
-> ```bash
-> xattr -dr com.apple.quarantine "/Applications/1Password CLI Cache.app"
-> ```
-
-### 通过 Homebrew 更新升级
-
-```bash
-brew update
-brew upgrade --formula xiaoquanidea/1password-cli-cache/onepassword-cli-cache
-brew upgrade --cask --no-quarantine xiaoquanidea/1password-cli-cache/onepassword-cli-cache
-onepassword-cli-cache restart
-```
-
-### 卸载（Homebrew）
-
-```bash
-onepassword-cli-cache shim uninstall
-brew uninstall --cask onepassword-cli-cache
-brew uninstall onepassword-cli-cache
-brew untap xiaoquanidea/1password-cli-cache
-```
-
-## 从源码编译安装
-
-需要 macOS 13+、Go 1.25+ 与 Xcode Command Line Tools。
-
-```bash
-make verify-all      # 运行 Go -race 测试、隔离 E2E 套件与 Swift 契约解码测试
-make install-all     # 安装 ~/.local/bin/onepassword-cli-cache、~/.local/bin/op 与 /Applications/1Password CLI Cache.app
-open -a "1Password CLI Cache"
-```
 
 ## 常用管理命令
 
@@ -114,6 +113,16 @@ onepassword-cli-cache version                    # 输出版本号
 | `OP_CACHE_DEBUG=1` | 未设置 | 向 `stderr` 输出命中/未命中/透传诊断信息 |
 | `OP_REAL_BIN` | 自动探测 | 指定底层官方 `op` 路径 |
 | `OP_CACHE_SOCK` | `~/Library/Caches/op-cache/d.sock` | 覆盖 Unix Socket 路径 |
+
+## 从源码编译安装
+
+需要 macOS 13+、Go 1.25+ 与 Xcode Command Line Tools。
+
+```bash
+make verify-all      # 运行 Go -race 测试、隔离 E2E 套件与 Swift 契约解码测试
+make install-all     # 安装 ~/.local/bin/onepassword-cli-cache、~/.local/bin/op 与 /Applications/1Password CLI Cache.app
+open -a "1Password CLI Cache"
+```
 
 ## License
 
