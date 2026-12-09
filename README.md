@@ -24,40 +24,27 @@ Eliminate repetitive Touch ID prompts when terminals, scripts, and AI coding age
 Every push to `main` automatically builds Universal macOS binaries (both CLI & App), publishes a GitHub Release, and updates the Homebrew Cask in this repository.
 
 ```bash
-# 1. Tap this repository (if prompted by Homebrew trust policy, run: brew trust xiaoquanidea/1password-cli-cache)
-brew tap xiaoquanidea/1password-cli-cache https://github.com/xiaoquanidea/1password-cli-cache
-
-# 2. Install BOTH the CLI (`1password-cli-cache`) and the macOS App (`1Password CLI Cache.app`)
-brew install --cask --no-quarantine 1password-cli-cache
-
-# 3. Install the transparent ~/.local/bin/op shim (does not overwrite official /opt/homebrew/bin/op)
-1password-cli-cache shim install
-
-# 4. Ensure ~/.local/bin precedes Homebrew in PATH (~/.zshrc)
-export PATH="$HOME/.local/bin:$PATH"
-
-# 5. Verify & open the App
-1password-cli-cache doctor
-open -a "1Password CLI Cache"
+# One-command install & auto-setup (CLI + macOS App + ~/.local/bin/op shim + PATH + Gatekeeper)
+brew tap xiaoquanidea/1password-cli-cache https://github.com/xiaoquanidea/1password-cli-cache && brew install --cask 1password-cli-cache
 ```
 
-> **macOS Gatekeeper Note**: `1Password CLI Cache.app` is ad-hoc signed. Installing with `--no-quarantine` prevents first-launch Gatekeeper blocks. If already installed without that flag, run:
-> ```bash
-> xattr -dr com.apple.quarantine "/Applications/1Password CLI Cache.app"
-> ```
+> If Homebrew prompts to trust the third-party tap first, run `brew trust xiaoquanidea/1password-cli-cache` and re-run `brew install --cask 1password-cli-cache`.
+
+Open a new terminal (or run `exec $SHELL`), then launch the App:
+
+```bash
+open -a "1Password CLI Cache"
+1password-cli-cache doctor
+```
 
 ### Upgrade & Uninstall
 
 ```bash
-# Upgrade to the latest release
-brew update
-brew upgrade --cask --no-quarantine 1password-cli-cache
-1password-cli-cache restart
+# One-command upgrade (automatically refreshes shim & restarts daemon)
+brew upgrade --cask 1password-cli-cache
 
-# Uninstall completely
-1password-cli-cache shim uninstall
+# One-command uninstall (automatically stops daemon, removes shim & PATH block, quits App)
 brew uninstall --cask 1password-cli-cache
-brew untap xiaoquanidea/1password-cli-cache
 ```
 
 ## Highlights

@@ -21,43 +21,30 @@
 
 ## 快速开始（Homebrew，推荐）
 
-本仓库已配置 GitHub Actions：每次推送代码到 `main` 分支都会自动跑全量测试、编译 macOS Universal 安装包（同时包含 CLI 与 App）、发布 GitHub Release 并自动更新仓库内的 Homebrew Cask，支持直接用 `brew` 一键安装和升级。
+本仓库已配置 GitHub Actions：每次推送代码到 `main` 分支都会自动跑全量测试、编译 macOS Universal 安装包（同时包含 CLI 与 App）、发布 GitHub Release 并自动更新仓库内的 Homebrew Cask，安装、配置、升级与卸载均可一键自动完成。
 
 ```bash
-# 1. 添加本仓库为 Homebrew Tap（如提示信任 Tap，按提示执行 brew trust xiaoquanidea/1password-cli-cache）
-brew tap xiaoquanidea/1password-cli-cache https://github.com/xiaoquanidea/1password-cli-cache
-
-# 2. 一键同时安装 CLI（1password-cli-cache）与 macOS App（1Password CLI Cache.app）
-brew install --cask --no-quarantine 1password-cli-cache
-
-# 3. 安装透明包装软链接 ~/.local/bin/op（不覆盖官方 /opt/homebrew/bin/op）
-1password-cli-cache shim install
-
-# 4. 确保 ~/.local/bin 在 PATH 中位于 Homebrew 之前（写入 ~/.zshrc）
-export PATH="$HOME/.local/bin:$PATH"
-
-# 5. 自检并打开 App
-1password-cli-cache doctor
-open -a "1Password CLI Cache"
+# 一键安装并自动完成全部配置（安装 CLI + macOS App + ~/.local/bin/op 软链接 + 写入 PATH + 解除自签名隔离）
+brew tap xiaoquanidea/1password-cli-cache https://github.com/xiaoquanidea/1password-cli-cache && brew install --cask 1password-cli-cache
 ```
 
-> **关于 macOS Gatekeeper 提示**：由于应用采用自签名（ad-hoc signing，无付费 Apple Developer 证书），建议安装 Cask 时加上 `--no-quarantine`。如首次打开被系统拦截，可执行：
-> ```bash
-> xattr -dr com.apple.quarantine "/Applications/1Password CLI Cache.app"
-> ```
+> 如 Homebrew 首次提示需信任第三方 Tap，按提示运行 `brew trust xiaoquanidea/1password-cli-cache` 后再执行 `brew install --cask 1password-cli-cache` 即可。
+
+重开一个终端（或执行 `exec $SHELL`）后打开 App：
+
+```bash
+open -a "1Password CLI Cache"
+1password-cli-cache doctor
+```
 
 ### 更新与卸载
 
 ```bash
-# 一键更新升级到最新版
-brew update
-brew upgrade --cask --no-quarantine 1password-cli-cache
-1password-cli-cache restart
+# 一键更新升级（自动更新软链接并重启守护进程）
+brew upgrade --cask 1password-cli-cache
 
-# 完全卸载
-1password-cli-cache shim uninstall
+# 一键完全卸载（自动停止守护进程、清理软链接与 PATH 标记、退出 App）
 brew uninstall --cask 1password-cli-cache
-brew untap xiaoquanidea/1password-cli-cache
 ```
 
 ## 核心特性

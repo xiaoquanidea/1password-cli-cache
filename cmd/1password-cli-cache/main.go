@@ -1318,10 +1318,23 @@ func runDoctor(client *cache.Client, sock string) int {
 	return 0
 }
 
+const (
+	shimShellMarker   = "# Added by 1password-cli-cache"
+	shimShellPathLine = `export PATH="$HOME/.local/bin:$PATH"`
+)
+
 func runShim(client *cache.Client, sock string, args []string) int {
 	sub := "status"
-	if len(args) > 0 {
-		sub = args[0]
+	withShell := false
+	for _, a := range args {
+		switch a {
+		case "--shell":
+			withShell = true
+		default:
+			if sub == "status" && !strings.HasPrefix(a, "-") {
+				sub = a
+			}
+		}
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
@@ -1358,12 +1371,25 @@ func runShim(client *cache.Client, sock string, args []string) int {
 			_ = client.EnsureRunning()
 		}
 
+		if withShell {
+			rcPath := defaultShellRCPath(home)
+			added, rerr := ensureShellPath(rcPath)
+			if rerr != nil {
+				fmt.Fprintf(os.Stderr, "[WARN] could not update %s: %v\n", rcPath, rerr)
+			} else if added {
+				fmt.Printf("[OK]   Added ~/.local/bin to PATH in %s\n", rcPath)
+			} else {
+				fmt.Printf("[OK]   ~/.local/bin already configured in %s\n", rcPath)
+			}
+			return 0
+		}
+
 		// Verify PATH precedence.
 		resolvedOp, _ := exec.LookPath("op")
 		if resolvedOp != shimPath {
 			fmt.Printf("\n[NOTE] Your PATH currently resolves 'op' to %q instead of %s.\n", resolvedOp, shimPath)
-			fmt.Println("Add ~/.local/bin before Homebrew in your shell profile (~/.zshrc):")
-			fmt.Println(`  echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc`)
+			fmt.Println("Add ~/.local/bin before Homebrew in your shell profile (~/.zshrc), or re-run with --shell:")
+			fmt.Println(`  1password-cli-cache shim install --shell`)
 		} else {
 			fmt.Println("[OK]   PATH resolves 'op' to the cache shim.")
 		}
@@ -1371,6 +1397,12 @@ func runShim(client *cache.Client, sock string, args []string) int {
 
 	case "uninstall":
 		_ = client.Shutdown()
+		if withShell {
+			rcPath := defaultShellRCPath(home)
+			if removed, rerr := removeShellPath(rcPath); rerr == nil && removed {
+				fmt.Printf("Removed 1password-cli-cache PATH entry from %s.\n", rcPath)
+			}
+		}
 		fi, err := os.Lstat(shimPath)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -1410,9 +1442,86 @@ func runShim(client *cache.Client, sock string, args []string) int {
 		return 0
 
 	default:
-		fmt.Fprintln(os.Stderr, "usage: 1password-cli-cache shim [install|uninstall|status]")
+		fmt.Fprintln(os.Stderr, "usage: 1password-cli-cache shim [install|uninstall|status] [--shell]")
 		return 2
 	}
+}
+
+func defaultShellRCPath(home string) string {
+	sh := filepath.Base(strings.TrimSpace(os.Getenv("SHELL")))
+	switch sh {
+	case "bash":
+		return filepath.Join(home, ".bash_profile")
+	default:
+		return filepath.Join(home, ".zshrc")
+	}
+}
+
+// ensureShellPath idempotently appends the marked ~/.local/bin PATH block to rcPath
+// only when rcPath does not already reference `.local/bin`.
+func ensureShellPath(rcPath string) (bool, error) {
+	raw, err := os.ReadFile(rcPath)
+	if err != nil && !os.IsNotExist(err) {
+		return false, err
+	}
+	content := string(raw)
+	if strings.Contains(content, shimShellMarker) || strings.Contains(content, ".local/bin") {
+		return false, nil
+	}
+	var b strings.Builder
+	b.WriteString(content)
+	if len(content) > 0 && !strings.HasSuffix(content, "\n") {
+		b.WriteByte('\n')
+	}
+	if len(content) > 0 {
+		b.WriteByte('\n')
+	}
+	b.WriteString(shimShellMarker + "\n")
+	b.WriteString(shimShellPathLine + "\n")
+	mode := os.FileMode(0o644)
+	if fi, serr := os.Stat(rcPath); serr == nil {
+		mode = fi.Mode().Perm()
+	}
+	if err := os.WriteFile(rcPath, []byte(b.String()), mode); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// removeShellPath removes only the marked block previously written by ensureShellPath.
+func removeShellPath(rcPath string) (bool, error) {
+	raw, err := os.ReadFile(rcPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	lines := strings.Split(string(raw), "\n")
+	out := make([]string, 0, len(lines))
+	removed := false
+	for i := 0; i < len(lines); i++ {
+		if strings.TrimSpace(lines[i]) == shimShellMarker {
+			removed = true
+			if i+1 < len(lines) && strings.TrimSpace(lines[i+1]) == shimShellPathLine {
+				i++
+			}
+			// Drop one preceding blank separator line if we added one.
+			if len(out) > 0 && strings.TrimSpace(out[len(out)-1]) == "" {
+				out = out[:len(out)-1]
+			}
+			continue
+		}
+		out = append(out, lines[i])
+	}
+	if !removed {
+		return false, nil
+	}
+	mode := os.FileMode(0o644)
+	if fi, serr := os.Stat(rcPath); serr == nil {
+		mode = fi.Mode().Perm()
+	}
+	return true, os.WriteFile(rcPath, []byte(strings.Join(out, "\n")), mode)
 }
 
 // resolveStableSelfPath prefers a stable Homebrew/local launcher path over a versioned
