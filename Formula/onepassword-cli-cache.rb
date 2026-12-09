@@ -8,12 +8,12 @@ class OnepasswordCliCache < Formula
 
   on_arm do
     url "https://github.com/xiaoquanidea/1password-cli-cache/releases/download/v#{version}/onepassword-cli-cache-#{version}-darwin-arm64.tar.gz"
-    sha256 :no_check
+    sha256 "f09f2da76c5ac71f6d3b4c7fd53b3f6c0684b517e4e4f3203210e6a289925cc4"
   end
 
   on_intel do
     url "https://github.com/xiaoquanidea/1password-cli-cache/releases/download/v#{version}/onepassword-cli-cache-#{version}-darwin-amd64.tar.gz"
-    sha256 :no_check
+    sha256 "bea4adf3b04c0a9fb6698c0ce0638f7e0ba386caa8df58619115222a222d6f20"
   end
 
   def install
