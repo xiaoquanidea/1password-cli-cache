@@ -1,10 +1,10 @@
 cask "1password-cli-cache" do
-  version "0.8.2"
-  sha256 "6090fff3a6d993657e78e57d77c8f6fb5c7e74dd647859e2be056a2d6879b011"
+  version "0.9.0"
+  sha256 "82f4f553b004ca187d0267c0c4628237b1306a5d917e39dff92d9ee9d5e5ccd3"
 
   url "https://github.com/xiaoquanidea/1password-cli-cache/releases/download/v#{version}/1Password-CLI-Cache-#{version}-darwin-universal.zip"
   name "1Password CLI Cache"
-  desc "Pure in-memory AES-256-GCM read-through cache for 1Password CLI (op) and native macOS App"
+  desc "Pure in-memory AES-256-GCM cache for 1Password CLI (op) & SSH Agent with native macOS App"
   homepage "https://github.com/xiaoquanidea/1password-cli-cache"
 
   depends_on macos: :ventura
@@ -23,6 +23,12 @@ cask "1password-cli-cache" do
 
   uninstall_preflight do
     if File.executable?("#{HOMEBREW_PREFIX}/bin/1password-cli-cache")
+      system_command "#{HOMEBREW_PREFIX}/bin/1password-cli-cache",
+                     args:         ["stop"],
+                     must_succeed: false
+      system_command "#{HOMEBREW_PREFIX}/bin/1password-cli-cache",
+                     args:         ["ssh-agent", "restore"],
+                     must_succeed: false
       system_command "#{HOMEBREW_PREFIX}/bin/1password-cli-cache",
                      args:         ["shim", "uninstall", "--shell"],
                      must_succeed: false
