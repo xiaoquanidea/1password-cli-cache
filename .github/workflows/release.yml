@@ -172,26 +172,42 @@ jobs:
             app "1Password CLI Cache.app"
             binary "1password-cli-cache"
 
-            postflight do
-              system_command "/usr/bin/xattr",
-                             args:         ["-dr", "com.apple.quarantine", "#{appdir}/1Password CLI Cache.app", "#{staged_path}"],
-                             must_succeed: false
-              system_command "#{HOMEBREW_PREFIX}/bin/1password-cli-cache",
-                             args:         ["shim", "install", "--shell"],
-                             must_succeed: false
+            postflight_steps do
+              run "/usr/bin/xattr",
+                  args:         ["-dr", "com.apple.quarantine", "{{appdir}}/1Password CLI Cache.app", "{{staged_path}}"],
+                  must_succeed: false
+              run "bin/1password-cli-cache",
+                  base:           :homebrew_prefix,
+                  args:           ["shim", "install", "--shell"],
+                  must_succeed:   false,
+                  writable_paths: [
+                    "~/.local",
+                    "~/.zshrc",
+                    "~/.bashrc",
+                    "~/.bash_profile",
+                    "~/.config/fish",
+                    "~/.config/1password-cli-cache",
+                    "~/Library/Caches/op-cache",
+                  ]
             end
 
-            uninstall_preflight do
-              if File.executable?("#{HOMEBREW_PREFIX}/bin/1password-cli-cache")
-                system_command "#{HOMEBREW_PREFIX}/bin/1password-cli-cache",
-                               args:         ["stop"],
-                               must_succeed: false
-                system_command "#{HOMEBREW_PREFIX}/bin/1password-cli-cache",
-                               args:         ["ssh-agent", "restore"],
-                               must_succeed: false
-                system_command "#{HOMEBREW_PREFIX}/bin/1password-cli-cache",
-                               args:         ["shim", "uninstall", "--shell"],
-                               must_succeed: false
+            uninstall_preflight_steps do
+              if_path_exists "bin/1password-cli-cache", base: :homebrew_prefix do
+                run "bin/1password-cli-cache",
+                    base:           :homebrew_prefix,
+                    args:           ["stop"],
+                    must_succeed:   false,
+                    writable_paths: ["~/Library/Caches/op-cache", "~/.config/1password-cli-cache", "~/.ssh"]
+                run "bin/1password-cli-cache",
+                    base:           :homebrew_prefix,
+                    args:           ["ssh-agent", "restore"],
+                    must_succeed:   false,
+                    writable_paths: ["~/Library/Caches/op-cache", "~/.config/1password-cli-cache", "~/.ssh"]
+                run "bin/1password-cli-cache",
+                    base:           :homebrew_prefix,
+                    args:           ["shim", "uninstall", "--shell"],
+                    must_succeed:   false,
+                    writable_paths: ["~/.local", "~/.zshrc", "~/.bashrc", "~/.bash_profile", "~/.config/fish"]
               end
             end
 

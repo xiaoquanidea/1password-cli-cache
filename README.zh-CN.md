@@ -25,10 +25,8 @@
 
 ```bash
 # 一键安装并自动完成全部配置（安装 CLI + macOS App + ~/.local/bin/op 软链接 + 写入 PATH + 解除自签名隔离）
-brew tap xiaoquanidea/1password-cli-cache https://github.com/xiaoquanidea/1password-cli-cache && brew install --cask 1password-cli-cache
+brew tap xiaoquanidea/1password-cli-cache https://github.com/xiaoquanidea/1password-cli-cache && (brew trust xiaoquanidea/1password-cli-cache 2>/dev/null || true) && brew install --cask 1password-cli-cache
 ```
-
-> 如 Homebrew 首次提示需信任第三方 Tap，按提示运行 `brew trust xiaoquanidea/1password-cli-cache` 后再执行 `brew install --cask 1password-cli-cache` 即可。
 
 重开一个终端（或执行 `exec $SHELL`）后打开 App：
 

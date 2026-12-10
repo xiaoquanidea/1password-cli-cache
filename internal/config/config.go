@@ -23,6 +23,7 @@ const (
 
 	MinTTLSeconds             = 60
 	MaxTTLSeconds             = 24 * 3600
+	MaxPreauthTTLSeconds      = 7 * 24 * 3600 // 7d for long-running unattended tasks
 	MinListTTLSeconds         = 10
 	MaxListTTLSeconds         = 3600
 	MinInflightTimeoutSeconds = 10
@@ -140,8 +141,8 @@ func (c Config) Validate() error {
 	default:
 		return fmt.Errorf("preauth_scope must be one of work, dev, all (got %q)", c.PreauthScope)
 	}
-	if c.PreauthTTLSeconds < MinTTLSeconds || c.PreauthTTLSeconds > MaxTTLSeconds {
-		return fmt.Errorf("preauth_ttl_seconds must be between %d and %d", MinTTLSeconds, MaxTTLSeconds)
+	if c.PreauthTTLSeconds < MinTTLSeconds || c.PreauthTTLSeconds > MaxPreauthTTLSeconds {
+		return fmt.Errorf("preauth_ttl_seconds must be between %d and %d", MinTTLSeconds, MaxPreauthTTLSeconds)
 	}
 	return nil
 }
@@ -186,8 +187,8 @@ func (c Config) Clamp() Config {
 	}
 	if c.PreauthTTLSeconds < MinTTLSeconds {
 		c.PreauthTTLSeconds = DefaultPreauthTTLSeconds
-	} else if c.PreauthTTLSeconds > MaxTTLSeconds {
-		c.PreauthTTLSeconds = MaxTTLSeconds
+	} else if c.PreauthTTLSeconds > MaxPreauthTTLSeconds {
+		c.PreauthTTLSeconds = MaxPreauthTTLSeconds
 	}
 	return c
 }
@@ -260,11 +261,18 @@ func SaveTo(path string, c Config) error {
 	return nil
 }
 
-// ParseDurationSeconds parses either a Go duration ("4h", "30m", "180s") or integer seconds ("14400").
+// ParseDurationSeconds parses either a day duration ("3d", "7d"), a Go duration
+// ("4h", "30m", "180s"), or integer seconds ("14400").
 func ParseDurationSeconds(raw string) (int64, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return 0, errors.New("empty duration")
+	}
+	lower := strings.ToLower(s)
+	if strings.HasSuffix(lower, "d") && len(lower) > 1 {
+		if days, err := strconv.ParseInt(lower[:len(lower)-1], 10, 64); err == nil && days > 0 {
+			return days * 24 * 3600, nil
+		}
 	}
 	if d, err := time.ParseDuration(s); err == nil {
 		secs := int64(d.Seconds())
@@ -276,5 +284,5 @@ func ParseDurationSeconds(raw string) (int64, error) {
 	if secs, err := strconv.ParseInt(s, 10, 64); err == nil && secs > 0 {
 		return secs, nil
 	}
-	return 0, fmt.Errorf("invalid duration %q (use e.g. 4h, 30m, 180s, or seconds)", raw)
+	return 0, fmt.Errorf("invalid duration %q (use e.g. 4h, 3d, 30m, 180s, or seconds)", raw)
 }

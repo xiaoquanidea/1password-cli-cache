@@ -133,10 +133,13 @@ struct DashboardView: View {
         }
         .sheet(item: $inspectedEvent) { ev in
             eventDetailSheet(ev)
+                .preferredColorScheme(service.appearanceMode.preferredColorScheme)
         }
         .sheet(item: $inspectedCacheItem) { item in
             cacheItemDetailSheet(item)
+                .preferredColorScheme(service.appearanceMode.preferredColorScheme)
         }
+        .preferredColorScheme(service.appearanceMode.preferredColorScheme)
         .onAppear {
             onTitleChange?(selectedTab.rawValue)
         }
@@ -306,7 +309,7 @@ struct DashboardView: View {
                         .buttonStyle(.glassProminent)
                         .controlSize(.large)
                         .disabled(service.isPreauthRunning || service.isBusy || !service.config.enabled)
-                        .help("先按 1 次指纹，将常用密码加密缓存在内存中（当前默认：\(service.preauthQuickLabel)）")
+                        .help("按 1 次指纹载入常用密码（已生效时自动仅同步新增/改动条目并续期；当前默认：\(service.preauthQuickLabel)）")
 
                         ToolbarGlassIconButton(
                             systemName: "trash",
@@ -403,16 +406,22 @@ struct DashboardView: View {
 
     @ViewBuilder
     private var noticeStack: some View {
+        let snap = service.status?.snapshot
+        let isExpiring = snap?.active == true && (snap?.remainingSeconds ?? 0) > 0 && (snap?.remainingSeconds ?? 0) <= 900
+        let hasNewItems = snap?.active == true && (snap?.newItemsDetected ?? 0) > 0
         let hasNotice = service.status?.preauthProgress?.running == true
-            || (service.status?.snapshot?.active == true && (service.status?.snapshot?.remainingSeconds ?? 0) > 0 && (service.status?.snapshot?.remainingSeconds ?? 0) <= 900)
+            || isExpiring
+            || hasNewItems
             || service.status?.opVersionChanged == true
 
         if hasNotice {
             VStack(spacing: 8) {
                 if let prog = service.status?.preauthProgress, prog.running {
                     preauthProgressStrip(prog)
-                } else if let snap = service.status?.snapshot, snap.active, snap.remainingSeconds > 0, snap.remainingSeconds <= 900 {
+                } else if let snap, isExpiring {
                     expiringSoonStrip(snap)
+                } else if let snap, hasNewItems {
+                    newItemsDetectedStrip(snap)
                 }
                 if let st = service.status, st.opVersionChanged {
                     opUpgradeStrip(from: st.knownOpVersion, to: st.realOpVersion)
@@ -1108,12 +1117,13 @@ struct DashboardView: View {
                                             Text("授权中…")
                                         }
                                     } else {
-                                        Text(service.status?.snapshot?.active == true ? "重新授权" : "一键提前授权")
+                                        Text(service.status?.snapshot?.active == true ? "更新授权" : "一键提前授权")
                                     }
                                 }
                                 .modifier(TahoeProminentButtonModifier())
                                 .controlSize(.large)
                                 .disabled(service.isPreauthRunning || service.isBusy || !service.config.enabled)
+                                .help("按 1 次指纹将选定范围载入加密内存；若已生效，内部自动仅同步新增/改动条目并重置有效期")
                             }
                             .fixedSize(horizontal: true, vertical: false)
                         }
@@ -1180,8 +1190,10 @@ struct DashboardView: View {
 
                             settingsRow(
                                 title: "提前授权有效时长",
-                                subtitle: "点「一键提前授权」后，这整批密码一共能用多久，到期自动销毁",
-                                hint: "只管「一键提前授权」批量载入的那整批密码和 SSH 密钥。\n\n例如设为 8 小时：按 1 次指纹载入全部常用密码后，8 小时内免弹窗，到点整批自动清零。\n\n它和设置页里的「临时单条保留时长」分开计算、互不影响。"
+                                subtitle: service.config.preauthTTLSeconds >= 86400
+                                    ? "适合个人受控机器跨夜/多天长时任务，不用时可随时点「立即清空」"
+                                    : "点「一键提前授权」后，这整批密码一共能用多久，到期自动销毁",
+                                hint: "只管「一键提前授权」载入的那整批密码与 SSH 密钥（最长支持 7 天）。\n\n• 日常办公推荐 8 小时；跨夜或多天挂机跑 AI / 构建任务可选 24 小时、3 天或 7 天。\n• 快到期前 15 分钟会发系统通知，再点一下授权会自动增量续期，约 1 秒完成。\n\n它和设置页里的「临时单条保留时长」分开计算、互不影响。"
                             ) {
                                 Picker("", selection: Binding(
                                     get: { service.config.preauthTTLSeconds },
@@ -1192,14 +1204,17 @@ struct DashboardView: View {
                                     Text("4 小时").tag(Int64(14400))
                                     Text("8 小时（推荐）").tag(Int64(28800))
                                     Text("12 小时").tag(Int64(43200))
-                                    if ![Int64(14400), 28800, 43200].contains(service.config.preauthTTLSeconds) {
+                                    Text("24 小时（跨夜）").tag(Int64(86400))
+                                    Text("3 天（长时任务）").tag(Int64(259200))
+                                    Text("7 天（持续挂机）").tag(Int64(604800))
+                                    if ![Int64(14400), 28800, 43200, 86400, 259200, 604800].contains(service.config.preauthTTLSeconds) {
                                         Text("自定义（\(formatShortDuration(service.config.preauthTTLSeconds))）")
                                             .tag(service.config.preauthTTLSeconds)
                                     }
                                 }
                                 .labelsHidden()
                                 .pickerStyle(.menu)
-                                .frame(width: 150)
+                                .frame(width: 168)
                             }
 
                             insetDivider
@@ -1725,6 +1740,29 @@ struct DashboardView: View {
                             insetDivider
 
                             settingsRow(
+                                title: "外观主题",
+                                subtitle: "切换浅色、深色或自动跟随 macOS 系统外观",
+                                hint: "主窗口、菜单栏小窗与详情弹窗会同步生效，选择保存在本机偏好设置中。"
+                            ) {
+                                TahoeSegmentedControl(
+                                    selection: Binding(
+                                        get: { service.appearanceMode },
+                                        set: { mode in
+                                            service.setAppearanceMode(mode)
+                                        }
+                                    ),
+                                    options: [
+                                        (AppAppearanceMode.system, "跟随系统"),
+                                        (AppAppearanceMode.light, "浅色"),
+                                        (AppAppearanceMode.dark, "深色"),
+                                    ]
+                                )
+                                .frame(width: 240)
+                            }
+
+                            insetDivider
+
+                            settingsRow(
                                 title: "开机自动启动",
                                 subtitle: "登录 macOS 时自动在菜单栏静默运行",
                                 hint: "开启后，每次开机登录 macOS 时会自动在顶部菜单栏静默驻留（不会弹出主窗口），确保锁屏自动清空和 SSH 代理随时就绪。"
@@ -1793,11 +1831,11 @@ struct DashboardView: View {
                                         }
                                     ),
                                     options: [
-                                        (Int64(1800), "30m"),
-                                        (Int64(7200), "2h"),
+                                        (Int64(3600), "1h"),
                                         (Int64(14400), "4h"),
                                         (Int64(28800), "8h"),
                                         (Int64(43200), "12h"),
+                                        (Int64(86400), "24h"),
                                     ]
                                 )
                                 .frame(width: 260)
@@ -2108,6 +2146,32 @@ struct DashboardView: View {
         .modifier(TahoeGlassPillSurface(cornerRadius: 14, tint: .orange))
     }
 
+    private func newItemsDetectedStrip(_ snap: SnapshotSummary) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Color.accentColor)
+            Text("检测到 1Password 有 \(snap.newItemsDetected) 条未在提前授权中的新条目")
+                .font(.system(size: 12))
+                .monospacedDigit()
+            Spacer()
+            Button("立即同步") {
+                Task {
+                    await service.runPreauthWithSavedDefaults(
+                        vault: snap.vaultFilter.isEmpty ? nil : snap.vaultFilter,
+                        tags: snap.tagsFilter.isEmpty ? nil : snap.tagsFilter.joined(separator: ",")
+                    )
+                }
+            }
+            .modifier(TahoeRegularButtonModifier())
+            .controlSize(.regular)
+            .disabled(service.isPreauthRunning || service.isBusy || !service.config.enabled)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .modifier(TahoeGlassPillSurface(cornerRadius: 14, tint: .accentColor))
+    }
+
     private func floatingFeedbackToast(_ msg: String, isError: Bool) -> some View {
         HStack(spacing: 7) {
             Image(systemName: isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
@@ -2116,12 +2180,15 @@ struct DashboardView: View {
             Text(msg)
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(isError ? Color.red : Color.primary)
-                .lineLimit(1)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8.5)
-        .modifier(TahoeGlassPillSurface(cornerRadius: 999, tint: isError ? .red : nil))
+        .frame(maxWidth: 680)
+        .modifier(TahoeGlassPillSurface(cornerRadius: 16, tint: isError ? .red : nil))
         .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.35 : 0.12), radius: 14, x: 0, y: 6)
+        .help(msg)
     }
 
     private func opUpgradeStrip(from oldVer: String, to newVer: String) -> some View {
@@ -2318,11 +2385,11 @@ struct DashboardView: View {
 
     private static func ttlPresetLabel(for secs: Int64) -> String {
         switch secs {
-        case 1800: return "30m"
-        case 7200: return "2h"
+        case 3600: return "1h"
         case 14400: return "4h"
         case 28800: return "8h"
         case 43200: return "12h"
+        case 86400: return "24h"
         default: return "\(secs)s"
         }
     }
@@ -2544,6 +2611,11 @@ struct DashboardView: View {
 
     private func formatDuration(_ secs: Int64) -> String {
         if secs < 60 { return "\(secs)s" }
+        if secs >= 86400 {
+            let days = secs / 86400
+            let remHrs = (secs % 86400) / 3600
+            return remHrs == 0 ? "\(days) 天" : "\(days) 天 \(remHrs)h"
+        }
         let mins = secs / 60
         if mins < 60 { return "\(mins)m" }
         let hrs = mins / 60
@@ -2553,6 +2625,11 @@ struct DashboardView: View {
 
     private func formatShortDuration(_ secs: Int64) -> String {
         if secs < 60 { return "\(secs)s" }
+        if secs >= 86400 {
+            let d = secs / 86400
+            let remH = (secs % 86400) / 3600
+            return remH == 0 ? "\(d) 天" : "\(d)天\(remH)h"
+        }
         if secs % 3600 == 0 { return "\(secs / 3600)h" }
         if secs < 3600 { return "\(secs / 60)m" }
         let h = secs / 3600
@@ -2566,6 +2643,18 @@ struct DashboardView: View {
             return String(format: "%.1f KB", Double(bytes) / 1024.0)
         }
         return String(format: "%.1f MB", Double(bytes) / (1024.0 * 1024.0))
+    }
+}
+
+// MARK: - Appearance Mapping
+
+extension AppAppearanceMode {
+    var preferredColorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
     }
 }
 

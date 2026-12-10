@@ -100,9 +100,32 @@ type ItemMeta struct {
 	VaultID     string          `json:"vault_id"`
 	VaultName   string          `json:"vault_name"`
 	Category    string          `json:"category"`
+	Version     int             `json:"version,omitempty"`
+	UpdatedAt   string          `json:"updated_at,omitempty"`
 	Tags        []string        `json:"tags,omitempty"`
 	Favorite    bool            `json:"favorite,omitempty"`
 	SummaryJSON json.RawMessage `json:"summary_json"`
+}
+
+// SnapshotItemFingerprint holds strictly non-sensitive version metadata for incremental sync diffing.
+type SnapshotItemFingerprint struct {
+	ID        string `json:"id"`
+	VaultID   string `json:"vault_id"`
+	Title     string `json:"title"`
+	Category  string `json:"category"`
+	Version   int    `json:"version,omitempty"`
+	UpdatedAt string `json:"updated_at,omitempty"`
+}
+
+// SnapshotMeta describes the current active snapshot's scope and item fingerprints
+// (strictly zero secret values) so preauth can reuse unchanged items incrementally.
+type SnapshotMeta struct {
+	Active       bool                      `json:"active"`
+	Scope        string                    `json:"scope,omitempty"`
+	VaultFilter  string                    `json:"vault_filter,omitempty"`
+	TagsFilter   []string                  `json:"tags_filter,omitempty"`
+	AccountScope string                    `json:"account_scope,omitempty"`
+	Items        []SnapshotItemFingerprint `json:"items,omitempty"`
 }
 
 // SnapshotItemView is strictly non-sensitive item metadata exposed to the App's cache inspector.
@@ -131,6 +154,7 @@ type SnapshotPayload struct {
 	AccountsRaw   json.RawMessage   `json:"accounts_raw,omitempty"`
 	ItemSummaries []ItemMeta        `json:"item_summaries"`
 	ItemFullJSONs map[string][]byte `json:"item_full_jsons"`
+	ReuseIDs      []string          `json:"reuse_ids,omitempty"`
 }
 
 // SnapshotSummary is strictly non-sensitive status metadata returned to CLI/App UI.
@@ -149,6 +173,7 @@ type SnapshotSummary struct {
 	TTLSeconds       int64              `json:"ttl_seconds,omitempty"`
 	RemainingSeconds int64              `json:"remaining_seconds,omitempty"`
 	KeepOnLock       bool               `json:"keep_on_lock"`
+	NewItemsDetected int                `json:"new_items_detected,omitempty"`
 	Items            []SnapshotItemView `json:"items,omitempty"`
 }
 
@@ -189,12 +214,14 @@ func ParseItemSummaries(raw []byte) ([]ItemMeta, error) {
 	out := make([]ItemMeta, 0, len(rawList))
 	for _, r := range rawList {
 		var m struct {
-			ID       string   `json:"id"`
-			Title    string   `json:"title"`
-			Category string   `json:"category"`
-			Tags     []string `json:"tags"`
-			Favorite bool     `json:"favorite"`
-			Vault    struct {
+			ID        string   `json:"id"`
+			Title     string   `json:"title"`
+			Category  string   `json:"category"`
+			Version   int      `json:"version"`
+			UpdatedAt string   `json:"updated_at"`
+			Tags      []string `json:"tags"`
+			Favorite  bool     `json:"favorite"`
+			Vault     struct {
 				ID   string `json:"id"`
 				Name string `json:"name"`
 			} `json:"vault"`
@@ -212,6 +239,8 @@ func ParseItemSummaries(raw []byte) ([]ItemMeta, error) {
 			VaultID:     m.Vault.ID,
 			VaultName:   m.Vault.Name,
 			Category:    m.Category,
+			Version:     m.Version,
+			UpdatedAt:   m.UpdatedAt,
 			Tags:        m.Tags,
 			Favorite:    m.Favorite,
 			SummaryJSON: r,

@@ -13,7 +13,7 @@ import (
 	"github.com/xiaoquanidea/1password-cli-cache/internal/vaultindex"
 )
 
-var DaemonVersion = "0.9.3"
+var DaemonVersion = "0.9.4"
 
 const (
 	ProtocolVersion = 4
@@ -96,6 +96,7 @@ type PreauthRequest struct {
 	Tags        string `json:"tags,omitempty"`
 	KeepOnLock  *bool  `json:"keep_on_lock,omitempty"`
 	Concurrency int    `json:"concurrency,omitempty"`
+	Full        bool   `json:"full,omitempty"`
 }
 
 type Request struct {
@@ -124,8 +125,9 @@ type Response struct {
 	Data     []byte                      `json:"data,omitempty"`
 	Cleared  int                         `json:"cleared,omitempty"`
 	Deleted  bool                        `json:"deleted,omitempty"`
-	Stats    *DaemonStats                `json:"stats,omitempty"`
-	Snapshot *vaultindex.SnapshotSummary `json:"snapshot,omitempty"`
+	Stats        *DaemonStats                `json:"stats,omitempty"`
+	Snapshot     *vaultindex.SnapshotSummary `json:"snapshot,omitempty"`
+	SnapshotMeta *vaultindex.SnapshotMeta    `json:"snapshot_meta,omitempty"`
 }
 
 // CachedItemSummary exposes strictly non-sensitive metadata for UI/status views.

@@ -206,6 +206,7 @@ final class DashboardWindowManager: NSObject, NSWindowDelegate {
             self?.window?.title = title
         })
         let win = NSWindow(contentViewController: hosting)
+        win.appearance = service.appearanceMode.nsAppearance
         win.title = DashboardTab.overview.rawValue
         win.setContentSize(NSSize(width: 980, height: 660))
         win.minSize = NSSize(width: 840, height: 580)
@@ -276,6 +277,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
         // Start initial status refresh only after confirming we are the single live instance.
         MainActor.assumeIsolated {
+            AppStore.service.applyAppearance()
             AppStore.service.start()
         }
 
@@ -350,6 +352,7 @@ struct CLICacheApp: App {
             PopoverView(service: service) {
                 DashboardWindowManager.shared.show(service: service)
             }
+            .preferredColorScheme(service.appearanceMode.preferredColorScheme)
         } label: {
             Image(nsImage: MenuBarIconRenderer.image(for: MenuBarIconRenderer.state(for: service)))
                 .accessibilityLabel("1Password CLI Cache")

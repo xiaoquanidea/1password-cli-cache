@@ -25,10 +25,8 @@ Every push to `main` automatically builds Universal macOS binaries (both CLI & A
 
 ```bash
 # One-command install & auto-setup (CLI + macOS App + ~/.local/bin/op shim + PATH + Gatekeeper)
-brew tap xiaoquanidea/1password-cli-cache https://github.com/xiaoquanidea/1password-cli-cache && brew install --cask 1password-cli-cache
+brew tap xiaoquanidea/1password-cli-cache https://github.com/xiaoquanidea/1password-cli-cache && (brew trust xiaoquanidea/1password-cli-cache 2>/dev/null || true) && brew install --cask 1password-cli-cache
 ```
-
-> If Homebrew prompts to trust the third-party tap first, run `brew trust xiaoquanidea/1password-cli-cache` and re-run `brew install --cask 1password-cli-cache`.
 
 Open a new terminal (or run `exec $SHELL`), then launch the App:
 

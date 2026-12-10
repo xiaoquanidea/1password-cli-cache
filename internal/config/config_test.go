@@ -60,6 +60,8 @@ func TestParseDurationSeconds(t *testing.T) {
 		{"30m", 1800},
 		{"180s", 180},
 		{"3600", 3600},
+		{"3d", 259200},
+		{"7d", 604800},
 	}
 	for _, tc := range cases {
 		got, err := ParseDurationSeconds(tc.in)
@@ -69,5 +71,27 @@ func TestParseDurationSeconds(t *testing.T) {
 	}
 	if _, err := ParseDurationSeconds("bad"); err == nil {
 		t.Fatal("expected error for invalid duration")
+	}
+}
+
+func TestPreauthExtendedTTLUpTo7Days(t *testing.T) {
+	c := Default()
+	c.PreauthTTLSeconds = 7 * 24 * 3600
+	if err := c.Validate(); err != nil {
+		t.Fatalf("7-day preauth TTL should be valid: %v", err)
+	}
+	c.PreauthTTLSeconds = 10 * 24 * 3600
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected >7d preauth TTL to fail validation")
+	}
+	clamped := c.Clamp()
+	if clamped.PreauthTTLSeconds != MaxPreauthTTLSeconds {
+		t.Fatalf("expected clamped preauth TTL=%d, got %d", MaxPreauthTTLSeconds, clamped.PreauthTTLSeconds)
+	}
+	// On-demand single-item TTL remains capped at 24h.
+	c2 := Default()
+	c2.TTLSeconds = 3 * 24 * 3600
+	if err := c2.Validate(); err == nil {
+		t.Fatal("expected >24h single-item TTL to fail validation")
 	}
 }

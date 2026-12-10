@@ -76,6 +76,8 @@ if args[:2] == ["account", "list"]:
 
 if args[:2] == ["vault", "list"]:
     data = [{"id": "v1", "name": "Personal"}]
+    if opts.get("include_broken_vault"):
+        data.append({"id": "v-broken", "name": "BrokenShared"})
     if want_json():
         print(json.dumps(data))
     else:
@@ -96,11 +98,13 @@ ALL_ITEMS = [
         "title": "GitLab",
         "vault": {"id": "v1", "name": "Personal"},
         "category": "LOGIN",
+        "version": 2 if opts.get("bump_gitlab") else 1,
+        "updated_at": "2026-12-10T12:00:00Z" if opts.get("bump_gitlab") else "2026-12-10T10:00:00Z",
         "tags": ["dev/ci", "infra"],
         "favorite": True,
         "fields": [
             {"id": "username", "type": "STRING", "purpose": "USERNAME", "label": "username", "value": "alice", "reference": "op://Personal/GitLab/username"},
-            {"id": "password", "type": "CONCEALED", "purpose": "PASSWORD", "label": "password", "value": "s3cr3t-pass!", "reference": "op://Personal/GitLab/password"},
+            {"id": "password", "type": "CONCEALED", "purpose": "PASSWORD", "label": "password", "value": "s3cr3t-v2!" if opts.get("bump_gitlab") else "s3cr3t-pass!", "reference": "op://Personal/GitLab/password"},
             {"id": "otp1", "type": "OTP", "label": "one-time password", "value": "otpauth://totp/GitLab?secret=ABCDEF", "totp": "654321"},
             {"id": "tok1", "type": "CONCEALED", "label": "token", "section": {"id": "s1", "label": "API"}, "value": "glpat-xyz", "reference": "op://Personal/GitLab/API/token"},
         ],
@@ -110,6 +114,8 @@ ALL_ITEMS = [
         "title": "Prod DB",
         "vault": {"id": "v1", "name": "Personal"},
         "category": "DATABASE",
+        "version": 1,
+        "updated_at": "2026-12-10T10:00:00Z",
         "tags": ["ops"],
         "favorite": False,
         "fields": [
@@ -122,6 +128,8 @@ ALL_ITEMS = [
         "title": "Prod SSH Key",
         "vault": {"id": "v1", "name": "Personal"},
         "category": "SSH_KEY",
+        "version": 1,
+        "updated_at": "2026-12-10T10:00:00Z",
         "tags": ["ops"],
         "favorite": False,
         "fields": [
@@ -134,6 +142,8 @@ ALL_ITEMS = [
         "title": "Visa Card",
         "vault": {"id": "v1", "name": "Personal"},
         "category": "CREDIT_CARD",
+        "version": 1,
+        "updated_at": "2026-12-10T10:00:00Z",
         "tags": ["finance"],
         "favorite": False,
         "fields": [
@@ -145,6 +155,8 @@ ALL_ITEMS = [
         "title": "ICBC Bank",
         "vault": {"id": "v1", "name": "Personal"},
         "category": "BANK_ACCOUNT",
+        "version": 1,
+        "updated_at": "2026-12-10T10:00:00Z",
         "tags": ["finance"],
         "favorite": False,
         "fields": [
@@ -152,8 +164,36 @@ ALL_ITEMS = [
         ],
     },
 ]
+if opts.get("drop_db"):
+    ALL_ITEMS = [it for it in ALL_ITEMS if it["id"] != "db222222222222222222222222"]
+if opts.get("add_new_item"):
+    ALL_ITEMS.append({
+        "id": "new77777777777777777777777",
+        "title": "New API Key",
+        "vault": {"id": "v1", "name": "Personal"},
+        "category": "API_CREDENTIAL",
+        "version": 1,
+        "updated_at": "2026-12-10T12:05:00Z",
+        "tags": ["dev"],
+        "favorite": False,
+        "fields": [
+            {"id": "cred", "type": "CONCEALED", "label": "credential", "value": "ak-fresh-777"},
+        ],
+    })
 
 if args[:2] == ["item", "list"]:
+    vault_arg = ""
+    for i, a in enumerate(args):
+        if a == "--vault" and i + 1 < len(args):
+            vault_arg = args[i + 1]
+        elif a.startswith("--vault="):
+            vault_arg = a.split("=", 1)[1]
+    if opts.get("fail_all_vaults_list") and not vault_arg:
+        print('[ERROR] failed to get all items from all vaults: Get "/api/v1/vault/v-broken/items": EOF', file=sys.stderr)
+        sys.exit(1)
+    if vault_arg == "v-broken":
+        print('[ERROR] vault v-broken unavailable', file=sys.stderr)
+        sys.exit(1)
     # Intentionally return ALL items (including Credit Card & Bank Account) to prove
     # our Go vaultindex strictly filters them out even if upstream returns them!
     summaries = []
@@ -180,6 +220,25 @@ if args[:2] == ["item", "get"]:
         print("654321")
         sys.exit(0)
     target = args[2] if len(args) >= 3 else ""
+    if target == "-":
+        raw_in = sys.stdin.read().strip()
+        wanted = []
+        if raw_in.startswith("["):
+            for obj in json.loads(raw_in):
+                if isinstance(obj, dict) and obj.get("id"):
+                    wanted.append(obj["id"])
+        else:
+            for line in raw_in.splitlines():
+                if line.strip():
+                    wanted.append(line.strip())
+        found_any = False
+        for wid in wanted:
+            for it in ALL_ITEMS:
+                if it["id"] == wid or it["title"].lower() == wid.lower():
+                    print(json.dumps(it), flush=True)
+                    found_any = True
+                    break
+        sys.exit(0 if found_any else 1)
     for it in ALL_ITEMS:
         if it["id"] == target or it["title"].lower() == target.lower():
             if want_json():
@@ -416,9 +475,15 @@ class Runner:
                 # Verify caller attribution is NOT 'op' or '.loc'
                 pre_evs = [e for e in st["recent_events"] if e["outcome"] == "preauth"]
                 assert pre_evs and pre_evs[0]["caller"] == "本应用 · 预授权", f"bad preauth caller: {pre_evs}"
+                # Verify batched streaming (`op item get - --format json`) was used instead of N per-item spawns
+                calls = self.fake_calls()
+                batch_gets = [c for c in calls if c[:3] == ["item", "get", "-"]]
+                single_gets = [c for c in calls if c[:2] == ["item", "get"] and len(c) >= 3 and c[2] != "-"]
+                assert len(batch_gets) == 1, f"expected 1 batched `item get -` call, got {batch_gets} (all={calls})"
+                assert len(single_gets) == 0, f"expected 0 single-item fallback calls, got {single_gets}"
                 self.export_payload("04_preauth_active", raw)
-                return f"items={snap['item_count']} excluded_bank_card=OK saw_progress={saw_running}"
-            self.check("Detached preauth (daemon RPC + PTY + 6 workers + exclude bank/card + progress)", t_preauth_detach)
+                return f"items={snap['item_count']} batch_calls={len(batch_gets)} excluded_bank_card=OK saw_progress={saw_running}"
+            self.check("Detached preauth (daemon RPC + PTY + batched streaming + exclude bank/card + progress)", t_preauth_detach)
 
             # 4. Full query hit matrix: 0 upstream fake-op calls!
             def t_hit_matrix():
@@ -671,7 +736,65 @@ class Runner:
                 return "bare defaults=OK cancel->immediate-restart=OK 0 zombies"
             self.check("Bare preauth config defaults + cancel-then-immediate-restart race (0 zombies)", t_cancel_and_defaults)
 
-            # 12. Pause toggle clears memory and bypasses cache
+            # 12. Incremental sync (reuse unchanged, fetch only added/edited, prune deleted) + 7d TTL + resilient per-vault list fallback
+            def t_incremental_and_resilient():
+                self.set_fake_opts()
+                self.cli(["clear"])
+                p0 = self.cli(["preauth", "--scope=work", "--ttl=7d", "--keep-on-lock=true"])
+                assert p0.returncode == 0, p0.stderr
+                st0, _ = self.status_json(fast=True)
+                assert st0["snapshot"]["active"] is True
+                assert st0["snapshot"]["ttl_seconds"] == 604800, f"expected 7d TTL (604800), got {st0['snapshot']}"
+                assert st0["snapshot"]["item_count"] == 3
+
+                # Re-sync with zero changes -> MUST make 0 `item get` calls!
+                self.reset_fake_log()
+                p_noop = self.cli(["preauth", "--scope=work", "--ttl=7d", "--keep-on-lock=true"])
+                assert p_noop.returncode == 0, p_noop.stderr
+                noop_gets = [c for c in self.fake_calls() if c[:2] == ["item", "get"]]
+                assert len(noop_gets) == 0, f"expected 0 `item get` calls when nothing changed, got {noop_gets}"
+
+                # Simulate 1Password changes: +1 new item, 1 edited item (GitLab v2), -1 deleted item (Prod DB)
+                self.set_fake_opts(add_new_item=True, bump_gitlab=True, drop_db=True)
+                # Reading an uncached new item while snapshot is active must flag new_items_detected=1!
+                p_miss_new = self.op(["item", "get", "New API Key", "--format", "json"])
+                assert p_miss_new.returncode == 0 and "ak-fresh-777" in p_miss_new.stdout
+                st_det, _ = self.status_json(fast=True)
+                assert st_det["snapshot"].get("new_items_detected", 0) == 1, f"expected new_items_detected=1, got {st_det['snapshot']}"
+
+                self.reset_fake_log()
+                p_inc = self.cli(["preauth", "--scope=work", "--ttl=3d", "--keep-on-lock=true"])
+                assert p_inc.returncode == 0, p_inc.stderr
+                inc_gets = [c for c in self.fake_calls() if c[:2] == ["item", "get"]]
+                assert len(inc_gets) == 1 and inc_gets[0][:3] == ["item", "get", "-"], f"expected 1 batch get for 2 changed items, got {inc_gets}"
+                st1, _ = self.status_json(fast=True)
+                assert st1["snapshot"]["ttl_seconds"] == 259200
+                assert st1["snapshot"].get("new_items_detected", 0) == 0, f"expected new_items_detected reset to 0 after sync: {st1['snapshot']}"
+                titles1 = sorted(it["title"] for it in st1["snapshot"]["items"])
+                assert titles1 == ["GitLab", "New API Key", "Prod SSH Key"], f"unexpected incremental titles: {titles1}"
+
+                # Verify updated secret, newly added secret, AND reused SSH key all hit RAM with 0 upstream calls!
+                self.reset_fake_log()
+                pg = self.op(["read", "op://Personal/GitLab/password"])
+                assert pg.returncode == 0 and pg.stdout == "s3cr3t-v2!\n", f"expected updated password, got {pg.stdout!r}"
+                pn = self.op(["read", "op://Personal/New API Key/credential"])
+                assert pn.returncode == 0 and pn.stdout == "ak-fresh-777\n", f"expected new item secret, got {pn.stdout!r}"
+                ps = self.op(["item", "get", "Prod SSH Key", "--reveal"])
+                assert ps.returncode == 0 and "secret-key-body" in ps.stdout
+                assert len(self.fake_calls()) == 0, f"expected 0 upstream calls after incremental sync, got {self.fake_calls()}"
+
+                # Resilient per-vault item list fallback when all-vaults `item list` fails!
+                self.set_fake_opts(include_broken_vault=True, fail_all_vaults_list=True)
+                self.cli(["clear"])
+                p_res = self.cli(["preauth", "--scope=work", "--ttl=4h", "--full"])
+                assert p_res.returncode == 0, f"per-vault fallback should succeed: {p_res.stderr}"
+                st_res, _ = self.status_json(fast=True)
+                assert st_res["snapshot"]["active"] is True and st_res["snapshot"]["item_count"] == 3
+                self.set_fake_opts()
+                return "0-change=0 gets, +1/~1/-1 incremental=OK, 7d/3d TTL=OK, per-vault list fallback=OK"
+            self.check("Incremental sync + 7d/3d TTL + resilient per-vault item list fallback", t_incremental_and_resilient)
+
+            # 13. Pause toggle clears memory and bypasses cache
             def t_pause():
                 self.set_fake_opts()
                 self.cli(["preauth", "--scope=work", "--ttl=4h"])

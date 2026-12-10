@@ -44,8 +44,9 @@ type encryptedSnapshot struct {
 	totalBytes  int64
 	createdAt   time.Time
 	expiresAt   time.Time
-	ttlSeconds  int64
-	keepOnLock  bool
+	ttlSeconds   int64
+	keepOnLock   bool
+	newItemHints map[string]struct{}
 }
 
 type cacheEntry struct {
@@ -519,6 +520,9 @@ func (d *Daemon) handleConn(conn net.Conn) {
 		caller := resolveCallerName(callerPID)
 		resp := d.handlePutSnapshot(req.Snapshot, caller)
 		d.writeResp(conn, resp)
+	case "snapshot_meta":
+		resp := d.handleSnapshotMeta()
+		d.writeResp(conn, resp)
 	case "preauth_progress":
 		d.handlePreauthProgress(req.Progress, callerPID)
 		d.writeResp(conn, Response{Status: "ok"})
@@ -699,12 +703,35 @@ func (d *Daemon) handlePut(req Request) Response {
 			targetHint: req.TargetHint,
 		}
 		d.totalBytes += int64(len(req.Data))
+		d.recordSnapshotNewItemLocked(now, req.Summary, req.TargetHint, req.Key)
 		d.appendEventLocked(now, in.caller, req.Summary, req.TargetHint, "miss", len(req.Data))
 	} else {
+		d.recordSnapshotNewItemLocked(time.Now(), req.Summary, req.TargetHint, req.Key)
 		d.appendEventLocked(time.Now(), in.caller, req.Summary, req.TargetHint, "miss", len(req.Data))
 	}
 
 	return Response{Status: "ok"}
+}
+
+func (d *Daemon) recordSnapshotNewItemLocked(now time.Time, summary, targetHint, key string) {
+	if d.snapshot == nil || !now.Before(d.snapshot.expiresAt) {
+		return
+	}
+	s := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(summary)), "op ")
+	if !strings.HasPrefix(s, "item get") && !strings.HasPrefix(s, "read") {
+		return
+	}
+	hint := strings.TrimSpace(targetHint)
+	if hint == "" {
+		hint = key
+	}
+	if hint == "" {
+		return
+	}
+	if d.snapshot.newItemHints == nil {
+		d.snapshot.newItemHints = make(map[string]struct{})
+	}
+	d.snapshot.newItemHints[hint] = struct{}{}
 }
 
 func (d *Daemon) deleteEntryLocked(key string, e *cacheEntry) {
@@ -811,6 +838,7 @@ func (d *Daemon) handleStartPreauth(pr *PreauthRequest) Response {
 	vaultFilter := ""
 	tagsFilter := ""
 	concurrency := 0
+	fullReload := false
 	if pr != nil {
 		if s := strings.TrimSpace(pr.Scope); s != "" {
 			scope = s
@@ -824,6 +852,7 @@ func (d *Daemon) handleStartPreauth(pr *PreauthRequest) Response {
 		vaultFilter = strings.TrimSpace(pr.Vault)
 		tagsFilter = strings.TrimSpace(pr.Tags)
 		concurrency = pr.Concurrency
+		fullReload = pr.Full
 	}
 	if scope == "" {
 		scope = vaultindex.ScopeWork
@@ -865,6 +894,9 @@ func (d *Daemon) handleStartPreauth(pr *PreauthRequest) Response {
 	}
 	if concurrency > 0 {
 		args = append(args, fmt.Sprintf("--concurrency=%d", concurrency))
+	}
+	if fullReload {
+		args = append(args, "--full")
 	}
 
 	cmd := exec.Command(self, args...)
@@ -1034,6 +1066,40 @@ func (d *Daemon) expireSnapshotLocked(now time.Time) {
 	d.appendEventLocked(now, "daemon", "预授权到期自动销毁", fmt.Sprintf("%d 条", cnt), "clear", 0)
 }
 
+func (d *Daemon) handleSnapshotMeta() Response {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	now := time.Now()
+	d.expireSnapshotLocked(now)
+	if d.snapshot == nil || d.snapshot.index == nil {
+		return Response{Status: "ok", SnapshotMeta: &vaultindex.SnapshotMeta{Active: false}}
+	}
+	items := make([]vaultindex.SnapshotItemFingerprint, 0, len(d.snapshot.index.Items))
+	for _, m := range d.snapshot.index.Items {
+		if _, ok := d.snapshot.cipherItems[m.ID]; !ok {
+			continue
+		}
+		items = append(items, vaultindex.SnapshotItemFingerprint{
+			ID:        m.ID,
+			VaultID:   m.VaultID,
+			Title:     m.Title,
+			Category:  m.Category,
+			Version:   m.Version,
+			UpdatedAt: m.UpdatedAt,
+		})
+	}
+	meta := &vaultindex.SnapshotMeta{
+		Active:       true,
+		Scope:        d.snapshot.scope,
+		VaultFilter:  d.snapshot.vaultFilter,
+		TagsFilter:   append([]string(nil), d.snapshot.tagsFilter...),
+		AccountScope: d.snapshot.index.AccountScope,
+		Items:        items,
+	}
+	return Response{Status: "ok", SnapshotMeta: meta}
+}
+
 func (d *Daemon) handlePutSnapshot(payload *vaultindex.SnapshotPayload, caller string) Response {
 	if payload == nil {
 		return Response{Status: "error", Error: "empty snapshot"}
@@ -1060,8 +1126,8 @@ func (d *Daemon) handlePutSnapshot(payload *vaultindex.SnapshotPayload, caller s
 	if ttlSecs <= 0 {
 		ttlSecs = d.cfg.PreauthTTLSeconds
 	}
-	if ttlSecs > config.MaxTTLSeconds {
-		ttlSecs = config.MaxTTLSeconds
+	if ttlSecs > config.MaxPreauthTTLSeconds {
+		ttlSecs = config.MaxPreauthTTLSeconds
 	}
 
 	vaults, err := vaultindex.ParseVaults(payload.VaultsRaw)
@@ -1069,15 +1135,46 @@ func (d *Daemon) handlePutSnapshot(payload *vaultindex.SnapshotPayload, caller s
 		return Response{Status: "error", Error: err.Error()}
 	}
 
+	// Zero-leak incremental merge: decrypt ONLY requested unchanged item IDs inside
+	// daemon RAM before rotating the ephemeral snapshot key, so secrets never leave
+	// the daemon process during incremental sync.
+	now := time.Now()
+	reusedPlain := make(map[string][]byte)
+	defer func() {
+		for k, b := range reusedPlain {
+			zeroBytes(b)
+			delete(reusedPlain, k)
+		}
+	}()
+	if len(payload.ReuseIDs) > 0 && d.snapshot != nil && now.Before(d.snapshot.expiresAt) {
+		for _, id := range payload.ReuseIDs {
+			if _, replaced := payload.ItemFullJSONs[id]; replaced {
+				continue
+			}
+			si, ok := d.snapshot.cipherItems[id]
+			if !ok {
+				continue
+			}
+			plain, derr := d.decryptSnapshotLocked(si.ciphertext)
+			if derr == nil && len(plain) > 0 {
+				reusedPlain[id] = plain
+			}
+		}
+	}
+
 	// Rotate snapshot key fresh for the new snapshot (old snapshot shredded below).
 	d.shredSnapshotLocked()
 	d.initSnapshotKeyLocked()
 
-	cipherItems := make(map[string]snapshotItem, len(payload.ItemFullJSONs))
+	totalIncoming := len(payload.ItemFullJSONs) + len(reusedPlain)
+	cipherItems := make(map[string]snapshotItem, totalIncoming)
 	sshPubKeys := make(map[string]sshagent.PublicKeyEntry)
 	var snapBytes int64
 	budgetTruncated := false
-	for id, plain := range payload.ItemFullJSONs {
+	reusedCount := 0
+	fetchedCount := 0
+
+	sealItem := func(id string, plain []byte) (ok bool, fatalErr error) {
 		need := int64(len(plain))
 		for d.totalBytes+snapBytes+need > d.cfg.MaxTotalBytes && len(d.entries) > 0 {
 			if !d.evictOldestLocked() {
@@ -1086,22 +1183,55 @@ func (d *Daemon) handlePutSnapshot(payload *vaultindex.SnapshotPayload, caller s
 		}
 		if d.totalBytes+snapBytes+need > d.cfg.MaxTotalBytes {
 			budgetTruncated = true
-			break
+			return false, nil
 		}
 		sealed, err := d.encryptSnapshotLocked(plain)
 		if err != nil {
-			for k, si := range cipherItems {
-				zeroBytes(si.ciphertext)
-				delete(cipherItems, k)
-			}
-			return Response{Status: "error", Error: "encrypt snapshot item failed"}
+			return false, err
 		}
 		cipherItems[id] = snapshotItem{ciphertext: sealed, plainSize: len(plain)}
-		if pubEntry, ok := sshagent.ExtractPublicKeyFromOpJSON(plain); ok {
+		if pubEntry, hasPub := sshagent.ExtractPublicKeyFromOpJSON(plain); hasPub {
 			pubEntry.ItemID = id
 			sshPubKeys[string(pubEntry.Blob)] = pubEntry
 		}
 		snapBytes += need
+		return true, nil
+	}
+
+	shredPartial := func() {
+		for k, si := range cipherItems {
+			zeroBytes(si.ciphertext)
+			delete(cipherItems, k)
+		}
+	}
+
+	for id, plain := range payload.ItemFullJSONs {
+		ok, serr := sealItem(id, plain)
+		zeroBytes(plain)
+		if serr != nil {
+			shredPartial()
+			return Response{Status: "error", Error: "encrypt snapshot item failed"}
+		}
+		if !ok {
+			break
+		}
+		fetchedCount++
+	}
+	if !budgetTruncated {
+		for id, plain := range reusedPlain {
+			if _, exists := cipherItems[id]; exists {
+				continue
+			}
+			ok, serr := sealItem(id, plain)
+			if serr != nil {
+				shredPartial()
+				return Response{Status: "error", Error: "encrypt snapshot item failed"}
+			}
+			if !ok {
+				break
+			}
+			reusedCount++
+		}
 	}
 
 	// Only retain summaries whose full JSON made it into cipherItems.
@@ -1113,7 +1243,6 @@ func (d *Daemon) handlePutSnapshot(payload *vaultindex.SnapshotPayload, caller s
 	}
 
 	incomplete := payload.Incomplete || budgetTruncated || (len(payload.ItemSummaries) > len(keptMeta))
-	now := time.Now()
 	d.snapshot = &encryptedSnapshot{
 		scope:       payload.Scope,
 		scopeLabel:  payload.ScopeLabel,
@@ -1152,7 +1281,17 @@ func (d *Daemon) handlePutSnapshot(payload *vaultindex.SnapshotPayload, caller s
 	if strings.TrimSpace(payload.CallerHint) != "" {
 		eventCaller = strings.TrimSpace(payload.CallerHint)
 	}
-	d.appendEventLocked(now, eventCaller, "一键预授权", fmt.Sprintf("%s · %d 条", label, len(cipherItems)), "preauth", int(snapBytes))
+	eventCmd := "一键预授权"
+	eventHint := fmt.Sprintf("%s · %d 条", label, len(cipherItems))
+	if reusedCount > 0 {
+		eventCmd = "增量同步"
+		if fetchedCount == 0 {
+			eventHint = fmt.Sprintf("%s · %d 条（无变更 · 已续期）", label, len(cipherItems))
+		} else {
+			eventHint = fmt.Sprintf("%s · %d 条（更新 %d · 复用 %d）", label, len(cipherItems), fetchedCount, reusedCount)
+		}
+	}
+	d.appendEventLocked(now, eventCaller, eventCmd, eventHint, "preauth", int(snapBytes))
 	summary := d.snapshotSummaryLocked(now)
 	return Response{Status: "ok", Snapshot: summary}
 }
@@ -1252,6 +1391,7 @@ func (d *Daemon) snapshotSummaryLocked(now time.Time) *vaultindex.SnapshotSummar
 		TTLSeconds:       d.snapshot.ttlSeconds,
 		RemainingSeconds: rem,
 		KeepOnLock:       d.snapshot.keepOnLock,
+		NewItemsDetected: len(d.snapshot.newItemHints),
 		Items:            views,
 	}
 }

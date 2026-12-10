@@ -290,6 +290,20 @@ func (c *Client) AcquireWithQuery(key string, args []string, accountScope, defau
 	}
 }
 
+func (c *Client) GetSnapshotMeta() (*vaultindex.SnapshotMeta, error) {
+	resp, err := c.do(Request{Op: "snapshot_meta"}, 3*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Status != "ok" {
+		return nil, errors.New(resp.Error)
+	}
+	if resp.SnapshotMeta == nil {
+		return &vaultindex.SnapshotMeta{Active: false}, nil
+	}
+	return resp.SnapshotMeta, nil
+}
+
 func (c *Client) PutSnapshot(snap *vaultindex.SnapshotPayload) (*vaultindex.SnapshotSummary, error) {
 	resp, err := c.do(Request{Op: "put_snapshot", Snapshot: snap}, 20*time.Second)
 	if err != nil {

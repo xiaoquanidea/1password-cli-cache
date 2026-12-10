@@ -1,16 +1,20 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -428,6 +432,7 @@ func runPreauth(client *cache.Client, args []string) int {
 			tagsRaw := fs.String("tags", "", "")
 			keepOnLock := fs.Bool("keep-on-lock", cfg.PreauthKeepOnLock, "")
 			concurrency := fs.Int("concurrency", 0, "")
+			fullReload := fs.Bool("full", false, "")
 			_ = fs.Bool("detach", true, "")
 			_ = fs.Bool("json", false, "")
 			if err := fs.Parse(args); err != nil {
@@ -449,6 +454,7 @@ func runPreauth(client *cache.Client, args []string) int {
 				Tags:        *tagsRaw,
 				KeepOnLock:  &keepVal,
 				Concurrency: *concurrency,
+				Full:        *fullReload,
 			}); err != nil {
 				fmt.Fprintf(os.Stderr, "%v\n", err)
 				return 1
@@ -493,6 +499,7 @@ func runPreauthWorker(client *cache.Client, args []string) int {
 	tagsRaw := fs.String("tags", "", "optional comma-separated tags filter")
 	keepOnLock := fs.Bool("keep-on-lock", cfg.PreauthKeepOnLock, "keep encrypted RAM snapshot across Mac screen-lock until expiry")
 	concurrency := fs.Int("concurrency", 6, "parallel op item get workers inside shared PTY (1-12)")
+	fullReload := fs.Bool("full", false, "force full reload instead of incremental diff")
 	asJSON := fs.Bool("json", false, "output JSON summary")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -510,8 +517,8 @@ func runPreauthWorker(client *cache.Client, args []string) int {
 			fmt.Fprintf(os.Stderr, "invalid --ttl: %v\n", err)
 			return 2
 		}
-		if parsed > config.MaxTTLSeconds {
-			parsed = config.MaxTTLSeconds
+		if parsed > config.MaxPreauthTTLSeconds {
+			parsed = config.MaxPreauthTTLSeconds
 		}
 		ttlSecs = parsed
 	}
@@ -607,15 +614,107 @@ func runPreauthWorker(client *cache.Client, args []string) int {
 	})
 
 	// Step 2: Fetch non-sensitive item list for the allowed categories.
+	// Includes automatic retry + per-vault fallback so a transient IPC hiccup or a single
+	// unreachable shared vault never aborts the entire preauth run.
 	listArgs := []string{"item", "list", "--format", "json", "--categories", strings.Join(categories, ",")}
-	if vf := strings.TrimSpace(*vaultFilter); vf != "" {
-		listArgs = append(listArgs, "--vault", vf)
+	vfTrimmed := strings.TrimSpace(*vaultFilter)
+	if vfTrimmed != "" {
+		listArgs = append(listArgs, "--vault", vfTrimmed)
 	}
 	if len(tagsFilter) > 0 {
 		listArgs = append(listArgs, "--tags", strings.Join(tagsFilter, ","))
 	}
+
+	var summaries []vaultindex.ItemMeta
+	vaultListIncomplete := false
+
 	itemsRaw, errText, err := runRealOp(60*time.Second, listArgs...)
 	if err != nil {
+		time.Sleep(600 * time.Millisecond)
+		itemsRaw, errText, err = runRealOp(60*time.Second, listArgs...)
+	}
+	if err == nil {
+		summaries, err = vaultindex.ParseItemSummaries(itemsRaw)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "解析条目列表失败：%v\n", err)
+			return 1
+		}
+	} else if vfTrimmed == "" {
+		// Fall back to listing vault-by-vault using the vaults already fetched in Step 1.
+		vaults, verr := vaultindex.ParseVaults(vaultsRaw)
+		if verr == nil && len(vaults) > 0 {
+			type vaultResult struct {
+				items []vaultindex.ItemMeta
+				ok    bool
+			}
+			results := make([]vaultResult, len(vaults))
+			vWorkers := 4
+			if vWorkers > len(vaults) {
+				vWorkers = len(vaults)
+			}
+			vJobs := make(chan int, len(vaults))
+			for idx := range vaults {
+				vJobs <- idx
+			}
+			close(vJobs)
+			var vwg sync.WaitGroup
+			for i := 0; i < vWorkers; i++ {
+				vwg.Add(1)
+				go func() {
+					defer vwg.Done()
+					for idx := range vJobs {
+						vArgs := append(append([]string(nil), listArgs...), "--vault", vaults[idx].ID)
+						rawV, _, vErr := runRealOp(45*time.Second, vArgs...)
+						if vErr != nil {
+							time.Sleep(400 * time.Millisecond)
+							rawV, _, vErr = runRealOp(45*time.Second, vArgs...)
+						}
+						if vErr != nil {
+							continue
+						}
+						parsedV, pErr := vaultindex.ParseItemSummaries(rawV)
+						if pErr != nil {
+							continue
+						}
+						results[idx] = vaultResult{items: parsedV, ok: true}
+					}
+				}()
+			}
+			vwg.Wait()
+
+			seen := make(map[string]struct{})
+			succeededVaults := 0
+			for _, vr := range results {
+				if !vr.ok {
+					vaultListIncomplete = true
+					continue
+				}
+				succeededVaults++
+				for _, it := range vr.items {
+					if _, dup := seen[it.ID]; dup {
+						continue
+					}
+					seen[it.ID] = struct{}{}
+					summaries = append(summaries, it)
+				}
+			}
+			if succeededVaults == 0 {
+				if errText != "" {
+					fmt.Fprintf(os.Stderr, "获取条目清单失败：%s\n", errText)
+				} else {
+					fmt.Fprintf(os.Stderr, "获取条目清单失败：%v\n", err)
+				}
+				return 1
+			}
+		} else {
+			if errText != "" {
+				fmt.Fprintf(os.Stderr, "获取条目清单失败：%s\n", errText)
+			} else {
+				fmt.Fprintf(os.Stderr, "获取条目清单失败：%v\n", err)
+			}
+			return 1
+		}
+	} else {
 		if errText != "" {
 			fmt.Fprintf(os.Stderr, "获取条目清单失败：%s\n", errText)
 		} else {
@@ -624,23 +723,37 @@ func runPreauthWorker(client *cache.Client, args []string) int {
 		return 1
 	}
 
-	summaries, err := vaultindex.ParseItemSummaries(itemsRaw)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "解析条目列表失败：%v\n", err)
-		return 1
+	accountScope := vaultindex.AccountScopeKey(nil, os.Environ())
+	total := len(summaries)
+
+	// Step 2.5: Incremental sync diff — if an active snapshot with the same scope already
+	// exists in daemon RAM and --full was not requested, reuse unchanged items directly
+	// inside daemon memory (0 `op item get` calls for unchanged items, 0 secret export!).
+	var reuseIDs []string
+	toFetch := summaries
+	if !*fullReload && total > 0 {
+		if prevMeta, merr := client.GetSnapshotMeta(); merr == nil && prevMeta != nil && prevMeta.Active {
+			reuseIDs, toFetch = diffIncrementalPreauth(
+				summaries,
+				prevMeta,
+				strings.ToLower(strings.TrimSpace(*scope)),
+				vfTrimmed,
+				tagsFilter,
+				accountScope,
+			)
+		}
 	}
 
-	total := len(summaries)
 	client.ReportPreauthProgress(cache.PreauthProgress{
 		Running: true,
 		Phase:   "fetching",
 		Scope:   scopeLabel,
-		Loaded:  0,
+		Loaded:  len(reuseIDs),
 		Total:   total,
 	})
 
-	// Step 3: Fetch full JSON for all items concurrently inside our shared PTY session.
-	fullMap := make(map[string][]byte, total)
+	// Step 3: Fetch full JSON only for new/changed items concurrently inside our shared PTY session.
+	fullMap := make(map[string][]byte, len(toFetch))
 	defer func() {
 		for k, b := range fullMap {
 			for i := range b {
@@ -654,9 +767,10 @@ func runPreauthWorker(client *cache.Client, args []string) int {
 	var lastFetchErrMu sync.Mutex
 	var lastFetchErr string
 
-	if total > 0 {
+	if len(toFetch) > 0 {
 		var mapMu sync.Mutex
 		var loadedCount atomic.Int64
+		loadedCount.Store(int64(len(reuseIDs)))
 		var lastReportMu sync.Mutex
 		lastReportAt := time.Now()
 
@@ -678,66 +792,193 @@ func runPreauthWorker(client *cache.Client, args []string) int {
 			})
 		}
 
-		jobs := make(chan vaultindex.ItemMeta, total)
-		for _, it := range summaries {
-			jobs <- it
+		// Batch items and stream via `op item get - --format json` across `workers` concurrent
+		// processes, dramatically cutting per-item `op` process startup + IPC handshake overhead
+		// while preserving gentle concurrency and live item-by-item progress updates.
+		type batchVaultSpec struct {
+			ID string `json:"id"`
 		}
-		close(jobs)
+		type batchItemSpec struct {
+			ID    string          `json:"id"`
+			Vault *batchVaultSpec `json:"vault,omitempty"`
+		}
 
-		var wg sync.WaitGroup
-		wCount := workers
-		if wCount > total {
-			wCount = total
+		fetchSingleItem := func(it vaultindex.ItemMeta) {
+			getArgs := []string{"item", "get", it.ID, "--format", "json"}
+			if it.VaultID != "" {
+				getArgs = append(getArgs, "--vault", it.VaultID)
+			}
+			rawItem, errOut, gerr := runRealOp(30*time.Second, getArgs...)
+			if gerr != nil || len(bytes.TrimSpace(rawItem)) == 0 {
+				time.Sleep(350 * time.Millisecond)
+				rawItem, errOut, gerr = runRealOp(30*time.Second, getArgs...)
+			}
+			if gerr == nil && len(bytes.TrimSpace(rawItem)) > 0 {
+				parsed, perr := vaultindex.ParseItemStream(rawItem)
+				for idx := range rawItem {
+					rawItem[idx] = 0
+				}
+				if perr == nil && len(parsed) > 0 {
+					mapMu.Lock()
+					for id, sanitized := range parsed {
+						fullMap[id] = sanitized
+					}
+					mapMu.Unlock()
+				} else {
+					failedCount.Add(1)
+					if perr != nil {
+						lastFetchErrMu.Lock()
+						lastFetchErr = perr.Error()
+						lastFetchErrMu.Unlock()
+					}
+				}
+			} else {
+				for idx := range rawItem {
+					rawItem[idx] = 0
+				}
+				failedCount.Add(1)
+				lastFetchErrMu.Lock()
+				if errOut != "" {
+					lastFetchErr = errOut
+				} else if gerr != nil {
+					lastFetchErr = gerr.Error()
+				}
+				lastFetchErrMu.Unlock()
+			}
+			loadedCount.Add(1)
+			reportProgress(false)
 		}
+
+		runBatchStream := func(batch []vaultindex.ItemMeta) {
+			specs := make([]batchItemSpec, 0, len(batch))
+			batchIDSet := make(map[string]struct{}, len(batch))
+			for _, it := range batch {
+				sp := batchItemSpec{ID: it.ID}
+				if it.VaultID != "" {
+					sp.Vault = &batchVaultSpec{ID: it.VaultID}
+				}
+				specs = append(specs, sp)
+				batchIDSet[it.ID] = struct{}{}
+			}
+			stdinPayload, merr := json.Marshal(specs)
+			if merr != nil {
+				for _, it := range batch {
+					fetchSingleItem(it)
+				}
+				return
+			}
+
+			timeout := time.Duration(len(batch)) * 2 * time.Second
+			if timeout < 45*time.Second {
+				timeout = 45 * time.Second
+			}
+			if timeout > 120*time.Second {
+				timeout = 120 * time.Second
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+
+			cmd := exec.CommandContext(ctx, realBin, "item", "get", "-", "--format", "json")
+			cmd.Env = opEnv
+			cmd.Stdin = bytes.NewReader(stdinPayload)
+			var errBuf bytes.Buffer
+			cmd.Stderr = &errBuf
+			stdoutPipe, perr := cmd.StdoutPipe()
+			if perr != nil {
+				for _, it := range batch {
+					fetchSingleItem(it)
+				}
+				return
+			}
+			if serr := cmd.Start(); serr != nil {
+				for _, it := range batch {
+					fetchSingleItem(it)
+				}
+				return
+			}
+
+			seenIDs := make(map[string]bool, len(batch))
+			_ = streamJSONObjects(stdoutPipe, func(rawObj json.RawMessage) {
+				var idHeader struct {
+					ID string `json:"id"`
+				}
+				_ = json.Unmarshal(rawObj, &idHeader)
+				parsed, parseErr := vaultindex.ParseItemStream(rawObj)
+				for idx := range rawObj {
+					rawObj[idx] = 0
+				}
+				if parseErr == nil {
+					if idHeader.ID != "" {
+						if _, inBatch := batchIDSet[idHeader.ID]; inBatch && !seenIDs[idHeader.ID] {
+							seenIDs[idHeader.ID] = true
+							loadedCount.Add(1)
+							reportProgress(false)
+						}
+					}
+					if len(parsed) > 0 {
+						newlySeen := false
+						mapMu.Lock()
+						for id, sanitized := range parsed {
+							fullMap[id] = sanitized
+							if _, inBatch := batchIDSet[id]; inBatch && !seenIDs[id] {
+								seenIDs[id] = true
+								loadedCount.Add(1)
+								newlySeen = true
+							}
+						}
+						mapMu.Unlock()
+						if newlySeen {
+							reportProgress(false)
+						}
+					}
+				}
+			})
+			_ = cmd.Wait()
+
+			// Any items not returned by the batch command cleanly fall back to per-item fetch.
+			for _, it := range batch {
+				if !seenIDs[it.ID] {
+					fetchSingleItem(it)
+				}
+			}
+		}
+
+		fetchTotal := len(toFetch)
+		wCount := workers
+		if wCount > fetchTotal {
+			wCount = fetchTotal
+		}
+		batchSize := computePreauthBatchSize(fetchTotal, wCount)
+
+		var batches [][]vaultindex.ItemMeta
+		for start := 0; start < fetchTotal; start += batchSize {
+			end := start + batchSize
+			if end > fetchTotal {
+				end = fetchTotal
+			}
+			batches = append(batches, toFetch[start:end])
+		}
+
+		batchJobs := make(chan []vaultindex.ItemMeta, len(batches))
+		for _, b := range batches {
+			batchJobs <- b
+		}
+		close(batchJobs)
+
+		if wCount > len(batches) {
+			wCount = len(batches)
+		}
+		var wg sync.WaitGroup
 		for i := 0; i < wCount; i++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				for it := range jobs {
-					getArgs := []string{"item", "get", it.ID, "--format", "json"}
-					if it.VaultID != "" {
-						getArgs = append(getArgs, "--vault", it.VaultID)
-					}
-					rawItem, errOut, gerr := runRealOp(30*time.Second, getArgs...)
-					if gerr != nil || len(bytes.TrimSpace(rawItem)) == 0 {
-						// One brief retry for transient hiccups.
-						time.Sleep(350 * time.Millisecond)
-						rawItem, errOut, gerr = runRealOp(30*time.Second, getArgs...)
-					}
-					if gerr == nil && len(bytes.TrimSpace(rawItem)) > 0 {
-						parsed, perr := vaultindex.ParseItemStream(rawItem)
-						for idx := range rawItem {
-							rawItem[idx] = 0
-						}
-						if perr == nil && len(parsed) > 0 {
-							mapMu.Lock()
-							for id, sanitized := range parsed {
-								fullMap[id] = sanitized
-							}
-							mapMu.Unlock()
-						} else {
-							failedCount.Add(1)
-							if perr != nil {
-								lastFetchErrMu.Lock()
-								lastFetchErr = perr.Error()
-								lastFetchErrMu.Unlock()
-							}
-						}
+				for batch := range batchJobs {
+					if len(batch) == 1 {
+						fetchSingleItem(batch[0])
 					} else {
-						for idx := range rawItem {
-							rawItem[idx] = 0
-						}
-						failedCount.Add(1)
-						lastFetchErrMu.Lock()
-						if errOut != "" {
-							lastFetchErr = errOut
-						} else if gerr != nil {
-							lastFetchErr = gerr.Error()
-						}
-						lastFetchErrMu.Unlock()
+						runBatchStream(batch)
 					}
-					loadedCount.Add(1)
-					reportProgress(false)
 				}
 			}()
 		}
@@ -745,7 +986,7 @@ func runPreauthWorker(client *cache.Client, args []string) int {
 		reportProgress(true)
 	}
 
-	if total > 0 && len(fullMap) == 0 {
+	if total > 0 && len(fullMap) == 0 && len(reuseIDs) == 0 {
 		msg := "所有条目拉取失败，未写入缓存索引"
 		if lastFetchErr != "" {
 			msg += "：" + lastFetchErr
@@ -758,7 +999,7 @@ func runPreauthWorker(client *cache.Client, args []string) int {
 		Running: true,
 		Phase:   "saving",
 		Scope:   scopeLabel,
-		Loaded:  len(fullMap),
+		Loaded:  len(fullMap) + len(reuseIDs),
 		Total:   total,
 	})
 
@@ -772,17 +1013,18 @@ func runPreauthWorker(client *cache.Client, args []string) int {
 		ScopeLabel:    scopeLabel,
 		CallerHint:    callerHint,
 		Categories:    categories,
-		VaultFilter:   strings.TrimSpace(*vaultFilter),
+		VaultFilter:   vfTrimmed,
 		TagsFilter:    tagsFilter,
-		AccountScope:  vaultindex.AccountScopeKey(nil, os.Environ()),
+		AccountScope:  accountScope,
 		TTLSeconds:    ttlSecs,
 		KeepOnLock:    *keepOnLock,
-		Incomplete:    failedCount.Load() > 0,
+		Incomplete:    vaultListIncomplete || failedCount.Load() > 0,
 		VaultsRaw:     append([]byte(nil), bytes.TrimSpace(vaultsRaw)...),
 		WhoamiRaw:     append([]byte(nil), whoamiRaw...),
 		AccountsRaw:   append([]byte(nil), accountsRaw...),
 		ItemSummaries: summaries,
 		ItemFullJSONs: fullMap,
+		ReuseIDs:      reuseIDs,
 	}
 
 	summary, err := client.PutSnapshot(payload)
@@ -798,10 +1040,164 @@ func runPreauthWorker(client *cache.Client, args []string) int {
 		return 0
 	}
 
-	fmt.Printf("一键预授权完成：%s\n", summary.ScopeLabel)
+	if len(reuseIDs) > 0 {
+		fmt.Printf("增量同步完成：%s（更新 %d 条，复用 %d 条）\n", summary.ScopeLabel, len(fullMap), len(reuseIDs))
+	} else {
+		fmt.Printf("一键预授权完成：%s\n", summary.ScopeLabel)
+	}
 	fmt.Printf("  已装入加密内存：%d 条（%d 个保险库，%d 字节）\n", summary.ItemCount, summary.VaultCount, summary.TotalBytes)
 	fmt.Printf("  有效期：%s，锁屏保留（挂机模式）：%v\n", time.Duration(summary.TTLSeconds)*time.Second, summary.KeepOnLock)
 	return 0
+}
+
+// diffIncrementalPreauth compares the fresh `op item list` summaries against the daemon's
+// active snapshot fingerprints and partitions them into unchanged IDs (reused in daemon RAM)
+// and items that need to be fetched (new or modified).
+func diffIncrementalPreauth(
+	summaries []vaultindex.ItemMeta,
+	prev *vaultindex.SnapshotMeta,
+	scope, vaultFilter string,
+	tagsFilter []string,
+	accountScope string,
+) (reuseIDs []string, toFetch []vaultindex.ItemMeta) {
+	if prev == nil || !prev.Active {
+		return nil, summaries
+	}
+	if !strings.EqualFold(strings.TrimSpace(prev.Scope), strings.TrimSpace(scope)) {
+		return nil, summaries
+	}
+	if strings.TrimSpace(prev.VaultFilter) != strings.TrimSpace(vaultFilter) {
+		return nil, summaries
+	}
+	if prev.AccountScope != accountScope {
+		return nil, summaries
+	}
+	if !sameStringSet(prev.TagsFilter, tagsFilter) {
+		return nil, summaries
+	}
+
+	prevByID := make(map[string]vaultindex.SnapshotItemFingerprint, len(prev.Items))
+	for _, fp := range prev.Items {
+		prevByID[fp.ID] = fp
+	}
+
+	toFetch = make([]vaultindex.ItemMeta, 0, len(summaries))
+	for _, it := range summaries {
+		old, ok := prevByID[it.ID]
+		hasVersionMarker := it.Version > 0 || it.UpdatedAt != ""
+		if ok && hasVersionMarker &&
+			old.Version == it.Version &&
+			old.UpdatedAt == it.UpdatedAt &&
+			old.VaultID == it.VaultID &&
+			old.Title == it.Title &&
+			old.Category == it.Category {
+			reuseIDs = append(reuseIDs, it.ID)
+		} else {
+			toFetch = append(toFetch, it)
+		}
+	}
+	return reuseIDs, toFetch
+}
+
+func sameStringSet(a, b []string) bool {
+	norm := func(in []string) []string {
+		out := make([]string, 0, len(in))
+		for _, s := range in {
+			if t := strings.ToLower(strings.TrimSpace(s)); t != "" {
+				out = append(out, t)
+			}
+		}
+		sort.Strings(out)
+		return out
+	}
+	na, nb := norm(a), norm(b)
+	if len(na) != len(nb) {
+		return false
+	}
+	for i := range na {
+		if na[i] != nb[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// computePreauthBatchSize picks how many items each `op item get - --format json`
+// invocation fetches in a single process, balancing process-launch amortization
+// against smooth work-stealing across concurrent workers.
+func computePreauthBatchSize(total, workers int) int {
+	if total <= 0 {
+		return 1
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	batchSize := (total + workers - 1) / workers
+	if batchSize > 20 {
+		batchSize = 20
+	}
+	if batchSize < 4 {
+		batchSize = 4
+	}
+	if batchSize > total {
+		batchSize = total
+	}
+	return batchSize
+}
+
+// streamJSONObjects reads a stream of top-level JSON objects from r — supporting
+// both concatenated/NDJSON objects (`{...}\n{...}`) and a JSON array (`[{...},{...}]`)
+// — invoking onItem immediately as each object finishes decoding.
+func streamJSONObjects(r io.Reader, onItem func(json.RawMessage)) error {
+	br := bufio.NewReaderSize(r, 64*1024)
+	for {
+		b, err := br.ReadByte()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+		if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+			continue
+		}
+		if err := br.UnreadByte(); err != nil {
+			return err
+		}
+		dec := json.NewDecoder(br)
+		if b == '[' {
+			tok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			if delim, ok := tok.(json.Delim); !ok || delim != '[' {
+				return fmt.Errorf("unexpected JSON token %v", tok)
+			}
+			for dec.More() {
+				var raw json.RawMessage
+				if err := dec.Decode(&raw); err != nil {
+					return err
+				}
+				if len(bytes.TrimSpace(raw)) > 0 {
+					onItem(raw)
+				}
+			}
+			_, _ = dec.Token()
+			return nil
+		}
+		for {
+			var raw json.RawMessage
+			if err := dec.Decode(&raw); err != nil {
+				if errors.Is(err, io.EOF) {
+					return nil
+				}
+				return err
+			}
+			if len(bytes.TrimSpace(raw)) > 0 {
+				onItem(raw)
+			}
+		}
+	}
 }
 
 func runWarmup(client *cache.Client, args []string) int {

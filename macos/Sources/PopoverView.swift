@@ -214,6 +214,17 @@ struct PopoverView: View {
                             .foregroundStyle(.secondary)
                     }
                     thinGlassProgressBar(ratio: ratio, tint: snap.remainingSeconds <= 900 ? .orange : .accentColor)
+                    if snap.newItemsDetected > 0 {
+                        HStack(spacing: 5) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(Color.accentColor)
+                            Text("检测到 \(snap.newItemsDetected) 条新条目 · 点上方按钮可 1 秒同步")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        .padding(.top, 2)
+                    }
                 }
             }
 
@@ -288,11 +299,11 @@ struct PopoverView: View {
                     }
                 ),
                 options: [
-                    (Int64(1800), "30m"),
-                    (Int64(7200), "2h"),
+                    (Int64(3600), "1h"),
                     (Int64(14400), "4h"),
                     (Int64(28800), "8h"),
                     (Int64(43200), "12h"),
+                    (Int64(86400), "24h"),
                 ],
                 height: 27,
                 fontSize: 11.5
@@ -420,17 +431,22 @@ struct PopoverView: View {
 
     private static func ttlPresetLabel(for secs: Int64) -> String {
         switch secs {
-        case 1800: return "30m"
-        case 7200: return "2h"
+        case 3600: return "1h"
         case 14400: return "4h"
         case 28800: return "8h"
         case 43200: return "12h"
+        case 86400: return "24h"
         default: return "\(secs)s"
         }
     }
 
     private func formatShortDuration(_ secs: Int64) -> String {
         if secs < 60 { return "\(secs)s" }
+        if secs >= 86400 {
+            let d = secs / 86400
+            let remH = (secs % 86400) / 3600
+            return remH == 0 ? "\(d) 天" : "\(d)天\(remH)h"
+        }
         if secs % 3600 == 0 { return "\(secs / 3600)h" }
         if secs < 3600 { return "\(secs / 60)m" }
         let h = secs / 3600

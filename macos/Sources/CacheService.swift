@@ -5,6 +5,30 @@ import Foundation
 import ServiceManagement
 import UserNotifications
 
+enum AppAppearanceMode: String, CaseIterable, Identifiable {
+    case system
+    case light
+    case dark
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .light: return "浅色"
+        case .dark: return "深色"
+        }
+    }
+
+    var nsAppearance: NSAppearance? {
+        switch self {
+        case .system: return nil
+        case .light: return NSAppearance(named: .aqua)
+        case .dark: return NSAppearance(named: .darkAqua)
+        }
+    }
+}
+
 struct PreauthProgress: Codable, Equatable {
     let running: Bool
     let phase: String
@@ -73,6 +97,7 @@ struct SnapshotSummary: Codable, Equatable {
     let ttlSeconds: Int64
     let remainingSeconds: Int64
     let keepOnLock: Bool
+    let newItemsDetected: Int
     let items: [SnapshotItemView]
 
     enum CodingKeys: String, CodingKey {
@@ -90,6 +115,7 @@ struct SnapshotSummary: Codable, Equatable {
         case ttlSeconds = "ttl_seconds"
         case remainingSeconds = "remaining_seconds"
         case keepOnLock = "keep_on_lock"
+        case newItemsDetected = "new_items_detected"
         case items
     }
 
@@ -109,6 +135,7 @@ struct SnapshotSummary: Codable, Equatable {
         self.ttlSeconds = try c.decodeIfPresent(Int64.self, forKey: .ttlSeconds) ?? 0
         self.remainingSeconds = try c.decodeIfPresent(Int64.self, forKey: .remainingSeconds) ?? 0
         self.keepOnLock = try c.decodeIfPresent(Bool.self, forKey: .keepOnLock) ?? false
+        self.newItemsDetected = try c.decodeIfPresent(Int.self, forKey: .newItemsDetected) ?? 0
         self.items = try c.decodeIfPresent([SnapshotItemView].self, forKey: .items) ?? []
     }
 }
@@ -430,6 +457,9 @@ final class CacheService: ObservableObject {
     @Published var feedbackMessage: String?
     @Published var feedbackIsError: Bool = false
     @Published var launchAtLogin: Bool = false
+    @Published var appearanceMode: AppAppearanceMode = .system
+
+    private static let appearanceDefaultsKey = "appAppearanceMode"
 
     private var busyCount: Int = 0 {
         didSet { isBusy = busyCount > 0 }
@@ -476,6 +506,24 @@ final class CacheService: ObservableObject {
 
     init() {
         self.launchAtLogin = SMAppService.mainApp.status == .enabled
+        if let saved = UserDefaults.standard.string(forKey: Self.appearanceDefaultsKey),
+           let mode = AppAppearanceMode(rawValue: saved) {
+            self.appearanceMode = mode
+        }
+    }
+
+    func setAppearanceMode(_ mode: AppAppearanceMode) {
+        appearanceMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: Self.appearanceDefaultsKey)
+        applyAppearance()
+    }
+
+    func applyAppearance() {
+        let target = appearanceMode.nsAppearance
+        NSApp?.appearance = target
+        for win in NSApp?.windows ?? [] {
+            win.appearance = target
+        }
     }
 
     func start() {
@@ -829,13 +877,14 @@ final class CacheService: ObservableObject {
 
     // MARK: - One-Click Pre-Authorization
 
-    func runPreauthWithSavedDefaults(vault: String? = nil, tags: String? = nil) async {
+    func runPreauthWithSavedDefaults(vault: String? = nil, tags: String? = nil, full: Bool = false) async {
         await runPreauth(
             scope: config.preauthScope,
             ttl: "\(config.preauthTTLSeconds)",
             vault: vault,
             tags: tags,
-            keepOnLock: config.preauthKeepOnLock
+            keepOnLock: config.preauthKeepOnLock,
+            full: full
         )
     }
 
@@ -844,7 +893,8 @@ final class CacheService: ObservableObject {
         ttl: String? = "8h",
         vault: String? = nil,
         tags: String? = nil,
-        keepOnLock: Bool = true
+        keepOnLock: Bool = true,
+        full: Bool = false
     ) async {
         guard !isPreauthRunning && !isBusy else { return }
         beginBusy()
@@ -863,6 +913,9 @@ final class CacheService: ObservableObject {
         }
         if let tags = tags?.trimmingCharacters(in: .whitespacesAndNewlines), !tags.isEmpty {
             args.append("--tags=\(tags)")
+        }
+        if full {
+            args.append("--full")
         }
 
         let res = await runCLI(args, timeoutSeconds: 8.0)
@@ -1003,7 +1056,7 @@ final class CacheService: ObservableObject {
 
         let content = UNMutableNotificationContent()
         content.title = "1Password CLI Cache 预授权即将到期"
-        content.body = "当前加密内存索引（\(snap.itemCount) 条）将在约 15 分钟后自动销毁；如需继续挂机运行，可打开应用一键续期。"
+        content.body = "当前加密内存索引（\(snap.itemCount) 条）将在约 15 分钟后自动销毁；再次点击一键提前授权会自动增量续期，约 1 秒完成。"
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval: fireIn, repeats: false)
         let req = UNNotificationRequest(identifier: "preauth-expiring", content: content, trigger: trigger)
         center.add(req)
@@ -1178,6 +1231,11 @@ final class CacheService: ObservableObject {
 
     static func formatShortTTL(_ secs: Int64) -> String {
         if secs < 60 { return "\(secs)s" }
+        if secs >= 86400 {
+            let d = secs / 86400
+            let remH = (secs % 86400) / 3600
+            return remH == 0 ? "\(d) 天" : "\(d)天\(remH)h"
+        }
         if secs % 3600 == 0 { return "\(secs / 3600)h" }
         if secs < 3600 { return "\(secs / 60)m" }
         let h = secs / 3600
