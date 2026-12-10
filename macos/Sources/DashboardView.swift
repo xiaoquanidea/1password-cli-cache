@@ -796,15 +796,16 @@ struct DashboardView: View {
     private var activityPage: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
-                Picker("筛选", selection: $activityFilter) {
-                    Text("全部").tag("all")
-                    Text("弹指纹").tag("miss")
-                    Text("免弹窗").tag("hit")
-                    Text("清空记录").tag("clear")
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(width: 296)
+                TahoeSegmentedControl(
+                    selection: $activityFilter,
+                    options: [
+                        ("all", "全部"),
+                        ("miss", "弹指纹"),
+                        ("hit", "免弹窗"),
+                        ("clear", "清空记录"),
+                    ]
+                )
+                .frame(width: 304)
 
                 if let hour = activityHourFilter {
                     HStack(spacing: 5) {
@@ -1159,19 +1160,20 @@ struct DashboardView: View {
                                 subtitle: preauthScopeDescription(service.config.preauthScope),
                                 hint: "决定点「一键提前授权」时批量载入哪些类型的条目：\n• 常用工作：登录、API 密钥、数据库、服务器、SSH Key、密码等\n• 仅开发运维：只载入 API、数据库、服务器、SSH Key\n• 全部非金融：除银行卡、信用卡、证件外的全部条目\n\n银行卡、证件和动态验证码（OTP）永远不会进入缓存。"
                             ) {
-                                Picker("授权范围", selection: Binding(
-                                    get: { service.config.preauthScope },
-                                    set: { newScope in
-                                        Task { await service.updateConfig(preauthScope: newScope) }
-                                    }
-                                )) {
-                                    Text("常用工作").tag("work")
-                                    Text("仅开发运维").tag("dev")
-                                    Text("全部非金融").tag("all")
-                                }
-                                .labelsHidden()
-                                .pickerStyle(.segmented)
-                                .frame(width: 280)
+                                TahoeSegmentedControl(
+                                    selection: Binding(
+                                        get: { service.config.preauthScope },
+                                        set: { newScope in
+                                            Task { await service.updateConfig(preauthScope: newScope) }
+                                        }
+                                    ),
+                                    options: [
+                                        ("work", "常用工作"),
+                                        ("dev", "仅开发运维"),
+                                        ("all", "全部非金融"),
+                                    ]
+                                )
+                                .frame(width: 288)
                             }
 
                             insetDivider
@@ -1782,22 +1784,23 @@ struct DashboardView: View {
                                 subtitle: "没点提前授权时，平时脚本临时查到某一条后顺手记住 \(formatShortDuration(service.config.ttlSeconds))",
                                 hint: "管「没点一键提前授权」（或查到不在提前授权范围内条目）时的按需缓存。\n\n例如脚本临时读了一条密码并按了 1 次指纹，接下来在设定时长内再次读取这一条不再弹窗。\n\n它和「提前授权有效时长」分开计算，互不覆盖。"
                             ) {
-                                Picker("", selection: Binding(
-                                    get: { service.config.ttlSeconds },
-                                    set: { secs in
-                                        let label = Self.ttlPresetLabel(for: secs)
-                                        Task { await service.updateConfig(ttl: label, notice: "保留时长已设为 \(label)") }
-                                    }
-                                )) {
-                                    Text("30m").tag(Int64(1800))
-                                    Text("2h").tag(Int64(7200))
-                                    Text("4h").tag(Int64(14400))
-                                    Text("8h").tag(Int64(28800))
-                                    Text("12h").tag(Int64(43200))
-                                }
-                                .labelsHidden()
-                                .pickerStyle(.segmented)
-                                .frame(width: 245)
+                                TahoeSegmentedControl(
+                                    selection: Binding(
+                                        get: { service.config.ttlSeconds },
+                                        set: { secs in
+                                            let label = Self.ttlPresetLabel(for: secs)
+                                            Task { await service.updateConfig(ttl: label, notice: "保留时长已设为 \(label)") }
+                                        }
+                                    ),
+                                    options: [
+                                        (Int64(1800), "30m"),
+                                        (Int64(7200), "2h"),
+                                        (Int64(14400), "4h"),
+                                        (Int64(28800), "8h"),
+                                        (Int64(43200), "12h"),
+                                    ]
+                                )
+                                .frame(width: 260)
                             }
 
                             insetDivider
@@ -1886,20 +1889,21 @@ struct DashboardView: View {
                                 subtitle: "列出条目或保险库（如 op item list）时的缓存时间",
                                 hint: "控制 op item list、op vault list 这类目录列举命令的缓存有效期，避免自动化脚本反复查列表时触发弹窗。"
                             ) {
-                                Picker("", selection: Binding(
-                                    get: { service.config.listTTLSeconds },
-                                    set: { secs in
-                                        let label = Self.listTTLLabel(for: secs)
-                                        Task { await service.updateConfig(listTTL: label, notice: "列表缓存时长已设为 \(label)") }
-                                    }
-                                )) {
-                                    Text("30s").tag(Int64(30))
-                                    Text("60s").tag(Int64(60))
-                                    Text("5m").tag(Int64(300))
-                                }
-                                .labelsHidden()
-                                .pickerStyle(.segmented)
-                                .frame(width: 165)
+                                TahoeSegmentedControl(
+                                    selection: Binding(
+                                        get: { service.config.listTTLSeconds },
+                                        set: { secs in
+                                            let label = Self.listTTLLabel(for: secs)
+                                            Task { await service.updateConfig(listTTL: label, notice: "列表缓存时长已设为 \(label)") }
+                                        }
+                                    ),
+                                    options: [
+                                        (Int64(30), "30s"),
+                                        (Int64(60), "60s"),
+                                        (Int64(300), "5m"),
+                                    ]
+                                )
+                                .frame(width: 176)
                             }
 
                             insetDivider
@@ -1909,20 +1913,21 @@ struct DashboardView: View {
                                 subtitle: "多个脚本同时读取同一条密码并触发指纹时，其余任务最多等待多久",
                                 hint: "当多个并发脚本同时查同一条未缓存密码时，系统只会弹 1 次指纹；其余任务会排队等待首个任务完成并直接复用结果，此项设置最长等待时间。"
                             ) {
-                                Picker("", selection: Binding(
-                                    get: { service.config.inflightTimeoutSeconds },
-                                    set: { secs in
-                                        let label = "\(secs)s"
-                                        Task { await service.updateConfig(inflight: label, notice: "并发等待上限已设为 \(label)") }
-                                    }
-                                )) {
-                                    Text("60s").tag(Int64(60))
-                                    Text("180s").tag(Int64(180))
-                                    Text("300s").tag(Int64(300))
-                                }
-                                .labelsHidden()
-                                .pickerStyle(.segmented)
-                                .frame(width: 165)
+                                TahoeSegmentedControl(
+                                    selection: Binding(
+                                        get: { service.config.inflightTimeoutSeconds },
+                                        set: { secs in
+                                            let label = "\(secs)s"
+                                            Task { await service.updateConfig(inflight: label, notice: "并发等待上限已设为 \(label)") }
+                                        }
+                                    ),
+                                    options: [
+                                        (Int64(60), "60s"),
+                                        (Int64(180), "180s"),
+                                        (Int64(300), "300s"),
+                                    ]
+                                )
+                                .frame(width: 176)
                             }
 
                             insetDivider
@@ -1932,19 +1937,20 @@ struct DashboardView: View {
                                 subtitle: "超出数量上限后会自动淘汰最早的普通缓存",
                                 hint: "限制「临时单条缓存」最多保留多少条记录（达到上限后按 LRU 自动淘汰最早的一条）。不影响「一键提前授权」载入的整批条目数量。"
                             ) {
-                                Picker("", selection: Binding(
-                                    get: { service.config.maxEntries },
-                                    set: { n in
-                                        Task { await service.updateConfig(maxEntries: n, notice: "最大条数已设为 \(n)") }
-                                    }
-                                )) {
-                                    Text("128").tag(128)
-                                    Text("512").tag(512)
-                                    Text("1024").tag(1024)
-                                }
-                                .labelsHidden()
-                                .pickerStyle(.segmented)
-                                .frame(width: 165)
+                                TahoeSegmentedControl(
+                                    selection: Binding(
+                                        get: { service.config.maxEntries },
+                                        set: { n in
+                                            Task { await service.updateConfig(maxEntries: n, notice: "最大条数已设为 \(n)") }
+                                        }
+                                    ),
+                                    options: [
+                                        (128, "128"),
+                                        (512, "512"),
+                                        (1024, "1024"),
+                                    ]
+                                )
+                                .frame(width: 176)
                             }
 
                             insetDivider
@@ -2984,5 +2990,80 @@ private struct SettingsRowWithHoverHint<Control: View>: View {
             isHoveringPopover = false
             showPopover = false
         }
+    }
+}
+
+/// Fixed equal-width Apple Tahoe segmented control that never resizes segments when switching selection.
+struct TahoeSegmentedControl<Value: Hashable>: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Binding var selection: Value
+    let options: [(Value, String)]
+    var height: CGFloat = 30
+    var fontSize: CGFloat = 12.5
+
+    @Namespace private var pillNS
+    @State private var hoveredValue: Value?
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(Array(options.enumerated()), id: \.offset) { _, opt in
+                let isSelected = selection == opt.0
+                let isHovered = hoveredValue == opt.0 && !isSelected
+                Button {
+                    guard selection != opt.0 else { return }
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                        selection = opt.0
+                    }
+                } label: {
+                    Text(opt.1)
+                        .font(.system(size: fontSize, weight: .medium))
+                        .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background {
+                            if isSelected {
+                                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                                    .fill(
+                                        colorScheme == .dark
+                                            ? Color.white.opacity(0.18)
+                                            : Color.white
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                                            .strokeBorder(
+                                                colorScheme == .dark
+                                                    ? Color.white.opacity(0.16)
+                                                    : Color.black.opacity(0.06),
+                                                lineWidth: 0.6
+                                            )
+                                    )
+                                    .shadow(
+                                        color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.08),
+                                        radius: 3, x: 0, y: 1
+                                    )
+                                    .matchedGeometryEffect(id: "tahoe-seg-pill", in: pillNS)
+                            } else if isHovered {
+                                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.07 : 0.045))
+                            }
+                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { hovering in
+                    hoveredValue = hovering ? opt.0 : (hoveredValue == opt.0 ? nil : hoveredValue)
+                }
+            }
+        }
+        .padding(2.5)
+        .frame(height: height)
+        .background(
+            RoundedRectangle(cornerRadius: 9.5, style: .continuous)
+                .fill(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.065))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9.5, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.05), lineWidth: 0.6)
+                )
+        )
     }
 }

@@ -279,22 +279,25 @@ struct PopoverView: View {
             .padding(.horizontal, 2)
             .help("没点提前授权时，平时脚本临时查到某一条密码后顺手记住多久（与提前授权有效时长分开计算）")
 
-            Picker("", selection: Binding(
-                get: { service.config.ttlSeconds },
-                set: { secs in
-                    let label = Self.ttlPresetLabel(for: secs)
-                    Task { await service.updateConfig(ttl: label, notice: "单条缓存已设为 \(label)") }
-                }
-            )) {
-                Text("30m").tag(Int64(1800))
-                Text("2h").tag(Int64(7200))
-                Text("4h").tag(Int64(14400))
-                Text("8h").tag(Int64(28800))
-                Text("12h").tag(Int64(43200))
-            }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            TahoeSegmentedControl(
+                selection: Binding(
+                    get: { service.config.ttlSeconds },
+                    set: { secs in
+                        let label = Self.ttlPresetLabel(for: secs)
+                        Task { await service.updateConfig(ttl: label, notice: "单条缓存已设为 \(label)") }
+                    }
+                ),
+                options: [
+                    (Int64(1800), "30m"),
+                    (Int64(7200), "2h"),
+                    (Int64(14400), "4h"),
+                    (Int64(28800), "8h"),
+                    (Int64(43200), "12h"),
+                ],
+                height: 27,
+                fontSize: 11.5
+            )
+            .frame(maxWidth: .infinity)
         }
     }
 
