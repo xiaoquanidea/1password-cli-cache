@@ -28,12 +28,14 @@ install: build
 	cp bin/$(BINARY) "$(INSTALL_DIR)/$(BINARY).tmp"
 	chmod 0755 "$(INSTALL_DIR)/$(BINARY).tmp"
 	mv -f "$(INSTALL_DIR)/$(BINARY).tmp" "$(INSTALL_DIR)/$(BINARY)"
-	ln -sfn "$(INSTALL_DIR)/$(BINARY)" "$(INSTALL_DIR)/op"
 	ln -sfn "$(INSTALL_DIR)/$(BINARY)" "$(HOME)/.local/share/1password-cli-cache/bin/op"
+	@if [ -L "$(INSTALL_DIR)/op" ] && readlink "$(INSTALL_DIR)/op" | grep -q "1password-cli-cache"; then \
+		rm -f "$(INSTALL_DIR)/op"; \
+	fi
 	@if pgrep -f "$(BINARY) daemon" >/dev/null 2>&1; then \
 		"$(INSTALL_DIR)/$(BINARY)" restart >/dev/null 2>&1 || true; \
 	fi
-	@echo "Installed $(INSTALL_DIR)/$(BINARY), $(HOME)/.local/share/1password-cli-cache/bin/op, and $(INSTALL_DIR)/op"
+	@echo "Installed $(INSTALL_DIR)/$(BINARY) and dedicated shim $(HOME)/.local/share/1password-cli-cache/bin/op"
 
 uninstall:
 	-"$(INSTALL_DIR)/$(BINARY)" stop 2>/dev/null || true

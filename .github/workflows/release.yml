@@ -177,16 +177,12 @@ jobs:
               run "/usr/bin/xattr",
                   args:         ["-dr", "com.apple.quarantine", "{{appdir}}/1Password CLI Cache.app", "{{staged_path}}"],
                   must_succeed: false
-              mkdir_p ".local/bin", base: :home
               mkdir_p ".local/share/1password-cli-cache/bin", base: :home
               symlink "bin/1password-cli-cache", ".local/share/1password-cli-cache/bin/op",
                       source_base: :homebrew_prefix,
                       target_base: :home,
                       overwrite:   true
-              symlink "bin/1password-cli-cache", ".local/bin/op",
-                      source_base: :homebrew_prefix,
-                      target_base: :home,
-                      overwrite:   true
+              remove ".local/bin/op", base: :home, symlink_target_contains: "1password-cli-cache"
               run "bin/1password-cli-cache",
                   base:           :homebrew_prefix,
                   args:           ["shim", "install", "--shell"],

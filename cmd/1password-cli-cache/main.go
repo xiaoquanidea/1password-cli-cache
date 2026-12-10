@@ -2013,12 +2013,9 @@ func runShim(client *cache.Client, sock string, args []string) int {
 		}
 		fmt.Printf("Installed dedicated op shim: %s -> %s\n", primaryShimPath, target)
 
-		// Maintain ~/.local/bin/op symlink for backward compatibility (and keep both pointing
-		// to the exact same stable binary so dual make+brew installs never diverge).
-		if err := installSymlinkAt(compatShimPath, target); err != nil {
-			fmt.Fprintf(os.Stderr, "[WARN] could not update compat shim %s: %v\n", compatShimPath, err)
-		} else {
-			fmt.Printf("Updated compat op shim:     %s -> %s\n", compatShimPath, target)
+		// Clean up any legacy ~/.local/bin/op symlink from older versions.
+		if removed, _ := removeSymlinkIfOurs(compatShimPath); removed {
+			fmt.Printf("Removed legacy op shim:     %s\n", compatShimPath)
 		}
 
 		// If daemon is already running an older version, restart cleanly so version matches.
@@ -2084,9 +2081,6 @@ func runShim(client *cache.Client, sock string, args []string) int {
 			fmt.Printf("Dedicated shim: %s -> %s\n", primaryShimPath, dest)
 		} else {
 			fmt.Printf("Dedicated shim: not installed (%s)\n", primaryShimPath)
-		}
-		if dest, err := os.Readlink(compatShimPath); err == nil {
-			fmt.Printf("Compat shim:    %s -> %s\n", compatShimPath, dest)
 		}
 		cands := allOpInPATH()
 		if len(cands) > 0 {
