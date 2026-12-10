@@ -41,7 +41,7 @@ uninstall:
 	-"$(INSTALL_DIR)/$(BINARY)" stop 2>/dev/null || true
 	-"$(INSTALL_DIR)/$(BINARY)" ssh-agent restore 2>/dev/null || true
 	-"$(INSTALL_DIR)/$(BINARY)" shim uninstall --shell 2>/dev/null || true
-	rm -f "$(INSTALL_DIR)/op" "$(HOME)/.local/share/1password-cli-cache/bin/op" "$(INSTALL_DIR)/$(BINARY)"
+	rm -f "$(INSTALL_DIR)/op" "$(HOME)/.local/share/1password-cli-cache/bin/op" "$(HOME)/.local/share/1password-cli-cache/env.zsh" "$(HOME)/.local/share/1password-cli-cache/env.sh" "$(HOME)/.local/share/1password-cli-cache/.DS_Store" "$(INSTALL_DIR)/$(BINARY)"
 	@rmdir "$(HOME)/.local/share/1password-cli-cache/bin" "$(HOME)/.local/share/1password-cli-cache" 2>/dev/null || true
 	@echo "Removed $(INSTALL_DIR)/op, dedicated shim, and $(INSTALL_DIR)/$(BINARY)"
 

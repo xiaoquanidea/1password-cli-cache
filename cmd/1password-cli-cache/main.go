@@ -1901,32 +1901,197 @@ func runDoctor(client *cache.Client, sock string) int {
 	}
 
 	fmt.Println("[NOTE] Passthrough commands (not cached): op run, op inject, op document get, op plugin run, --otp")
-	fmt.Println("[NOTE] Shell PATH shim covers ~/.zshenv, ~/.zprofile, and ~/.zshrc (re-run '1password-cli-cache shim install --shell' if a later tool changed PATH)")
+
+	// Live multi-shell PATH probes in clean environments to verify real-world resolution
+	// across non-interactive scripts (zsh -c), login shells after path_helper (zsh -lc),
+	// and bash login shells (bash -lc) when applicable.
+	if home, herr := config.UserHomeDir(); herr == nil && home != "" {
+		probeShellOpResolution(home)
+	}
 	return 0
 }
 
 const (
 	shimShellMarker       = "# Added by 1password-cli-cache"
-	shimZshPathLine       = `path=("$HOME/.local/share/1password-cli-cache/bin" ${path:#"$HOME/.local/share/1password-cli-cache/bin"}); export PATH`
-	shimBashPathLine      = `_op_d="$HOME/.local/share/1password-cli-cache/bin"; PATH=":$PATH:"; PATH="$_op_d${PATH//":$_op_d:"/:}"; PATH="${PATH%:}"; export PATH; unset _op_d`
+	shimZshHookLine       = `if [ -r "$HOME/.local/share/1password-cli-cache/env.zsh" ]; then . "$HOME/.local/share/1password-cli-cache/env.zsh"; fi`
+	shimShHookLine        = `if [ -r "$HOME/.local/share/1password-cli-cache/env.sh" ]; then . "$HOME/.local/share/1password-cli-cache/env.sh"; fi`
+	legacyZshDedupLine    = `path=("$HOME/.local/share/1password-cli-cache/bin" ${path:#"$HOME/.local/share/1password-cli-cache/bin"}); export PATH`
+	legacyBashDedupLine   = `_op_d="$HOME/.local/share/1password-cli-cache/bin"; PATH=":$PATH:"; PATH="$_op_d${PATH//":$_op_d:"/:}"; PATH="${PATH%:}"; export PATH; unset _op_d`
 	legacyDedicatedPathLn = `export PATH="$HOME/.local/share/1password-cli-cache/bin:$PATH"`
 	legacyShimShellPathLn = `export PATH="$HOME/.local/bin:$PATH"`
+
+	envZshScript = `# 1password-cli-cache shell env (managed automatically; do not edit)
+() {
+  emulate -L zsh
+  local d="$HOME/.local/share/1password-cli-cache/bin"
+  [ -d "$d" ] || return 0
+  path=("$d" ${path:#"$d"})
+  export PATH
+}
+`
+	envShScript = `# 1password-cli-cache shell env (managed automatically; do not edit)
+_op_cache_d="$HOME/.local/share/1password-cli-cache/bin"
+if [ -d "$_op_cache_d" ]; then
+  _op_cache_p=":${PATH-}:"
+  while case "$_op_cache_p" in *":$_op_cache_d:"*) true;; *) false;; esac; do
+    _op_cache_p="${_op_cache_p%%":$_op_cache_d:"*}:${_op_cache_p#*":$_op_cache_d:"}"
+  done
+  _op_cache_p="${_op_cache_p#:}"
+  _op_cache_p="${_op_cache_p%:}"
+  PATH="$_op_cache_d${_op_cache_p:+:$_op_cache_p}"
+  export PATH
+  unset _op_cache_p
+fi
+unset _op_cache_d
+`
 )
+
+func isManagedShimPathLine(line string) bool {
+	t := strings.TrimSpace(line)
+	switch t {
+	case shimZshHookLine,
+		shimShHookLine,
+		legacyZshDedupLine,
+		legacyBashDedupLine,
+		legacyDedicatedPathLn,
+		legacyShimShellPathLn:
+		return true
+	}
+	return strings.Contains(t, ".local/share/1password-cli-cache/env.")
+}
 
 func shimPathLineForRC(rcPath string) string {
 	base := filepath.Base(rcPath)
-	if strings.Contains(base, "bash") {
-		return shimBashPathLine
+	if strings.HasPrefix(base, ".zsh") || strings.HasPrefix(base, ".zprofile") {
+		return shimZshHookLine
 	}
-	return shimZshPathLine
+	return shimShHookLine
+}
+
+func managedDataDir(home string) string {
+	return filepath.Join(home, ".local", "share", "1password-cli-cache")
 }
 
 func dedicatedShimDir(home string) string {
-	return filepath.Join(home, ".local", "share", "1password-cli-cache", "bin")
+	return filepath.Join(managedDataDir(home), "bin")
 }
 
 func legacyShimDir(home string) string {
 	return filepath.Join(home, ".local", "bin")
+}
+
+func installManagedEnvFiles(home string) error {
+	dir := managedDataDir(home)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "env.zsh"), []byte(envZshScript), 0o644); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "env.sh"), []byte(envShScript), 0o644); err != nil {
+		return err
+	}
+	return nil
+}
+
+func removeManagedEnvFilesAndEmptyDirs(home string) {
+	dir := managedDataDir(home)
+	_ = os.Remove(filepath.Join(dir, "env.zsh"))
+	_ = os.Remove(filepath.Join(dir, "env.sh"))
+	_ = os.Remove(filepath.Join(dir, ".DS_Store"))
+	_ = os.Remove(filepath.Join(dir, "bin", ".DS_Store"))
+	_ = os.Remove(filepath.Join(dir, "bin"))
+	_ = os.Remove(dir)
+}
+
+func detectLoginShellName(home string) string {
+	if envSh := strings.TrimSpace(os.Getenv("SHELL")); envSh != "" {
+		return filepath.Base(envSh)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "dscl", ".", "-read", home, "UserShell").Output()
+	if err == nil {
+		fields := strings.Fields(string(out))
+		if len(fields) >= 2 {
+			return filepath.Base(fields[len(fields)-1])
+		}
+	}
+	return "zsh"
+}
+
+func probeShellOpResolution(home string) {
+	user := os.Getenv("USER")
+	if user == "" {
+		user = filepath.Base(home)
+	}
+	baseEnv := []string{
+		"HOME=" + home,
+		"USER=" + user,
+		"LOGNAME=" + user,
+		"PATH=/usr/bin:/bin",
+	}
+	if zdot := strings.TrimSpace(os.Getenv("ZDOTDIR")); zdot != "" {
+		baseEnv = append(baseEnv, "ZDOTDIR="+zdot)
+	}
+
+	type shellProbe struct {
+		label string
+		bin   string
+		args  []string
+		env   []string
+	}
+	probes := []shellProbe{
+		{
+			label: "zsh -c (scripts / AI agents)",
+			bin:   "/bin/zsh",
+			args:  []string{"-c", "command -v op"},
+			env:   append(append([]string(nil), baseEnv...), "SHELL=/bin/zsh"),
+		},
+		{
+			label: "zsh -lc (login / Terminal / IDE)",
+			bin:   "/bin/zsh",
+			args:  []string{"-lc", "command -v op"},
+			env:   append(append([]string(nil), baseEnv...), "SHELL=/bin/zsh"),
+		},
+	}
+
+	hasBashRC := detectLoginShellName(home) == "bash"
+	if !hasBashRC {
+		for _, name := range []string{".bash_profile", ".bash_login", ".profile", ".bashrc"} {
+			if _, err := os.Lstat(filepath.Join(home, name)); err == nil {
+				hasBashRC = true
+				break
+			}
+		}
+	}
+	if hasBashRC {
+		probes = append(probes, shellProbe{
+			label: "bash -lc (bash login shell)",
+			bin:   "/bin/bash",
+			args:  []string{"-lc", "command -v op"},
+			env:   append(append([]string(nil), baseEnv...), "SHELL=/bin/bash"),
+		})
+	}
+
+	for _, p := range probes {
+		if _, err := os.Stat(p.bin); err != nil {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		cmd := exec.CommandContext(ctx, p.bin, p.args...)
+		cmd.Env = p.env
+		out, err := cmd.Output()
+		cancel()
+		resolved := strings.TrimSpace(string(out))
+		if err == nil && resolved != "" && realop.IsCacheWrapper(resolved) {
+			fmt.Printf("[OK]   Probe %-32s -> %s\n", p.label, resolved)
+		} else if resolved != "" {
+			fmt.Printf("[WARN] Probe %-32s -> %s (bypasses cache!)\n", p.label, resolved)
+		} else {
+			fmt.Printf("[WARN] Probe %-32s -> 'op' not resolved in clean shell\n", p.label)
+		}
+	}
 }
 
 func allOpInPATH() []string {
@@ -2023,6 +2188,11 @@ func runShim(client *cache.Client, sock string, args []string) int {
 		}
 		fmt.Printf("Installed dedicated op shim: %s -> %s\n", primaryShimPath, target)
 
+		if err := installManagedEnvFiles(home); err != nil {
+			fmt.Fprintf(os.Stderr, "failed to write shell env scripts under %s: %v\n", managedDataDir(home), err)
+			return 1
+		}
+
 		// Clean up any legacy ~/.local/bin/op symlink from older versions.
 		if removed, _ := removeSymlinkIfOurs(compatShimPath); removed {
 			fmt.Printf("Removed legacy op shim:     %s\n", compatShimPath)
@@ -2036,15 +2206,30 @@ func runShim(client *cache.Client, sock string, args []string) int {
 		}
 
 		if withShell {
+			if noRC := strings.ToLower(strings.TrimSpace(os.Getenv("OP_CACHE_NO_SHELL_RC"))); noRC == "1" || noRC == "true" || noRC == "yes" {
+				fmt.Printf("[INFO] OP_CACHE_NO_SHELL_RC is set; skipped shell startup file edits.\n")
+				fmt.Printf("       Add to zsh rc:  %s\n", shimZshHookLine)
+				fmt.Printf("       Add to bash rc: %s\n", shimShHookLine)
+				return 0
+			}
+			// Clean up stray empty-except-us files previously created by older versions
+			// (e.g. ~/.bash_profile shadowing ~/.profile, or an otherwise empty ~/.zshrc).
+			cleanupStrayCreatedRCFiles(home)
+
+			hadErr := false
 			for _, rcPath := range shellRCPathsForInstall(home) {
 				updated, rerr := ensureShellPath(rcPath)
 				if rerr != nil {
+					hadErr = true
 					fmt.Fprintf(os.Stderr, "[WARN] could not update %s: %v\n", rcPath, rerr)
 				} else if updated {
-					fmt.Printf("[OK]   Configured shim PATH at end of %s\n", rcPath)
+					fmt.Printf("[OK]   Configured env hook in %s\n", rcPath)
 				} else {
-					fmt.Printf("[OK]   Shim PATH already at end of %s\n", rcPath)
+					fmt.Printf("[OK]   Env hook already active in %s\n", rcPath)
 				}
+			}
+			if hadErr {
+				return 1
 			}
 			return 0
 		}
@@ -2064,8 +2249,12 @@ func runShim(client *cache.Client, sock string, args []string) int {
 		_ = client.Shutdown()
 		if withShell {
 			for _, rcPath := range shellRCPathsForUninstall(home) {
-				if removed, rerr := removeShellPath(rcPath); rerr == nil && removed {
-					fmt.Printf("Removed 1password-cli-cache PATH entry from %s.\n", rcPath)
+				if removed, deletedFile, rerr := removeShellPath(rcPath); rerr == nil && removed {
+					if deletedFile {
+						fmt.Printf("Removed empty rc file %s (contained only 1password-cli-cache hook).\n", rcPath)
+					} else {
+						fmt.Printf("Removed 1password-cli-cache hook from %s.\n", rcPath)
+					}
 				}
 			}
 		}
@@ -2079,8 +2268,7 @@ func runShim(client *cache.Client, sock string, args []string) int {
 				fmt.Printf("Removed op shim %s.\n", p)
 			}
 		}
-		_ = os.Remove(primaryShimDir)
-		_ = os.Remove(filepath.Dir(primaryShimDir))
+		removeManagedEnvFilesAndEmptyDirs(home)
 		if !removedAny {
 			fmt.Printf("No op shim found at %s or %s.\n", primaryShimPath, compatShimPath)
 		}
@@ -2106,51 +2294,221 @@ func runShim(client *cache.Client, sock string, args []string) int {
 	}
 }
 
-func shellRCPathsForInstall(home string) []string {
-	sh := filepath.Base(strings.TrimSpace(os.Getenv("SHELL")))
-	// Always configure zsh startup files (~/.zshenv for non-interactive scripts/AI agents,
-	// ~/.zprofile for non-interactive login shells after /etc/zprofile path_helper, and
-	// ~/.zshrc for interactive shells after brew shellenv) because macOS default shell is zsh.
-	paths := []string{
-		filepath.Join(home, ".zshenv"),
-		filepath.Join(home, ".zprofile"),
-		filepath.Join(home, ".zshrc"),
+func zshDotDir(home string) string {
+	if z := strings.TrimSpace(os.Getenv("ZDOTDIR")); z != "" {
+		if fi, err := os.Stat(z); err == nil && fi.IsDir() {
+			return z
+		}
 	}
-	if sh == "bash" {
-		paths = append(paths,
-			filepath.Join(home, ".bash_profile"),
-			filepath.Join(home, ".bashrc"),
-		)
-	} else {
-		for _, bp := range []string{filepath.Join(home, ".bash_profile"), filepath.Join(home, ".bashrc")} {
-			if _, err := os.Stat(bp); err == nil {
-				paths = append(paths, bp)
+	return home
+}
+
+func fileExistsNoFollow(p string) bool {
+	_, err := os.Lstat(p)
+	return err == nil
+}
+
+// isOnlyOurShellBlock returns true when rcPath is a regular (non-symlink) file
+// that contains our marker and becomes completely empty after stripping our blocks.
+func isOnlyOurShellBlock(rcPath string) bool {
+	fi, err := os.Lstat(rcPath)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() {
+		return false
+	}
+	raw, err := os.ReadFile(rcPath)
+	if err != nil {
+		return false
+	}
+	cleaned, removed := stripShellPathBlocks(string(raw))
+	return removed && strings.TrimSpace(cleaned) == ""
+}
+
+// cleanupStrayCreatedRCFiles removes rc files that older versions created unnecessarily
+// (when the file contains nothing besides our marker block).
+func cleanupStrayCreatedRCFiles(home string) {
+	sh := detectLoginShellName(home)
+	zdir := zshDotDir(home)
+
+	// Older versions created ~/.zshrc even when absent; only keep ~/.zshrc if it has user content.
+	zshrc := filepath.Join(zdir, ".zshrc")
+	if isOnlyOurShellBlock(zshrc) {
+		if err := os.Remove(zshrc); err == nil {
+			fmt.Printf("Cleaned up stray %s (contained only old 1password-cli-cache block).\n", zshrc)
+		}
+	}
+
+	// Older versions created ~/.bash_profile unconditionally for bash or prior runs, which shadows
+	// an existing ~/.bash_login or ~/.profile. Remove it if it only has our block AND either the
+	// user isn't on bash or already has ~/.bash_login / ~/.profile.
+	bashProfile := filepath.Join(home, ".bash_profile")
+	if isOnlyOurShellBlock(bashProfile) {
+		hasOtherLogin := fileExistsNoFollow(filepath.Join(home, ".bash_login")) || fileExistsNoFollow(filepath.Join(home, ".profile"))
+		if sh != "bash" || hasOtherLogin {
+			if err := os.Remove(bashProfile); err == nil {
+				fmt.Printf("Cleaned up stray %s (contained only old 1password-cli-cache block).\n", bashProfile)
 			}
 		}
+	}
+
+	// Similarly clean up an empty-except-us ~/.bashrc for non-bash users.
+	bashrc := filepath.Join(home, ".bashrc")
+	if sh != "bash" && isOnlyOurShellBlock(bashrc) {
+		if err := os.Remove(bashrc); err == nil {
+			fmt.Printf("Cleaned up stray %s (contained only old 1password-cli-cache block).\n", bashrc)
+		}
+	}
+}
+
+func shellRCPathsForInstall(home string) []string {
+	sh := detectLoginShellName(home)
+	zdir := zshDotDir(home)
+
+	// Zsh startup files on macOS:
+	// - .zshenv: non-interactive scripts, zsh -c, AI agents
+	// - .zprofile: login shells (Terminal tabs, zsh -lc) after /etc/zprofile path_helper
+	// - .zshrc: ONLY when it already exists (in case it runs brew shellenv / mise / asdf)
+	paths := []string{
+		filepath.Join(zdir, ".zshenv"),
+		filepath.Join(zdir, ".zprofile"),
+	}
+	zshrc := filepath.Join(zdir, ".zshrc")
+	if fileExistsNoFollow(zshrc) {
+		paths = append(paths, zshrc)
+	}
+
+	// Bash / POSIX login file: pick the first existing file in bash's lookup order so we never
+	// create ~/.bash_profile and shadow an existing ~/.bash_login or ~/.profile.
+	bashLoginCandidates := []string{
+		filepath.Join(home, ".bash_profile"),
+		filepath.Join(home, ".bash_login"),
+		filepath.Join(home, ".profile"),
+	}
+	foundBashLogin := ""
+	for _, cand := range bashLoginCandidates {
+		if fileExistsNoFollow(cand) {
+			foundBashLogin = cand
+			break
+		}
+	}
+	if foundBashLogin != "" {
+		paths = append(paths, foundBashLogin)
+	} else if sh == "bash" {
+		paths = append(paths, filepath.Join(home, ".bash_profile"))
+	}
+
+	bashrc := filepath.Join(home, ".bashrc")
+	if sh == "bash" || fileExistsNoFollow(bashrc) {
+		paths = append(paths, bashrc)
 	}
 	return paths
 }
 
 func shellRCPathsForUninstall(home string) []string {
-	return []string{
-		filepath.Join(home, ".zshenv"),
-		filepath.Join(home, ".zprofile"),
-		filepath.Join(home, ".zshrc"),
-		filepath.Join(home, ".bash_profile"),
-		filepath.Join(home, ".bashrc"),
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(p string) {
+		if _, ok := seen[p]; !ok {
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
 	}
+	zdir := zshDotDir(home)
+	for _, dir := range []string{zdir, home} {
+		add(filepath.Join(dir, ".zshenv"))
+		add(filepath.Join(dir, ".zprofile"))
+		add(filepath.Join(dir, ".zshrc"))
+	}
+	add(filepath.Join(home, ".bash_profile"))
+	add(filepath.Join(home, ".bash_login"))
+	add(filepath.Join(home, ".profile"))
+	add(filepath.Join(home, ".bashrc"))
+	return out
 }
 
-// ensureShellPath idempotently places the marked dedicated-shim PATH block at the very END of
-// rcPath (migrating any legacy ~/.local/bin marked block and repositioning earlier blocks so
-// the dedicated op-only shim directory always beats later `brew shellenv` / `path_helper` calls).
-// Uses os.WriteFile directly so it remains compatible with Homebrew 7.0 Seatbelt sandboxes.
+// lineMayMutatePATH detects lines after our hook that could push /opt/homebrew/bin or
+// /usr/local/bin back ahead of our dedicated shim dir.
+func lineMayMutatePATH(line string) bool {
+	t := strings.TrimSpace(line)
+	if t == "" || strings.HasPrefix(t, "#") {
+		return false
+	}
+	lower := strings.ToLower(t)
+	for _, pat := range []string{
+		"path=",
+		"path+=",
+		"path=(",
+		"brew shellenv",
+		"path_helper",
+		"/opt/homebrew",
+		"/usr/local/bin",
+		"mise activate",
+		"asdf",
+		"fnm env",
+		"volta",
+		"nix-daemon",
+		".cargo/env",
+	} {
+		if strings.Contains(lower, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+// hookAlreadyActiveAndSafe returns true if orig already contains the exact expected marker+hook
+// block and no subsequent line mutates PATH, so we can avoid gratuitously rewriting the file.
+func hookAlreadyActiveAndSafe(orig, hookLine string) bool {
+	lines := strings.Split(orig, "\n")
+	count := 0
+	lastHookIdx := -1
+	for i := 0; i < len(lines); i++ {
+		if strings.TrimSpace(lines[i]) == shimShellMarker {
+			if i+1 < len(lines) && strings.TrimSpace(lines[i+1]) == hookLine {
+				count++
+				lastHookIdx = i + 1
+				i++
+				continue
+			}
+			// Found a legacy or malformed block — needs migration.
+			return false
+		}
+	}
+	if count != 1 || lastHookIdx < 0 {
+		return false
+	}
+	for i := lastHookIdx + 1; i < len(lines); i++ {
+		if lineMayMutatePATH(lines[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// ensureShellPath idempotently installs the fixed 1-line env hook in rcPath.
+// - Never overwrites through a symlink (e.g. stow / nix home-manager dotfiles).
+// - Preserves user placement when the hook is already active and nothing after it mutates PATH.
+// - Migrates any legacy v0.9.6/v0.9.7/v0.9.8 block cleanly.
+// - Uses os.WriteFile directly so it remains compatible with Homebrew 7.0 Seatbelt sandboxes.
 func ensureShellPath(rcPath string) (bool, error) {
+	hookLine := shimPathLineForRC(rcPath)
+	if fi, lerr := os.Lstat(rcPath); lerr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			if raw, rerr := os.ReadFile(rcPath); rerr == nil && hookAlreadyActiveAndSafe(string(raw), hookLine) {
+				return false, nil
+			}
+			return false, fmt.Errorf("symlinked dotfile (skipped to avoid mutating external repo); add manually:\n       %s", hookLine)
+		}
+	}
+
 	raw, err := os.ReadFile(rcPath)
 	if err != nil && !os.IsNotExist(err) {
 		return false, err
 	}
 	orig := string(raw)
+	if hookAlreadyActiveAndSafe(orig, hookLine) {
+		return false, nil
+	}
+
 	stripped, _ := stripShellPathBlocks(orig)
 
 	var b strings.Builder
@@ -2162,7 +2520,7 @@ func ensureShellPath(rcPath string) (bool, error) {
 		b.WriteByte('\n')
 	}
 	b.WriteString(shimShellMarker + "\n")
-	b.WriteString(shimPathLineForRC(rcPath) + "\n")
+	b.WriteString(hookLine + "\n")
 	desired := b.String()
 	if desired == orig {
 		return false, nil
@@ -2188,14 +2546,8 @@ func stripShellPathBlocks(content string) (string, bool) {
 	for i := 0; i < len(lines); i++ {
 		if strings.TrimSpace(lines[i]) == shimShellMarker {
 			removed = true
-			if i+1 < len(lines) {
-				nextTrim := strings.TrimSpace(lines[i+1])
-				if nextTrim == shimZshPathLine ||
-					nextTrim == shimBashPathLine ||
-					nextTrim == legacyDedicatedPathLn ||
-					nextTrim == legacyShimShellPathLn {
-					i++
-				}
+			if i+1 < len(lines) && isManagedShimPathLine(lines[i+1]) {
+				i++
 			}
 			// Drop one preceding blank separator line if we added one.
 			if len(out) > 0 && strings.TrimSpace(out[len(out)-1]) == "" {
@@ -2209,23 +2561,33 @@ func stripShellPathBlocks(content string) (string, bool) {
 }
 
 // removeShellPath removes only the marked block(s) previously written by ensureShellPath.
-func removeShellPath(rcPath string) (bool, error) {
+// If stripping our block leaves a regular (non-symlink) rc file completely empty, it deletes
+// the file so files created solely by 1password-cli-cache leave zero residue.
+func removeShellPath(rcPath string) (removed bool, deletedFile bool, err error) {
+	fi, lerr := os.Lstat(rcPath)
+	if lerr != nil {
+		if os.IsNotExist(lerr) {
+			return false, false, nil
+		}
+		return false, false, lerr
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return false, false, nil
+	}
 	raw, err := os.ReadFile(rcPath)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return false, nil
+		return false, false, err
+	}
+	cleaned, didRemove := stripShellPathBlocks(string(raw))
+	if !didRemove {
+		return false, false, nil
+	}
+	if strings.TrimSpace(cleaned) == "" {
+		if rerr := os.Remove(rcPath); rerr == nil {
+			return true, true, nil
 		}
-		return false, err
 	}
-	cleaned, removed := stripShellPathBlocks(string(raw))
-	if !removed {
-		return false, nil
-	}
-	mode := os.FileMode(0o644)
-	if fi, serr := os.Stat(rcPath); serr == nil {
-		mode = fi.Mode().Perm()
-	}
-	return true, os.WriteFile(rcPath, []byte(cleaned), mode)
+	return true, false, os.WriteFile(rcPath, []byte(cleaned), fi.Mode().Perm())
 }
 
 // resolveStableSelfPath prefers a stable Homebrew/local launcher path over a versioned
@@ -2363,7 +2725,7 @@ Usage:
   1password-cli-cache delete <id>               Delete a single cached entry by ID
   1password-cli-cache clear                     Shred RAM key and clear all cached entries
   1password-cli-cache doctor                    Diagnose PATH, official op, daemon, and App status
-  1password-cli-cache shim install|uninstall|status  Install/remove transparent ~/.local/bin/op shim (for Homebrew)
+  1password-cli-cache shim install|uninstall|status  Install/remove dedicated op PATH shim & env hooks (for Homebrew)
   1password-cli-cache ssh-agent [enable|disable|restore|status]  Manage integrated SSH Agent cache proxy
   1password-cli-cache config show|set|reset|ack-op-version
   1password-cli-cache start|stop|restart        Manage background daemon

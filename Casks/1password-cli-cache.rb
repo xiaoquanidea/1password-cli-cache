@@ -33,6 +33,8 @@ cask "1password-cli-cache" do
           "~/.zshrc",
           "~/.bashrc",
           "~/.bash_profile",
+          "~/.bash_login",
+          "~/.profile",
           "~/.config/1password-cli-cache",
           "~/Library/Caches/op-cache",
         ]
@@ -54,7 +56,16 @@ cask "1password-cli-cache" do
           base:           :homebrew_prefix,
           args:           ["shim", "uninstall", "--shell"],
           must_succeed:   false,
-          writable_paths: ["~/.local", "~/.zshenv", "~/.zprofile", "~/.zshrc", "~/.bashrc", "~/.bash_profile"]
+          writable_paths: [
+            "~/.local",
+            "~/.zshenv",
+            "~/.zprofile",
+            "~/.zshrc",
+            "~/.bashrc",
+            "~/.bash_profile",
+            "~/.bash_login",
+            "~/.profile",
+          ]
     end
     remove ".local/share/1password-cli-cache/bin/op", base: :home, symlink_target_contains: "1password-cli-cache"
     remove ".local/bin/op", base: :home, symlink_target_contains: "1password-cli-cache"
@@ -63,16 +74,17 @@ cask "1password-cli-cache" do
   uninstall quit: "com.xiaoquanidea.1password-cli-cache"
 
   caveats <<~EOS
-    The dedicated `~/.local/share/1password-cli-cache/bin/op` shim and shell PATH have been configured automatically.
+    The dedicated `~/.local/share/1password-cli-cache/bin/op` shim and minimal shell env hooks have been installed.
     Open a new terminal (or run `exec $SHELL`), then launch the App:
       open -a "1Password CLI Cache"
 
-    Verify setup anytime:
+    Verify all shells & SSH routing anytime:
       1password-cli-cache doctor
   EOS
 
   zap trash: [
     "~/.config/1password-cli-cache",
+    "~/.local/share/1password-cli-cache",
     "~/Library/Caches/op-cache",
     "~/Library/LaunchAgents/com.xiaoquanidea.1password-cli-cache.app.plist",
   ]

@@ -68,6 +68,7 @@ struct DashboardView: View {
     // Advanced parameters disclosure in Settings (collapsed by default)
     @State private var showAdvancedSettings: Bool = false
     @State private var customTTLInput: String = ""
+    @State private var showCleanupConfirm: Bool = false
 
     @Namespace private var sidebarGlassNS
 
@@ -2232,10 +2233,52 @@ struct DashboardView: View {
                         }
                     }
                 }
+
+                // MARK: Uninstall Cleanup (zero-residue preparation before deleting App)
+                VStack(alignment: .leading, spacing: 8) {
+                    sectionHeader(service.t("卸载与清理", "Uninstall"))
+                    translucentGlassList {
+                        settingsRow(
+                            title: service.t("清理全部系统配置并退出", "Clean Up All Integrations & Quit"),
+                            subtitle: service.t(
+                                "删除 App 前点此：自动移除 Shell PATH、还原 ~/.ssh/config、关闭开机自启并清空配置目录",
+                                "Run before dragging App to Trash: removes shell PATH hooks, restores ~/.ssh/config, disables launch at login, and clears local config"
+                            ),
+                            hint: service.t(
+                                "如果用 brew uninstall 1password-cli-cache 卸载会自动清理；如果你习惯直接把 App 拖进废纸篓，先点此按钮可确保零残留。",
+                                "Homebrew uninstall cleans automatically. Use this button before dragging the App to Trash to guarantee zero leftover files."
+                            )
+                        ) {
+                            Button(role: .destructive) {
+                                showCleanupConfirm = true
+                            } label: {
+                                Text(service.t("清理并退出…", "Clean Up & Quit…"))
+                                    .font(.system(size: 12.5, weight: .medium))
+                            }
+                            .modifier(TahoeRegularButtonModifier())
+                            .controlSize(.regular)
+                            .disabled(service.isBusy)
+                        }
+                    }
+                }
             }
             .padding(.leading, 4)
             .padding(.trailing, 18)
             .padding(.bottom, 18)
+        }
+        .alert(
+            service.t("清理全部配置并退出？", "Clean Up All Integrations & Quit?"),
+            isPresented: $showCleanupConfirm
+        ) {
+            Button(service.t("取消", "Cancel"), role: .cancel) {}
+            Button(service.t("确认清理并退出", "Clean Up & Quit"), role: .destructive) {
+                Task { await service.cleanupAllIntegrationsAndQuit() }
+            }
+        } message: {
+            Text(service.t(
+                "将停止缓存服务、还原 ~/.ssh/config、移除 Shell 启动文件里的 PATH 配置、关闭开机自启，并删除本地配置目录。之后你可以直接把本 App 移入废纸篓（或执行 brew uninstall --cask 1password-cli-cache）。",
+                "This stops the daemon, restores ~/.ssh/config, removes shell PATH hooks, disables launch at login, and deletes local config folders. You can then drag the App to Trash (or run brew uninstall --cask 1password-cli-cache)."
+            ))
         }
     }
 

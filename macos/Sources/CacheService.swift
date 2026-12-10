@@ -1160,6 +1160,37 @@ final class CacheService: ObservableObject {
         NSApplication.shared.terminate(nil)
     }
 
+    /// Removes all shell PATH hooks, shim/env scripts, ~/.ssh/config routing, launch-at-login
+    /// registration, and local cache/config directories so users who drag the App to Trash leave
+    /// zero residue, then quits the App cleanly.
+    func cleanupAllIntegrationsAndQuit() async {
+        guard !isBusy else { return }
+        beginBusy()
+        keepDaemonOnTerminate = false
+        didCleanTerminate = true
+        cancelDaemonExitWatcher()
+        cancelExpiryNotification()
+
+        _ = await runCLI(["stop"], timeoutSeconds: 4.0)
+        _ = await runCLI(["ssh-agent", "restore"], timeoutSeconds: 3.0)
+        _ = await runCLI(["shim", "uninstall", "--shell"], timeoutSeconds: 4.0)
+
+        try? await SMAppService.mainApp.unregister()
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let pathsToRemove = [
+            "\(home)/Library/LaunchAgents/com.xiaoquanidea.1password-cli-cache.app.plist",
+            "\(home)/Library/Caches/op-cache",
+            "\(home)/.config/1password-cli-cache",
+            "\(home)/.local/share/1password-cli-cache",
+        ]
+        for p in pathsToRemove {
+            try? FileManager.default.removeItem(atPath: p)
+        }
+
+        endBusy()
+        NSApplication.shared.terminate(nil)
+    }
+
     func handleAppWillTerminate() {
         guard !keepDaemonOnTerminate else { return }
         if config.sshAgentEnabled {
@@ -1470,7 +1501,7 @@ final class CacheService: ObservableObject {
 
                 var env = ProcessInfo.processInfo.environment
                 let home = FileManager.default.homeDirectoryForCurrentUser.path
-                let extraPath = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+                let extraPath = "\(home)/.local/share/1password-cli-cache/bin:\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
                 if let existing = env["PATH"], !existing.isEmpty {
                     env["PATH"] = "\(extraPath):\(existing)"
                 } else {
