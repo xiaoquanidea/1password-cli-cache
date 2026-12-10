@@ -11,6 +11,16 @@ enum DashboardTab: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    func title(en isEnglish: Bool) -> String {
+        switch self {
+        case .overview: return L10n.t("概览", "Overview", en: isEnglish)
+        case .activity: return L10n.t("调用记录", "Activity", en: isEnglish)
+        case .preauth: return L10n.t("提前授权", "Pre-Auth", en: isEnglish)
+        case .cache: return L10n.t("已缓存", "Cached", en: isEnglish)
+        case .settings: return L10n.t("设置", "Settings", en: isEnglish)
+        }
+    }
+
     var icon: String {
         switch self {
         case .overview: return "chart.bar"
@@ -141,7 +151,10 @@ struct DashboardView: View {
         }
         .preferredColorScheme(service.appearanceMode.preferredColorScheme)
         .onAppear {
-            onTitleChange?(selectedTab.rawValue)
+            onTitleChange?(selectedTab.title(en: service.isEnglish))
+        }
+        .onChange(of: service.languageMode) { _ in
+            onTitleChange?(selectedTab.title(en: service.isEnglish))
         }
         .onChange(of: selectedTab) { newTab in
             if newTab != .activity {
@@ -155,7 +168,7 @@ struct DashboardView: View {
                 cacheSearch = ""
                 cacheSearchFromJump = false
             }
-            onTitleChange?(newTab.rawValue)
+            onTitleChange?(newTab.title(en: service.isEnglish))
             Task { await service.refresh() }
         }
         // Automatically keep status live: 1s while loading pre-auth, 2s while window is open.
@@ -243,7 +256,7 @@ struct DashboardView: View {
                     .foregroundStyle(isSelected ? Color.accentColor : .secondary)
                     .frame(width: 18)
 
-                Text(tab.rawValue)
+                Text(tab.title(en: service.isEnglish))
                     .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
                     .foregroundStyle(isSelected ? .primary : .secondary)
 
@@ -272,7 +285,7 @@ struct DashboardView: View {
     private var floatingTopBar: some View {
         HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(selectedTab.rawValue)
+                Text(selectedTab.title(en: service.isEnglish))
                     .font(.system(size: 18, weight: .semibold))
                 Text(currentNavigationSubtitle)
                     .font(.system(size: 11.5))
@@ -299,21 +312,24 @@ struct DashboardView: View {
                             if service.isPreauthRunning {
                                 HStack(spacing: 5) {
                                     ProgressView().controlSize(.small)
-                                    Text("授权中…")
+                                    Text(service.t("授权中…", "Authorizing…"))
                                 }
                             } else {
-                                Label("一键提前授权", systemImage: "touchid")
+                                Label(service.t("一键提前授权", "Pre-Authorize"), systemImage: "touchid")
                                     .font(.system(size: 12.5, weight: .semibold))
                             }
                         }
                         .buttonStyle(.glassProminent)
                         .controlSize(.large)
                         .disabled(service.isPreauthRunning || service.isBusy || !service.config.enabled)
-                        .help("按 1 次指纹载入常用密码（已生效时自动仅同步新增/改动条目并续期；当前默认：\(service.preauthQuickLabel)）")
+                        .help(service.t(
+                            "按 1 次指纹载入常用密码（已生效时自动仅同步新增/改动条目并续期；当前默认：\(service.preauthQuickLabel)）",
+                            "Authorize once with Touch ID to load common secrets into encrypted RAM (auto-syncs incrementally when active; default: \(service.preauthQuickLabel))"
+                        ))
 
                         ToolbarGlassIconButton(
                             systemName: "trash",
-                            helpText: "立即清空内存中全部已缓存密码",
+                            helpText: service.t("立即清空内存中全部已缓存密码", "Clear all cached secrets from RAM immediately"),
                             isDisabled: service.isBusy || service.totalCachedCount == 0
                         ) {
                             Task { await service.clearCache() }
@@ -324,13 +340,13 @@ struct DashboardView: View {
                         Button {
                             Task { await service.clearCache() }
                         } label: {
-                            Label("清空全部", systemImage: "trash")
+                            Label(service.t("清空全部", "Clear All"), systemImage: "trash")
                                 .font(.system(size: 12.5, weight: .medium))
                         }
                         .buttonStyle(.glass)
                         .controlSize(.large)
                         .disabled(service.isBusy || service.totalCachedCount == 0)
-                        .help("立即清空内存中全部已缓存密码")
+                        .help(service.t("立即清空内存中全部已缓存密码", "Clear all cached secrets from RAM immediately"))
                     }
                 }
             }
@@ -348,7 +364,7 @@ struct DashboardView: View {
                 Button {
                     Task { await service.runPreauthWithSavedDefaults() }
                 } label: {
-                    Label(service.isPreauthRunning ? "授权中…" : "一键提前授权", systemImage: "touchid")
+                    Label(service.isPreauthRunning ? service.t("授权中…", "Authorizing…") : service.t("一键提前授权", "Pre-Authorize"), systemImage: "touchid")
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
@@ -359,7 +375,7 @@ struct DashboardView: View {
                     Task { await service.clearCache() }
                 } label: {
                     if selectedTab == .cache {
-                        Label("清空全部", systemImage: "trash")
+                        Label(service.t("清空全部", "Clear All"), systemImage: "trash")
                     } else {
                         Image(systemName: "trash")
                     }
@@ -375,30 +391,37 @@ struct DashboardView: View {
         switch selectedTab {
         case .overview:
             if let st = service.status, st.running {
-                return "后台缓存服务运行中 · 已运行 \(formatDuration(st.uptimeSeconds))"
+                let up = formatDuration(st.uptimeSeconds)
+                return service.t("后台缓存服务运行中 · 已运行 \(up)", "Background cache daemon running · uptime \(up)")
             }
-            return service.config.enabled ? "待机中 · 调用 op 时自动启动" : "缓存已暂停"
+            return service.config.enabled
+                ? service.t("待机中 · 调用 op 时自动启动", "Standby · starts automatically on op commands")
+                : service.t("缓存已暂停", "Cache paused")
         case .activity:
             let count = service.status?.recentEvents.count ?? 0
-            return count > 0 ? "最近 \(count) 条 · 只记谁查了哪条，绝不记密码内容" : "只记谁查了哪条，绝不记密码内容"
+            return count > 0
+                ? service.t("最近 \(count) 条 · 只记谁查了哪条，绝不记密码内容", "Latest \(count) events · tracks callers & targets only, never secret values")
+                : service.t("只记谁查了哪条，绝不记密码内容", "Tracks callers & targets only, never secret values")
         case .preauth:
             if let snap = service.status?.snapshot, snap.active {
-                return "生效中 · 已缓存 \(snap.itemCount) 条 · 剩余 \(formatShortDuration(snap.remainingSeconds))"
+                let rem = formatShortDuration(snap.remainingSeconds)
+                return service.t("生效中 · 已缓存 \(snap.itemCount) 条 · 剩余 \(rem)", "Active · \(snap.itemCount) items cached · \(rem) left")
             }
-            return "先按 1 次指纹，后续脚本或 AI 读取密码免弹窗"
+            return service.t("先按 1 次指纹，后续脚本或 AI 读取密码免弹窗", "Authorize once with Touch ID so scripts & AI tools read secrets without prompts")
         case .cache:
             let count = service.totalCachedCount
             if count > 0 {
-                return "已缓存 \(count) 条 · 占用内存 \(formatBytes(Int(service.status?.totalBytes ?? 0)))"
+                let bytes = formatBytes(Int(service.status?.totalBytes ?? 0))
+                return service.t("已缓存 \(count) 条 · 占用内存 \(bytes)", "\(count) items cached · \(bytes) in RAM")
             }
-            return "当前内存中没有缓存密码"
+            return service.t("当前内存中没有缓存密码", "No secrets currently cached in RAM")
         case .settings:
             let opVer = service.status?.realOpVersion ?? ""
             let appVer = service.status?.version ?? ""
             if !opVer.isEmpty && !appVer.isEmpty {
                 return "v\(appVer) · 1Password CLI \(opVer)"
             }
-            return "缓存时长与安全保护选项"
+            return service.t("缓存时长与安全保护选项", "Cache duration and security preferences")
         }
     }
 
@@ -451,7 +474,7 @@ struct DashboardView: View {
                     let activeBucket = activeHour.flatMap { h in hourly.first(where: { $0.hour == h }) }
 
                     HStack(alignment: .center, spacing: 10) {
-                        sectionHeader("近 12 小时调用趋势")
+                        sectionHeader(service.t("近 12 小时调用趋势", "12-Hour Activity Trend"))
                         if let b = activeBucket {
                             let total = b.hits + b.misses
                             let rateText = total > 0 ? "\(Int((Double(b.hits) / Double(total) * 100.0).rounded()))%" : "--"
@@ -459,7 +482,7 @@ struct DashboardView: View {
                                 Text(hourRangeLabel(b.hour))
                                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                     .foregroundStyle(.primary)
-                                Text("免弹窗 \(b.hits) · 弹指纹 \(b.misses) · \(rateText)")
+                                Text(service.t("免弹窗 \(b.hits) · 弹指纹 \(b.misses) · \(rateText)", "Cached \(b.hits) · Touch ID \(b.misses) · \(rateText)"))
                                     .font(.system(size: 11))
                                     .monospacedDigit()
                                     .foregroundStyle(.secondary)
@@ -473,7 +496,7 @@ struct DashboardView: View {
                                         }
                                     } label: {
                                         HStack(spacing: 2) {
-                                            Text("看明细")
+                                            Text(service.t("看明细", "Inspect"))
                                             Image(systemName: "chevron.right")
                                                 .font(.system(size: 9, weight: .semibold))
                                         }
@@ -492,7 +515,7 @@ struct DashboardView: View {
                                             .foregroundStyle(.tertiary)
                                     }
                                     .buttonStyle(.plain)
-                                    .help("取消选中时段")
+                                    .help(service.t("取消选中时段", "Clear selected hour"))
                                 }
                             }
                             .padding(.horizontal, 9)
@@ -505,8 +528,8 @@ struct DashboardView: View {
                         }
                         Spacer()
                         HStack(spacing: 14) {
-                            chartLegendItem(color: Color.accentColor, label: "免弹窗命中")
-                            chartLegendItem(color: Color.primary.opacity(0.22), label: "弹了指纹")
+                            chartLegendItem(color: Color.accentColor, label: service.t("免弹窗命中", "Cache Hit"))
+                            chartLegendItem(color: Color.primary.opacity(0.22), label: service.t("弹了指纹", "Touch ID"))
                         }
                     }
                     .frame(height: 22)
@@ -517,7 +540,7 @@ struct DashboardView: View {
                                 Image(systemName: "chart.bar")
                                     .font(.system(size: 20, weight: .light))
                                     .foregroundStyle(.tertiary)
-                                Text("近 12 小时暂无调用记录")
+                                Text(service.t("近 12 小时暂无调用记录", "No activity in the last 12 hours"))
                                     .font(.system(size: 12.5))
                                     .foregroundStyle(.secondary)
                             }
@@ -633,7 +656,7 @@ struct DashboardView: View {
                 // Recent Activity List
                 VStack(alignment: .leading, spacing: 7) {
                     HStack(alignment: .firstTextBaseline) {
-                        sectionHeader("最近调用")
+                        sectionHeader(service.t("最近调用", "Recent Activity"))
                         Spacer()
                         Button {
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
@@ -641,7 +664,7 @@ struct DashboardView: View {
                             }
                         } label: {
                             HStack(spacing: 3) {
-                                Text("查看全部")
+                                Text(service.t("查看全部", "View All"))
                                 Image(systemName: "chevron.right")
                                     .font(.system(size: 10, weight: .semibold))
                             }
@@ -654,7 +677,7 @@ struct DashboardView: View {
                     let events = Array((service.status?.recentEvents ?? []).prefix(6))
                     translucentGlassList {
                         if events.isEmpty {
-                            Text("暂无近期调用记录")
+                            Text(service.t("暂无近期调用记录", "No recent activity"))
                                 .font(.system(size: 12.5))
                                 .foregroundStyle(.secondary)
                                 .frame(maxWidth: .infinity, alignment: .center)
@@ -681,25 +704,25 @@ struct DashboardView: View {
     private var telemetryStrip: some View {
         HStack(spacing: 12) {
             metricTile(
-                label: "今日免弹窗",
+                label: service.t("今日免弹窗", "Saved Today"),
                 icon: "checkmark.shield",
                 value: "\(service.status?.todayHits ?? 0)",
-                unit: "次",
-                detail: "累计免指纹 \(service.status?.hits ?? 0) 次"
+                unit: service.isEnglish ? nil : "次",
+                detail: service.t("累计免指纹 \(service.status?.hits ?? 0) 次", "\(service.status?.hits ?? 0) prompts saved total")
             )
             metricTile(
-                label: "免弹窗比例",
+                label: service.t("免弹窗比例", "Cache Hit Rate"),
                 icon: "chart.pie",
                 value: todayHitRateNumber,
                 unit: todayHitRateHasData ? "%" : nil,
-                detail: "今日弹指纹 \(service.status?.todayMisses ?? 0) 次"
+                detail: service.t("今日弹指纹 \(service.status?.todayMisses ?? 0) 次", "\(service.status?.todayMisses ?? 0) Touch ID prompts today")
             )
             metricTile(
-                label: "已缓存凭据",
+                label: service.t("已缓存凭据", "Cached Secrets"),
                 icon: "memorychip",
                 value: "\(service.totalCachedCount)",
-                unit: "条",
-                detail: "\(formatBytes(Int(service.status?.totalBytes ?? 0))) · 仅存内存"
+                unit: service.isEnglish ? nil : "条",
+                detail: service.t("\(formatBytes(Int(service.status?.totalBytes ?? 0))) · 仅存内存", "\(formatBytes(Int(service.status?.totalBytes ?? 0))) · RAM only")
             )
             lockStatusTile
         }
@@ -717,6 +740,8 @@ struct DashboardView: View {
                 Text(label)
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
                 Spacer()
                 Image(systemName: icon)
                     .font(.system(size: 12))
@@ -764,7 +789,7 @@ struct DashboardView: View {
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center) {
-                Text("锁屏保护")
+                Text(service.t("锁屏保护", "Lock Protection"))
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -808,13 +833,13 @@ struct DashboardView: View {
                 TahoeSegmentedControl(
                     selection: $activityFilter,
                     options: [
-                        ("all", "全部"),
-                        ("miss", "弹指纹"),
-                        ("hit", "免弹窗"),
-                        ("clear", "清空记录"),
+                        ("all", service.t("全部", "All")),
+                        ("miss", service.t("弹指纹", "Touch ID")),
+                        ("hit", service.t("免弹窗", "Cached")),
+                        ("clear", service.t("清空记录", "Cleared")),
                     ]
                 )
-                .frame(width: 304)
+                .frame(width: service.isEnglish ? 324 : 304)
 
                 if let hour = activityHourFilter {
                     HStack(spacing: 5) {
@@ -830,7 +855,7 @@ struct DashboardView: View {
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
-                        .help("清除时段筛选")
+                        .help(service.t("清除时段筛选", "Clear hour filter"))
                     }
                     .foregroundStyle(Color.accentColor)
                     .padding(.horizontal, 9)
@@ -844,7 +869,7 @@ struct DashboardView: View {
 
                 Spacer(minLength: 8)
 
-                TahoeSearchField(placeholder: "搜索调用方或条目名称", text: $activitySearch)
+                TahoeSearchField(placeholder: service.t("搜索调用方或条目名称", "Search caller or item"), text: $activitySearch)
                     .frame(width: 256)
             }
             .frame(height: 32)
@@ -853,12 +878,14 @@ struct DashboardView: View {
             if filtered.isEmpty {
                 emptyStateView(
                     icon: "clock",
-                    title: "暂无调用记录",
+                    title: service.t("暂无调用记录", "No Activity Yet"),
                     subtitle: {
                         if let hour = activityHourFilter {
-                            return "\(hourRangeLabel(hour)) 时段没有匹配的调用记录"
+                            return service.t("\(hourRangeLabel(hour)) 时段没有匹配的调用记录", "No matching events between \(hourRangeLabel(hour))")
                         }
-                        return activitySearch.isEmpty ? "脚本或 AI 工具调用 op 后会显示在这里" : "没有找到包含「\(activitySearch)」的记录"
+                        return activitySearch.isEmpty
+                            ? service.t("脚本或 AI 工具调用 op 后会显示在这里", "Calls from scripts or AI tools via op will appear here")
+                            : service.t("没有找到包含「\(activitySearch)」的记录", "No events matching \"\(activitySearch)\"")
                     }()
                 )
             } else {
@@ -924,9 +951,9 @@ struct DashboardView: View {
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                 }
-                .frame(width: 76, alignment: .leading)
+                .frame(width: service.isEnglish ? 84 : 76, alignment: .leading)
 
-                Text(ev.caller)
+                Text(service.localizeDaemonText(ev.caller))
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 7)
@@ -944,12 +971,13 @@ struct DashboardView: View {
                     .help(ev.command)
 
                 if !ev.targetHint.isEmpty {
-                    Text(ev.targetHint)
+                    let localizedHint = service.localizeDaemonText(ev.targetHint)
+                    Text(localizedHint)
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .help(ev.targetHint)
+                        .help(localizedHint)
                 }
 
                 Spacer(minLength: 8)
@@ -981,7 +1009,7 @@ struct DashboardView: View {
                     .fill(dotColor)
                     .frame(width: 10, height: 10)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("调用详情 · \(outcomeText)")
+                    Text(service.t("调用详情 · \(outcomeText)", "Event Details · \(outcomeText)"))
                         .font(.system(size: 15.5, weight: .semibold))
                     Text(outcomeDetailDescription(ev.outcome))
                         .font(.system(size: 12))
@@ -991,21 +1019,25 @@ struct DashboardView: View {
             }
 
             VStack(spacing: 0) {
-                sheetKeyValueRow(label: "完整时间", value: fullTimestamp(ev.timestamp), monospaced: true)
+                sheetKeyValueRow(label: service.t("完整时间", "Timestamp"), value: fullTimestamp(ev.timestamp), monospaced: true)
                 insetDivider
-                sheetKeyValueRow(label: "调用来源", value: ev.caller)
+                sheetKeyValueRow(label: service.t("调用来源", "Caller"), value: service.localizeDaemonText(ev.caller))
                 insetDivider
-                sheetKeyValueRow(label: "原始命令", value: ev.command, monospaced: true)
+                sheetKeyValueRow(label: service.t("原始命令", "Command"), value: service.localizeDaemonText(ev.command), monospaced: true)
                 if !ev.targetHint.isEmpty {
                     insetDivider
-                    sheetKeyValueRow(label: "目标对象", value: ev.targetHint)
+                    sheetKeyValueRow(label: service.t("目标对象", "Target"), value: service.localizeDaemonText(ev.targetHint))
                 }
                 if ev.sizeBytes > 0 {
                     insetDivider
-                    sheetKeyValueRow(label: "数据体积", value: "\(formatBytes(ev.sizeBytes))（\(ev.sizeBytes) 字节）", monospaced: true)
+                    sheetKeyValueRow(
+                        label: service.t("数据体积", "Payload"),
+                        value: service.t("\(formatBytes(ev.sizeBytes))（\(ev.sizeBytes) 字节）", "\(formatBytes(ev.sizeBytes)) (\(ev.sizeBytes) B)"),
+                        monospaced: true
+                    )
                 }
                 insetDivider
-                sheetKeyValueRow(label: "记录编号", value: ev.id, monospaced: true)
+                sheetKeyValueRow(label: service.t("记录编号", "Event ID"), value: ev.id, monospaced: true)
             }
             .background(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -1019,16 +1051,16 @@ struct DashboardView: View {
             HStack(spacing: 10) {
                 Button {
                     let summary = [
-                        "时间：\(fullTimestamp(ev.timestamp))",
-                        "结果：\(outcomeText)",
-                        "来源：\(ev.caller)",
-                        "命令：\(ev.command)",
-                        ev.targetHint.isEmpty ? nil : "目标：\(ev.targetHint)",
-                        ev.sizeBytes > 0 ? "体积：\(formatBytes(ev.sizeBytes))" : nil
+                        service.t("时间：\(fullTimestamp(ev.timestamp))", "Time: \(fullTimestamp(ev.timestamp))"),
+                        service.t("结果：\(outcomeText)", "Outcome: \(outcomeText)"),
+                        service.t("来源：\(service.localizeDaemonText(ev.caller))", "Caller: \(service.localizeDaemonText(ev.caller))"),
+                        service.t("命令：\(service.localizeDaemonText(ev.command))", "Command: \(service.localizeDaemonText(ev.command))"),
+                        ev.targetHint.isEmpty ? nil : service.t("目标：\(service.localizeDaemonText(ev.targetHint))", "Target: \(service.localizeDaemonText(ev.targetHint))"),
+                        ev.sizeBytes > 0 ? service.t("体积：\(formatBytes(ev.sizeBytes))", "Size: \(formatBytes(ev.sizeBytes))") : nil
                     ].compactMap { $0 }.joined(separator: "\n")
-                    copyToPasteboard(summary, feedback: "已复制调用详情")
+                    copyToPasteboard(summary, feedback: service.t("已复制调用详情", "Copied event details"))
                 } label: {
-                    Label("复制详情", systemImage: "doc.on.doc")
+                    Label(service.t("复制详情", "Copy Details"), systemImage: "doc.on.doc")
                         .font(.system(size: 13, weight: .medium))
                 }
                 .modifier(TahoeRegularButtonModifier())
@@ -1043,7 +1075,7 @@ struct DashboardView: View {
                             selectedTab = .cache
                         }
                     } label: {
-                        Label("在「已缓存」中查看", systemImage: "magnifyingglass")
+                        Label(service.t("在「已缓存」中查看", "Show in Cached"), systemImage: "magnifyingglass")
                             .font(.system(size: 13, weight: .medium))
                     }
                     .modifier(TahoeRegularButtonModifier())
@@ -1055,7 +1087,7 @@ struct DashboardView: View {
                 Button {
                     inspectedEvent = nil
                 } label: {
-                    Text("关闭")
+                    Text(service.t("关闭", "Close"))
                         .font(.system(size: 13, weight: .semibold))
                         .padding(.horizontal, 8)
                 }
@@ -1080,14 +1112,17 @@ struct DashboardView: View {
                                 HStack(spacing: 8) {
                                     if service.status?.snapshot?.active == true {
                                         LiveStatusDot(color: .green, size: 8)
-                                        Text("提前授权生效中")
+                                        Text(service.t("提前授权生效中", "Pre-Authorization Active"))
                                             .font(.system(size: 15.5, weight: .semibold))
                                     } else {
-                                        Text("先按 1 次指纹，后续免弹窗")
+                                        Text(service.t("先按 1 次指纹，后续免弹窗", "Authorize Once, Skip Repeated Prompts"))
                                             .font(.system(size: 15.5, weight: .semibold))
                                     }
                                 }
-                                Text("一次性将选定范围的密码加密缓存在内存中，有效期内脚本或 AI 读取时不再反复弹出指纹。")
+                                Text(service.t(
+                                    "一次性将选定范围的密码加密缓存在内存中，有效期内脚本或 AI 读取时不再反复弹出指纹。",
+                                    "Batch-load selected secrets into encrypted RAM once so scripts and AI agents can read them without repeated Touch ID prompts."
+                                ))
                                     .font(.system(size: 12))
                                     .foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -1096,7 +1131,7 @@ struct DashboardView: View {
 
                             HStack(spacing: 8) {
                                 if service.status?.snapshot?.active == true {
-                                    Button("立即清空") {
+                                    Button(service.t("立即清空", "Clear Now")) {
                                         Task { await service.clearCache() }
                                     }
                                     .modifier(TahoeRegularButtonModifier())
@@ -1115,16 +1150,19 @@ struct DashboardView: View {
                                     if service.isPreauthRunning {
                                         HStack(spacing: 6) {
                                             ProgressView().controlSize(.small)
-                                            Text("授权中…")
+                                            Text(service.t("授权中…", "Authorizing…"))
                                         }
                                     } else {
-                                        Text("一键提前授权")
+                                        Text(service.t("一键提前授权", "Pre-Authorize"))
                                     }
                                 }
                                 .modifier(TahoeProminentButtonModifier())
                                 .controlSize(.large)
                                 .disabled(service.isPreauthRunning || service.isBusy || !service.config.enabled)
-                                .help("按 1 次指纹将选定范围载入加密内存；若已生效，内部自动仅同步新增/改动条目并重置有效期")
+                                .help(service.t(
+                                    "按 1 次指纹将选定范围载入加密内存；若已生效，内部自动仅同步新增/改动条目并重置有效期",
+                                    "Load selected scope into encrypted RAM with one Touch ID; if already active, incrementally syncs only added/updated items and renews TTL"
+                                ))
                             }
                             .fixedSize(horizontal: true, vertical: false)
                         }
@@ -1134,18 +1172,20 @@ struct DashboardView: View {
 
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack {
-                                    Text("\(snap.itemCount) 条 · \(snap.scopeLabel)")
+                                    let localizedScope = service.localizeDaemonText(snap.scopeLabel)
+                                    Text(service.t("\(snap.itemCount) 条 · \(localizedScope)", "\(snap.itemCount) items · \(localizedScope)"))
                                         .font(.system(size: 12, weight: .medium))
                                         .monospacedDigit()
                                     if snap.keepOnLock {
-                                        quietTag("锁屏后继续生效")
+                                        quietTag(service.t("锁屏后继续生效", "Kept on lock"))
                                     }
                                     Spacer()
-                                    Text("剩余 \(formatShortDuration(snap.remainingSeconds))")
+                                    let rem = formatShortDuration(snap.remainingSeconds)
+                                    Text(service.t("剩余 \(rem)", "\(rem) left"))
                                         .font(.system(size: 12))
                                         .monospacedDigit()
                                         .foregroundStyle(.secondary)
-                                    Button("查看已缓存条目") {
+                                    Button(service.t("查看已缓存条目", "Inspect Cached Items")) {
                                         withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
                                             selectedTab = .cache
                                         }
@@ -1162,14 +1202,17 @@ struct DashboardView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 7) {
-                    sectionHeader("授权选项")
+                    sectionHeader(service.t("授权选项", "Authorization Options"))
 
                     translucentGlassList {
                         VStack(spacing: 0) {
                             settingsRow(
-                                title: "授权范围",
+                                title: service.t("授权范围", "Scope"),
                                 subtitle: preauthScopeDescription(service.config.preauthScope),
-                                hint: "决定点「一键提前授权」时批量载入哪些类型的条目：\n• 常用工作：登录、API 密钥、数据库、服务器、SSH Key、密码等\n• 仅开发运维：只载入 API、数据库、服务器、SSH Key\n• 全部非金融：除银行卡、信用卡、证件外的全部条目\n\n银行卡、证件和动态验证码（OTP）永远不会进入缓存。"
+                                hint: service.t(
+                                    "决定点「一键提前授权」时批量载入哪些类型的条目：\n• 常用工作：登录、API 密钥、数据库、服务器、SSH Key、密码等\n• 仅开发运维：只载入 API、数据库、服务器、SSH Key\n• 全部非金融：除银行卡、信用卡、证件外的全部条目\n\n银行卡、证件和动态验证码（OTP）永远不会进入缓存。",
+                                    "Chooses which item categories are loaded during Pre-Authorize:\n• Work & Dev: Logins, API credentials, databases, servers, SSH keys, passwords, notes, etc.\n• Dev & Ops: API credentials, databases, servers, SSH keys, passwords & logins.\n• All Safe: All non-financial items.\n\nCredit cards, bank accounts, IDs, and live OTP codes are NEVER cached."
+                                )
                             ) {
                                 TahoeSegmentedControl(
                                     selection: Binding(
@@ -1179,9 +1222,9 @@ struct DashboardView: View {
                                         }
                                     ),
                                     options: [
-                                        ("work", "常用工作"),
-                                        ("dev", "仅开发运维"),
-                                        ("all", "全部非金融"),
+                                        ("work", service.t("常用工作", "Work & Dev")),
+                                        ("dev", service.t("仅开发运维", "Dev & Ops")),
+                                        ("all", service.t("全部非金融", "All Safe")),
                                     ]
                                 )
                                 .frame(width: 288)
@@ -1190,11 +1233,14 @@ struct DashboardView: View {
                             insetDivider
 
                             settingsRow(
-                                title: "提前授权有效时长",
+                                title: service.t("提前授权有效时长", "Pre-Auth Duration"),
                                 subtitle: service.config.preauthTTLSeconds >= 86400
-                                    ? "适合个人受控机器跨夜/多天长时任务，不用时可随时点「立即清空」"
-                                    : "点「一键提前授权」后，这整批密码一共能用多久，到期自动销毁",
-                                hint: "只管「一键提前授权」载入的那整批密码与 SSH 密钥（最长支持 7 天）。\n\n• 日常办公推荐 8 小时；跨夜或多天挂机跑 AI / 构建任务可选 24 小时、3 天或 7 天。\n• 快到期前 15 分钟会发系统通知，再点一下授权会自动增量续期，约 1 秒完成。\n\n它和设置页里的「临时单条保留时长」分开计算、互不影响。"
+                                    ? service.t("适合个人受控机器跨夜/多天长时任务，不用时可随时点「立即清空」", "Ideal for overnight or multi-day tasks on trusted personal Macs; clear anytime")
+                                    : service.t("点「一键提前授权」后，这整批密码一共能用多久，到期自动销毁", "How long the pre-authorized batch stays in encrypted RAM before auto-shredding"),
+                                hint: service.t(
+                                    "只管「一键提前授权」载入的那整批密码与 SSH 密钥（最长支持 7 天）。\n\n• 日常办公推荐 8 小时；跨夜或多天挂机跑 AI / 构建任务可选 24 小时、3 天或 7 天。\n• 快到期前 15 分钟会发系统通知，再点一下授权会自动增量续期，约 1 秒完成。\n\n它和设置页里的「临时单条保留时长」分开计算、互不影响。",
+                                    "Controls the lifetime of the pre-authorized secret batch & SSH keys (up to 7 days).\n\n• 8 hours is recommended for daily work; choose 24h, 3d, or 7d for long-running builds/agents.\n• You'll receive a macOS notification 15 minutes before expiry to renew in ~1s.\n\nTracked independently from the on-demand single-item TTL in Settings."
+                                )
                             ) {
                                 Picker("", selection: Binding(
                                     get: { service.config.preauthTTLSeconds },
@@ -1202,28 +1248,31 @@ struct DashboardView: View {
                                         Task { await service.updateConfig(preauthTTL: "\(secs)") }
                                     }
                                 )) {
-                                    Text("4 小时").tag(Int64(14400))
-                                    Text("8 小时（推荐）").tag(Int64(28800))
-                                    Text("12 小时").tag(Int64(43200))
-                                    Text("24 小时（跨夜）").tag(Int64(86400))
-                                    Text("3 天（长时任务）").tag(Int64(259200))
-                                    Text("7 天（持续挂机）").tag(Int64(604800))
+                                    Text(service.t("4 小时", "4 hours")).tag(Int64(14400))
+                                    Text(service.t("8 小时（推荐）", "8 hours (Recommended)")).tag(Int64(28800))
+                                    Text(service.t("12 小时", "12 hours")).tag(Int64(43200))
+                                    Text(service.t("24 小时（跨夜）", "24 hours (Overnight)")).tag(Int64(86400))
+                                    Text(service.t("3 天（长时任务）", "3 days (Long tasks)")).tag(Int64(259200))
+                                    Text(service.t("7 天（持续挂机）", "7 days (Unattended)")).tag(Int64(604800))
                                     if ![Int64(14400), 28800, 43200, 86400, 259200, 604800].contains(service.config.preauthTTLSeconds) {
-                                        Text("自定义（\(formatShortDuration(service.config.preauthTTLSeconds))）")
+                                        Text(service.t("自定义（\(formatShortDuration(service.config.preauthTTLSeconds))）", "Custom (\(formatShortDuration(service.config.preauthTTLSeconds)))"))
                                             .tag(service.config.preauthTTLSeconds)
                                     }
                                 }
                                 .labelsHidden()
                                 .pickerStyle(.menu)
-                                .frame(width: 168)
+                                .frame(width: service.isEnglish ? 216 : 184)
                             }
 
                             insetDivider
 
                             settingsRow(
-                                title: "锁屏后仍允许后台脚本读取",
-                                subtitle: "离开电脑让 AI 或脚本继续运行时开启；到点会自动清空，关闭后锁屏立即清空",
-                                hint: "开启后，Mac 锁屏期间这批提前授权依然有效（适合挂机跑长任务），到点会自动销毁；但平时零散查出来的临时单条缓存，锁屏时依然会立刻清空。\n\n关闭后，锁屏会连同这批提前授权一起立刻清空。"
+                                title: service.t("锁屏后仍允许后台脚本读取", "Keep Active While Screen Locked"),
+                                subtitle: service.t("离开电脑让 AI 或脚本继续运行时开启；到点会自动清空，关闭后锁屏立即清空", "Allow unattended scripts or AI agents to keep running when locked; auto-shreds on expiry"),
+                                hint: service.t(
+                                    "开启后，Mac 锁屏期间这批提前授权依然有效（适合挂机跑长任务），到点会自动销毁；但平时零散查出来的临时单条缓存，锁屏时依然会立刻清空。\n\n关闭后，锁屏会连同这批提前授权一起立刻清空。",
+                                    "When enabled, the pre-authorized batch survives screen lock until its TTL expires (great for unattended runs), while ad-hoc single-item cache still clears immediately on lock.\n\nWhen disabled, locking your Mac shreds everything immediately."
+                                )
                             ) {
                                 Toggle("", isOn: Binding(
                                     get: { service.config.preauthKeepOnLock },
@@ -1238,26 +1287,26 @@ struct DashboardView: View {
                             insetDivider
 
                             FullRowDisclosure(
-                                title: "仅授权指定保险库或标签（可选）",
+                                title: service.t("仅授权指定保险库或标签（可选）", "Filter by Vault or Tags (Optional)"),
                                 titleFont: .system(size: 12.5, weight: .regular),
                                 titleColor: .secondary,
                                 isExpanded: $showScopeFilters
                             ) {
                                 HStack(spacing: 12) {
                                     VStack(alignment: .leading, spacing: 4) {
-                                        Text("保险库名称")
+                                        Text(service.t("保险库名称", "Vault Name"))
                                             .font(.system(size: 11.5))
                                             .foregroundStyle(.secondary)
-                                        TextField("留空表示全部保险库", text: $preauthVaultFilter)
+                                        TextField(service.t("留空表示全部保险库", "Leave blank for all vaults"), text: $preauthVaultFilter)
                                             .textFieldStyle(.roundedBorder)
                                             .controlSize(.large)
                                             .font(.system(size: 13))
                                     }
                                     VStack(alignment: .leading, spacing: 4) {
-                                        Text("标签（英文逗号分隔）")
+                                        Text(service.t("标签（英文逗号分隔）", "Tags (comma-separated)"))
                                             .font(.system(size: 11.5))
                                             .foregroundStyle(.secondary)
-                                        TextField("例如 dev,ops", text: $preauthTagsFilter)
+                                        TextField(service.t("例如 dev,ops", "e.g. dev,ops"), text: $preauthTagsFilter)
                                             .textFieldStyle(.roundedBorder)
                                             .controlSize(.large)
                                             .font(.system(size: 13))
@@ -1270,7 +1319,10 @@ struct DashboardView: View {
                         }
                     }
 
-                    Text("所有密码均在内存中加密保存，绝不写入硬盘；银行卡、证件和动态验证码不会缓存，始终需要你亲自按指纹。")
+                    Text(service.t(
+                        "所有密码均在内存中加密保存，绝不写入硬盘；银行卡、证件和动态验证码不会缓存，始终需要你亲自按指纹。",
+                        "All secrets stay AES-256-GCM encrypted in RAM only and never touch disk. Cards, IDs, and live OTP codes are never cached."
+                    ))
                         .font(.system(size: 11.5))
                         .foregroundStyle(.tertiary)
                         .padding(.horizontal, 4)
@@ -1308,11 +1360,13 @@ struct DashboardView: View {
         return VStack(alignment: .leading, spacing: 12) {
             if service.totalCachedCount > 0 {
                 HStack(spacing: 12) {
-                    TahoeSearchField(placeholder: "搜索条目标题、保险库或类型", text: $cacheSearch)
+                    TahoeSearchField(placeholder: service.t("搜索条目标题、保险库或类型", "Search title, vault, or category"), text: $cacheSearch)
                         .frame(width: 256)
                     Spacer()
                     if let snap, snap.active {
-                        Text("提前授权剩余 \(formatShortDuration(snap.remainingSeconds)) · 占用 \(formatBytes(Int(service.status?.totalBytes ?? 0)))")
+                        let rem = formatShortDuration(snap.remainingSeconds)
+                        let bytes = formatBytes(Int(service.status?.totalBytes ?? 0))
+                        Text(service.t("提前授权剩余 \(rem) · 占用 \(bytes)", "Pre-Auth \(rem) left · \(bytes) RAM"))
                             .font(.system(size: 11.5))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
@@ -1327,10 +1381,10 @@ struct DashboardView: View {
                         Image(systemName: "lock.shield")
                             .font(.system(size: 28, weight: .light))
                             .foregroundStyle(.tertiary)
-                        Text("当前没有缓存密码")
+                        Text(service.t("当前没有缓存密码", "No Cached Secrets"))
                             .font(.system(size: 14, weight: .medium))
                             .foregroundStyle(.secondary)
-                        Text("点下方按钮按 1 次指纹载入常用密码，或平时调用 op 时自动缓存")
+                        Text(service.t("点下方按钮按 1 次指纹载入常用密码，或平时调用 op 时自动缓存", "Click below to pre-authorize with Touch ID, or call op to cache items on demand"))
                             .font(.system(size: 12))
                             .foregroundStyle(.tertiary)
                             .multilineTextAlignment(.center)
@@ -1338,7 +1392,7 @@ struct DashboardView: View {
                     Button {
                         Task { await service.runPreauthWithSavedDefaults() }
                     } label: {
-                        Label(service.isPreauthRunning ? "授权中…" : "一键提前授权", systemImage: "touchid")
+                        Label(service.isPreauthRunning ? service.t("授权中…", "Authorizing…") : service.t("一键提前授权", "Pre-Authorize"), systemImage: "touchid")
                             .font(.system(size: 13, weight: .semibold))
                             .padding(.horizontal, 6)
                     }
@@ -1351,15 +1405,15 @@ struct DashboardView: View {
             } else if filteredOnDemand.isEmpty && filteredSnap.isEmpty {
                 emptyStateView(
                     icon: "magnifyingglass",
-                    title: "无匹配条目",
-                    subtitle: "没有找到包含「\(cacheSearch)」的条目"
+                    title: service.t("无匹配条目", "No Matching Items"),
+                    subtitle: service.t("没有找到包含「\(cacheSearch)」的条目", "No items matching \"\(cacheSearch)\"")
                 )
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         if !filteredOnDemand.isEmpty {
                             VStack(alignment: .leading, spacing: 7) {
-                                sectionHeader("单条读取缓存（\(filteredOnDemand.count)）")
+                                sectionHeader(service.t("单条读取缓存（\(filteredOnDemand.count)）", "On-Demand Cache (\(filteredOnDemand.count))"))
 
                                 translucentGlassList {
                                     LazyVStack(spacing: 0) {
@@ -1377,15 +1431,15 @@ struct DashboardView: View {
                         if let snap, snap.active {
                             VStack(alignment: .leading, spacing: 7) {
                                 HStack(spacing: 8) {
-                                    sectionHeader("提前授权缓存（\(filteredSnap.count) / \(snap.itemCount)）")
+                                    sectionHeader(service.t("提前授权缓存（\(filteredSnap.count) / \(snap.itemCount)）", "Pre-Authorized Index (\(filteredSnap.count) / \(snap.itemCount))"))
                                     if snap.keepOnLock {
-                                        quietTag("锁屏后继续生效")
+                                        quietTag(service.t("锁屏后继续生效", "Kept on lock"))
                                     }
                                 }
 
                                 translucentGlassList {
                                     if filteredSnap.isEmpty {
-                                        Text("没有找到包含「\(cacheSearch)」的条目")
+                                        Text(service.t("没有找到包含「\(cacheSearch)」的条目", "No items matching \"\(cacheSearch)\""))
                                             .font(.system(size: 12.5))
                                             .foregroundStyle(.secondary)
                                             .frame(maxWidth: .infinity)
@@ -1456,7 +1510,7 @@ struct DashboardView: View {
                 Button {
                     Task { await service.deleteEntry(id: item.id) }
                 } label: {
-                    Text("移出").padding(.horizontal, 6)
+                    Text(service.t("移出", "Remove")).padding(.horizontal, 6)
                 }
                 .modifier(TahoeRegularButtonModifier())
                 .controlSize(.regular)
@@ -1506,11 +1560,11 @@ struct DashboardView: View {
                 Button {
                     Task { await service.deleteSnapshotItem(id: item.id, title: item.title) }
                 } label: {
-                    Text("移出").padding(.horizontal, 6)
+                    Text(service.t("移出", "Remove")).padding(.horizontal, 6)
                 }
                 .modifier(TahoeRegularButtonModifier())
                 .controlSize(.regular)
-                .help("移出后，下次访问该条目将重新触发指纹验证")
+                .help(service.t("移出后，下次访问该条目将重新触发指纹验证", "Next read of this item will require Touch ID again"))
                 .disabled(service.isBusy)
             }
             .padding(.horizontal, 14)
@@ -1536,7 +1590,7 @@ struct DashboardView: View {
                             .font(.system(size: 15.5, weight: .semibold))
                             .lineLimit(1)
                             .truncationMode(.middle)
-                        Text("按需缓存条目 · 仅存内存，不落盘")
+                        Text(service.t("按需缓存条目 · 仅存内存，不落盘", "On-Demand Cached Entry · RAM only, never written to disk"))
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                     }
@@ -1544,23 +1598,32 @@ struct DashboardView: View {
                 }
 
                 VStack(spacing: 0) {
-                    sheetKeyValueRow(label: "缓存命令", value: entry.summary, monospaced: true)
+                    sheetKeyValueRow(label: service.t("缓存命令", "Command"), value: entry.summary, monospaced: true)
                     if !entry.targetHint.isEmpty {
                         insetDivider
-                        sheetKeyValueRow(label: "目标对象", value: entry.targetHint)
+                        sheetKeyValueRow(label: service.t("目标对象", "Target"), value: entry.targetHint)
                     }
                     if !entry.createdAt.isEmpty {
                         insetDivider
-                        sheetKeyValueRow(label: "缓存时间", value: fullTimestamp(entry.createdAt), monospaced: true)
+                        sheetKeyValueRow(label: service.t("缓存时间", "Cached At"), value: fullTimestamp(entry.createdAt), monospaced: true)
                     }
                     if !entry.expiresAt.isEmpty {
                         insetDivider
-                        sheetKeyValueRow(label: "过期时间", value: "\(fullTimestamp(entry.expiresAt))（剩余 \(formatDuration(entry.remainingSeconds))）", monospaced: true)
+                        let rem = formatDuration(entry.remainingSeconds)
+                        sheetKeyValueRow(
+                            label: service.t("过期时间", "Expires"),
+                            value: service.t("\(fullTimestamp(entry.expiresAt))（剩余 \(rem)）", "\(fullTimestamp(entry.expiresAt)) (\(rem) left)"),
+                            monospaced: true
+                        )
                     }
                     insetDivider
-                    sheetKeyValueRow(label: "内存占用", value: "\(formatBytes(entry.sizeBytes)) · AES-256-GCM 加密", monospaced: true)
+                    sheetKeyValueRow(
+                        label: service.t("内存占用", "Memory"),
+                        value: service.t("\(formatBytes(entry.sizeBytes)) · AES-256-GCM 加密", "\(formatBytes(entry.sizeBytes)) · AES-256-GCM encrypted"),
+                        monospaced: true
+                    )
                     insetDivider
-                    sheetKeyValueRow(label: "缓存编号", value: entry.id, monospaced: true)
+                    sheetKeyValueRow(label: service.t("缓存编号", "Entry ID"), value: entry.id, monospaced: true)
                 }
                 .background(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -1576,7 +1639,7 @@ struct DashboardView: View {
                         inspectedCacheItem = nil
                         Task { await service.deleteEntry(id: entry.id) }
                     } label: {
-                        Text("移出缓存")
+                        Text(service.t("移出缓存", "Remove"))
                             .font(.system(size: 13, weight: .medium))
                             .padding(.horizontal, 4)
                     }
@@ -1588,7 +1651,7 @@ struct DashboardView: View {
                     Button {
                         inspectedCacheItem = nil
                     } label: {
-                        Text("关闭")
+                        Text(service.t("关闭", "Close"))
                             .font(.system(size: 13, weight: .semibold))
                             .padding(.horizontal, 8)
                     }
@@ -1619,25 +1682,25 @@ struct DashboardView: View {
                 }
 
                 VStack(spacing: 0) {
-                    sheetKeyValueRow(label: "条目名称", value: snapItem.title)
+                    sheetKeyValueRow(label: service.t("条目名称", "Title"), value: snapItem.title)
                     insetDivider
-                    sheetKeyValueRow(label: "条目类型", value: "\(friendlyCategoryName(snapItem.category))（\(snapItem.category)）")
+                    sheetKeyValueRow(label: service.t("条目类型", "Category"), value: service.t("\(friendlyCategoryName(snapItem.category))（\(snapItem.category)）", "\(friendlyCategoryName(snapItem.category)) (\(snapItem.category))"))
                     if !snapItem.vaultName.isEmpty {
                         insetDivider
-                        sheetKeyValueRow(label: "所属保险库", value: snapItem.vaultName)
+                        sheetKeyValueRow(label: service.t("所属保险库", "Vault"), value: snapItem.vaultName)
                     }
                     if !snapItem.tags.isEmpty {
                         insetDivider
-                        sheetKeyValueRow(label: "标签", value: snapItem.tags.joined(separator: "、"))
+                        sheetKeyValueRow(label: service.t("标签", "Tags"), value: snapItem.tags.joined(separator: service.isEnglish ? ", " : "、"))
                     }
                     insetDivider
-                    sheetKeyValueRow(label: "条目 ID", value: snapItem.id, monospaced: true)
+                    sheetKeyValueRow(label: service.t("条目 ID", "Item ID"), value: snapItem.id, monospaced: true)
                     insetDivider
                     sheetKeyValueRow(
-                        label: "存储方式",
+                        label: service.t("存储方式", "Storage"),
                         value: snapItem.category.uppercased() == "SSH_KEY"
-                            ? "AES-256-GCM 内存加密（同时支持本地 SSH Agent 免弹窗签名）"
-                            : "AES-256-GCM 纯内存加密缓存，不落盘，到期自动销毁"
+                            ? service.t("AES-256-GCM 内存加密（同时支持本地 SSH Agent 免弹窗签名）", "AES-256-GCM encrypted in RAM (also serves local SSH Agent signing without prompts)")
+                            : service.t("AES-256-GCM 纯内存加密缓存，不落盘，到期自动销毁", "AES-256-GCM encrypted in RAM only; never hits disk and auto-shreds on expiry")
                     )
                 }
                 .background(
@@ -1653,9 +1716,9 @@ struct DashboardView: View {
                     let vaultPart = snapItem.vaultName.isEmpty ? "Personal" : snapItem.vaultName
                     let refPrefix = "op://\(vaultPart)/\(snapItem.title)/"
                     Button {
-                        copyToPasteboard(refPrefix, feedback: "已复制 op:// 引用前缀")
+                        copyToPasteboard(refPrefix, feedback: service.t("已复制 op:// 引用前缀", "Copied op:// reference prefix"))
                     } label: {
-                        Label("复制引用前缀", systemImage: "doc.on.doc")
+                        Label(service.t("复制引用前缀", "Copy op:// Prefix"), systemImage: "doc.on.doc")
                             .font(.system(size: 13, weight: .medium))
                     }
                     .modifier(TahoeRegularButtonModifier())
@@ -1665,7 +1728,7 @@ struct DashboardView: View {
                         inspectedCacheItem = nil
                         Task { await service.deleteSnapshotItem(id: snapItem.id, title: snapItem.title) }
                     } label: {
-                        Text("移出缓存")
+                        Text(service.t("移出缓存", "Remove"))
                             .font(.system(size: 13, weight: .medium))
                             .padding(.horizontal, 4)
                     }
@@ -1677,7 +1740,7 @@ struct DashboardView: View {
                     Button {
                         inspectedCacheItem = nil
                     } label: {
-                        Text("关闭")
+                        Text(service.t("关闭", "Close"))
                             .font(.system(size: 13, weight: .semibold))
                             .padding(.horizontal, 8)
                     }
@@ -1696,7 +1759,7 @@ struct DashboardView: View {
             Text(label)
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
-                .frame(width: 72, alignment: .leading)
+                .frame(width: service.isEnglish ? 104 : 72, alignment: .leading)
             Text(value)
                 .font(monospaced ? .system(size: 12, design: .monospaced) : .system(size: 12.5))
                 .foregroundStyle(.primary)
@@ -1714,14 +1777,17 @@ struct DashboardView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 VStack(alignment: .leading, spacing: 7) {
-                    sectionHeader("通用")
+                    sectionHeader(service.t("通用", "General"))
 
                     translucentGlassList {
                         VStack(spacing: 0) {
                             settingsRow(
-                                title: "开启密码缓存",
-                                subtitle: "关闭后会立即清空已缓存密码，之后每次调用都需要重新验证指纹",
-                                hint: "全局总开关。\n• 开启：优先从纯内存加密缓存返回密码，避免反复弹 Touch ID。\n• 关闭：立即擦除内存中全部缓存并轮换密钥，所有 op 命令直接透传官方 1Password。"
+                                title: service.t("开启密码缓存", "Enable Secret Cache"),
+                                subtitle: service.t("关闭后会立即清空已缓存密码，之后每次调用都需要重新验证指纹", "Disabling immediately shreds all cached secrets; every op call will prompt for Touch ID"),
+                                hint: service.t(
+                                    "全局总开关。\n• 开启：优先从纯内存加密缓存返回密码，避免反复弹 Touch ID。\n• 关闭：立即擦除内存中全部缓存并轮换密钥，所有 op 命令直接透传官方 1Password。",
+                                    "Master switch.\n• On: serves matching op reads from encrypted RAM to avoid repeated Touch ID prompts.\n• Off: immediately shreds all RAM secrets and rotates keys; all op calls pass through directly."
+                                )
                             ) {
                                 Toggle("", isOn: Binding(
                                     get: { service.config.enabled },
@@ -1729,7 +1795,9 @@ struct DashboardView: View {
                                         Task {
                                             await service.updateConfig(
                                                 enabled: newVal,
-                                                notice: newVal ? "已开启密码缓存" : "已暂停缓存并清空内存"
+                                                notice: newVal
+                                                    ? service.t("已开启密码缓存", "Secret cache enabled")
+                                                    : service.t("已暂停缓存并清空内存", "Cache paused & RAM cleared")
                                             )
                                         }
                                     }
@@ -1741,9 +1809,9 @@ struct DashboardView: View {
                             insetDivider
 
                             settingsRow(
-                                title: "外观主题",
-                                subtitle: "切换浅色、深色或自动跟随 macOS 系统外观",
-                                hint: "主窗口、菜单栏小窗与详情弹窗会同步生效，选择保存在本机偏好设置中。"
+                                title: service.t("外观主题", "Appearance"),
+                                subtitle: service.t("切换浅色、深色或自动跟随 macOS 系统外观", "Choose Light, Dark, or follow your macOS system appearance"),
+                                hint: service.t("主窗口、菜单栏小窗与详情弹窗会同步生效，选择保存在本机偏好设置中。", "Applies immediately to Dashboard, Menu Bar popover, and sheets.")
                             ) {
                                 TahoeSegmentedControl(
                                     selection: Binding(
@@ -1753,9 +1821,9 @@ struct DashboardView: View {
                                         }
                                     ),
                                     options: [
-                                        (AppAppearanceMode.system, "跟随系统"),
-                                        (AppAppearanceMode.light, "浅色"),
-                                        (AppAppearanceMode.dark, "深色"),
+                                        (AppAppearanceMode.system, service.t("跟随系统", "Auto")),
+                                        (AppAppearanceMode.light, service.t("浅色", "Light")),
+                                        (AppAppearanceMode.dark, service.t("深色", "Dark")),
                                     ]
                                 )
                                 .frame(width: 240)
@@ -1764,9 +1832,32 @@ struct DashboardView: View {
                             insetDivider
 
                             settingsRow(
-                                title: "开机自动启动",
-                                subtitle: "登录 macOS 时自动在菜单栏静默运行",
-                                hint: "开启后，每次开机登录 macOS 时会自动在顶部菜单栏静默驻留（不会弹出主窗口），确保锁屏自动清空和 SSH 代理随时就绪。"
+                                title: service.t("界面语言", "Language"),
+                                subtitle: service.t("跟随系统语言，或手动切换中文 / English", "Follow macOS system language, or switch between Chinese and English"),
+                                hint: service.t("立即作用于主窗口、菜单栏小窗、详情弹窗与通知提醒，无需重启应用。", "Applies instantly across Dashboard, Menu Bar popover, sheets, and notifications without restarting.")
+                            ) {
+                                TahoeSegmentedControl(
+                                    selection: Binding(
+                                        get: { service.languageMode },
+                                        set: { mode in
+                                            service.setLanguageMode(mode)
+                                        }
+                                    ),
+                                    options: [
+                                        (AppLanguageMode.system, service.t("跟随系统", "Auto")),
+                                        (AppLanguageMode.zhHans, "中文"),
+                                        (AppLanguageMode.en, "English"),
+                                    ]
+                                )
+                                .frame(width: 240)
+                            }
+
+                            insetDivider
+
+                            settingsRow(
+                                title: service.t("开机自动启动", "Launch at Login"),
+                                subtitle: service.t("登录 macOS 时自动在菜单栏静默运行", "Start quietly in the menu bar when you log in to macOS"),
+                                hint: service.t("开启后，每次开机登录 macOS 时会自动在顶部菜单栏静默驻留（不会弹出主窗口），确保锁屏自动清空和 SSH 代理随时就绪。", "Starts in menu-bar-only mode on login so screen-lock auto-clear and SSH Agent are always ready.")
                             ) {
                                 Toggle("", isOn: Binding(
                                     get: { service.launchAtLogin },
@@ -1779,29 +1870,32 @@ struct DashboardView: View {
                             insetDivider
 
                             settingsRow(
-                                title: "后台缓存服务",
+                                title: service.t("后台缓存服务", "Background Service"),
                                 subtitle: service.status?.running == true
-                                    ? "运行中 · v\(service.status?.daemonVersion ?? "")"
-                                    : "待机中（调用 op 时自动启动）",
-                                hint: "管理纯内存 AES-256-GCM 加密守护进程。\n• 重启：重新加载配置并清空旧内存缓存。\n• 停止：立刻销毁内存中的全部密钥，并自动恢复 1Password 默认 SSH 配置。"
+                                    ? service.t("运行中 · v\(service.status?.daemonVersion ?? "")", "Running · v\(service.status?.daemonVersion ?? "")")
+                                    : service.t("待机中（调用 op 时自动启动）", "Standby (starts automatically on op)"),
+                                hint: service.t(
+                                    "管理纯内存 AES-256-GCM 加密守护进程。\n• 重启：重新加载配置并清空旧内存缓存。\n• 停止：立刻销毁内存中的全部密钥，并自动恢复 1Password 默认 SSH 配置。",
+                                    "Manages the in-memory AES-256-GCM cache daemon.\n• Restart: reloads config and shreds existing RAM cache.\n• Stop: immediately shreds all keys and restores default 1Password SSH config."
+                                )
                             ) {
                                 HStack(spacing: 8) {
                                     if service.status?.running == true {
                                         Button { Task { await service.restartDaemon() } } label: {
-                                            Text("重启").padding(.horizontal, 6)
+                                            Text(service.t("重启", "Restart")).padding(.horizontal, 6)
                                         }
                                         .modifier(TahoeRegularButtonModifier())
                                         .controlSize(.regular)
                                         .disabled(service.isBusy)
                                         Button(role: .destructive) { Task { await service.stopDaemon() } } label: {
-                                            Text("停止").padding(.horizontal, 6)
+                                            Text(service.t("停止", "Stop")).padding(.horizontal, 6)
                                         }
                                         .modifier(TahoeRegularButtonModifier())
                                         .controlSize(.regular)
                                         .disabled(service.isBusy)
                                     } else {
                                         Button { Task { await service.startDaemon() } } label: {
-                                            Text("启动").padding(.horizontal, 6)
+                                            Text(service.t("启动", "Start")).padding(.horizontal, 6)
                                         }
                                         .modifier(TahoeProminentButtonModifier())
                                         .controlSize(.regular)
@@ -1814,21 +1908,32 @@ struct DashboardView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 7) {
-                    sectionHeader("缓存与安全")
+                    sectionHeader(service.t("缓存与安全", "Cache & Security"))
 
                     translucentGlassList {
                         VStack(spacing: 0) {
                             settingsRow(
-                                title: "临时单条保留时长",
-                                subtitle: "没点提前授权时，平时脚本临时查到某一条后顺手记住 \(formatShortDuration(service.config.ttlSeconds))",
-                                hint: "管「没点一键提前授权」（或查到不在提前授权范围内条目）时的按需缓存。\n\n例如脚本临时读了一条密码并按了 1 次指纹，接下来在设定时长内再次读取这一条不再弹窗。\n\n它和「提前授权有效时长」分开计算，互不覆盖。"
+                                title: service.t("临时单条保留时长", "On-Demand Entry TTL"),
+                                subtitle: service.t(
+                                    "没点提前授权时，平时脚本临时查到某一条后顺手记住 \(formatShortDuration(service.config.ttlSeconds))",
+                                    "Caches individual ad-hoc op reads for \(formatShortDuration(service.config.ttlSeconds)) when not pre-authorized"
+                                ),
+                                hint: service.t(
+                                    "管「没点一键提前授权」（或查到不在提前授权范围内条目）时的按需缓存。\n\n例如脚本临时读了一条密码并按了 1 次指纹，接下来在设定时长内再次读取这一条不再弹窗。\n\n它和「提前授权有效时长」分开计算，互不覆盖。",
+                                    "Applies to ad-hoc single-item op reads outside the pre-authorized batch.\n\nTracked independently from Pre-Auth Duration."
+                                )
                             ) {
                                 TahoeSegmentedControl(
                                     selection: Binding(
                                         get: { service.config.ttlSeconds },
                                         set: { secs in
                                             let label = Self.ttlPresetLabel(for: secs)
-                                            Task { await service.updateConfig(ttl: label, notice: "保留时长已设为 \(label)") }
+                                            Task {
+                                                await service.updateConfig(
+                                                    ttl: label,
+                                                    notice: service.t("保留时长已设为 \(label)", "On-demand TTL set to \(label)")
+                                                )
+                                            }
                                         }
                                     ),
                                     options: [
@@ -1845,9 +1950,12 @@ struct DashboardView: View {
                             insetDivider
 
                             settingsRow(
-                                title: "锁屏或休眠时自动清空密码",
-                                subtitle: "电脑锁屏时立即清除普通缓存；若「提前授权」开启了锁屏后继续生效，则按其倒计时清空",
-                                hint: "开启后，只要 Mac 锁屏、合盖休眠、进入屏保或切换用户，1 毫秒内就会擦除普通内存缓存和加密密钥。\n\n如果你在「提前授权」里开启了挂机保留，提前授权那批仍按其倒计时过期。"
+                                title: service.t("锁屏或休眠时自动清空密码", "Clear Cache on Lock or Sleep"),
+                                subtitle: service.t("电脑锁屏时立即清除普通缓存；若「提前授权」开启了锁屏后继续生效，则按其倒计时清空", "Instantly shreds on-demand cache on lock/sleep; Pre-Auth follows its own lock setting"),
+                                hint: service.t(
+                                    "开启后，只要 Mac 锁屏、合盖休眠、进入屏保或切换用户，1 毫秒内就会擦除普通内存缓存和加密密钥。\n\n如果你在「提前授权」里开启了挂机保留，提前授权那批仍按其倒计时过期。",
+                                    "Shreds ad-hoc RAM cache and rotates keys in <1ms on screen lock, sleep, screensaver, or fast user switch."
+                                )
                             ) {
                                 Toggle("", isOn: Binding(
                                     get: { service.config.clearOnScreenLock },
@@ -1855,7 +1963,9 @@ struct DashboardView: View {
                                         Task {
                                             await service.updateConfig(
                                                 clearOnLock: newVal,
-                                                notice: newVal ? "已开启锁屏自动清空" : "已关闭锁屏自动清空"
+                                                notice: newVal
+                                                    ? service.t("已开启锁屏自动清空", "Auto-clear on screen lock enabled")
+                                                    : service.t("已关闭锁屏自动清空", "Auto-clear on screen lock disabled")
                                             )
                                         }
                                     }
@@ -1867,9 +1977,12 @@ struct DashboardView: View {
                             insetDivider
 
                             settingsRow(
-                                title: "免弹窗代理 SSH / Git 密钥",
+                                title: service.t("免弹窗代理 SSH / Git 密钥", "Prompt-Free SSH / Git Agent"),
                                 subtitle: sshAgentRowSubtitle,
-                                hint: "开启后，在 ~/.ssh/config 原 1Password 配置上方加入一条动态条件：仅当本应用运行中时，ssh / git 才走本应用的内存缓存签名（复用提前授权里的 SSH 密钥免弹指纹）。\n\n应用未启动、退出或闪退时会自动回退到 1Password 默认代理；关闭此开关会彻底还原 ~/.ssh/config。"
+                                hint: service.t(
+                                    "开启后，在 ~/.ssh/config 原 1Password 配置上方加入一条动态条件：仅当本应用运行中时，ssh / git 才走本应用的内存缓存签名（复用提前授权里的 SSH 密钥免弹指纹）。\n\n应用未启动、退出或闪退时会自动回退到 1Password 默认代理；关闭此开关会彻底还原 ~/.ssh/config。",
+                                    "Adds a dynamic OpenSSH Match exec rule above your existing 1Password config so ssh/git uses cached SSH keys ONLY while this App & daemon are running.\n\nAutomatically falls back to 1Password's default SSH agent when stopped, and losslessly restores ~/.ssh/config when disabled."
+                                )
                             ) {
                                 Toggle("", isOn: Binding(
                                     get: { service.config.sshAgentEnabled },
@@ -1878,8 +1991,8 @@ struct DashboardView: View {
                                             await service.updateConfig(
                                                 sshAgentEnabled: newVal,
                                                 notice: newVal
-                                                    ? "已开启 SSH / Git 代理缓存（已自动接管 ~/.ssh/config）"
-                                                    : "已关闭 SSH 代理并恢复 1Password 默认配置"
+                                                    ? service.t("已开启 SSH / Git 代理缓存（已自动接管 ~/.ssh/config）", "SSH / Git Agent cache enabled (~/.ssh/config updated)")
+                                                    : service.t("已关闭 SSH 代理并恢复 1Password 默认配置", "SSH Agent cache disabled & ~/.ssh/config restored")
                                             )
                                         }
                                     }
@@ -1893,19 +2006,19 @@ struct DashboardView: View {
 
                 translucentGlassList {
                     FullRowDisclosure(
-                        title: "高级参数",
+                        title: service.t("高级参数", "Advanced Settings"),
                         isExpanded: $showAdvancedSettings
                     ) {
                         VStack(spacing: 0) {
                             insetDivider
 
                             settingsRow(
-                                title: "自定义保留时长",
-                                subtitle: "支持如 90m、6h 等自定义时长",
-                                hint: "为「临时单条保留时长」设置上方预设之外的自定义时间（如 45m、6h，最长 24h）。"
+                                title: service.t("自定义保留时长", "Custom On-Demand TTL"),
+                                subtitle: service.t("支持如 90m、6h 等自定义时长", "Supports custom durations like 90m or 6h"),
+                                hint: service.t("为「临时单条保留时长」设置上方预设之外的自定义时间（如 45m、6h，最长 24h）。", "Set a custom duration for on-demand single-item cache (e.g. 45m, 6h, up to 24h).")
                             ) {
                                 HStack(spacing: 8) {
-                                    TextField("如 6h / 90m", text: $customTTLInput)
+                                    TextField(service.t("如 6h / 90m", "e.g. 6h / 90m"), text: $customTTLInput)
                                         .textFieldStyle(.roundedBorder)
                                         .controlSize(.large)
                                         .font(.system(size: 13))
@@ -1913,7 +2026,7 @@ struct DashboardView: View {
                                         .disabled(service.isBusy)
                                         .onSubmit { applyCustomTTL() }
                                     Button { applyCustomTTL() } label: {
-                                        Text("应用").padding(.horizontal, 6)
+                                        Text(service.t("应用", "Apply")).padding(.horizontal, 6)
                                     }
                                     .modifier(TahoeRegularButtonModifier())
                                     .controlSize(.large)
@@ -1924,16 +2037,21 @@ struct DashboardView: View {
                             insetDivider
 
                             settingsRow(
-                                title: "条目列表缓存时长",
-                                subtitle: "列出条目或保险库（如 op item list）时的缓存时间",
-                                hint: "控制 op item list、op vault list 这类目录列举命令的缓存有效期，避免自动化脚本反复查列表时触发弹窗。"
+                                title: service.t("条目列表缓存时长", "List Command TTL"),
+                                subtitle: service.t("列出条目或保险库（如 op item list）时的缓存时间", "Cache duration for listing commands such as op item list and op vault list"),
+                                hint: service.t("控制 op item list、op vault list 这类目录列举命令的缓存有效期，避免自动化脚本反复查列表时触发弹窗。", "Controls cache lifetime for directory listing commands so automated loops don't repeatedly prompt.")
                             ) {
                                 TahoeSegmentedControl(
                                     selection: Binding(
                                         get: { service.config.listTTLSeconds },
                                         set: { secs in
                                             let label = Self.listTTLLabel(for: secs)
-                                            Task { await service.updateConfig(listTTL: label, notice: "列表缓存时长已设为 \(label)") }
+                                            Task {
+                                                await service.updateConfig(
+                                                    listTTL: label,
+                                                    notice: service.t("列表缓存时长已设为 \(label)", "List TTL set to \(label)")
+                                                )
+                                            }
                                         }
                                     ),
                                     options: [
@@ -1948,16 +2066,21 @@ struct DashboardView: View {
                             insetDivider
 
                             settingsRow(
-                                title: "多任务同时验证的等待上限",
-                                subtitle: "多个脚本同时读取同一条密码并触发指纹时，其余任务最多等待多久",
-                                hint: "当多个并发脚本同时查同一条未缓存密码时，系统只会弹 1 次指纹；其余任务会排队等待首个任务完成并直接复用结果，此项设置最长等待时间。"
+                                title: service.t("多任务同时验证的等待上限", "Concurrent Wait Timeout"),
+                                subtitle: service.t("多个脚本同时读取同一条密码并触发指纹时，其余任务最多等待多久", "Max time concurrent scripts wait for a single Touch ID leader before timing out"),
+                                hint: service.t("当多个并发脚本同时查同一条未缓存密码时，系统只会弹 1 次指纹；其余任务会排队等待首个任务完成并直接复用结果，此项设置最长等待时间。", "Deduplicates concurrent reads of the same uncached item into one Touch ID prompt while peers wait.")
                             ) {
                                 TahoeSegmentedControl(
                                     selection: Binding(
                                         get: { service.config.inflightTimeoutSeconds },
                                         set: { secs in
                                             let label = "\(secs)s"
-                                            Task { await service.updateConfig(inflight: label, notice: "并发等待上限已设为 \(label)") }
+                                            Task {
+                                                await service.updateConfig(
+                                                    inflight: label,
+                                                    notice: service.t("并发等待上限已设为 \(label)", "Concurrent timeout set to \(label)")
+                                                )
+                                            }
                                         }
                                     ),
                                     options: [
@@ -1972,15 +2095,20 @@ struct DashboardView: View {
                             insetDivider
 
                             settingsRow(
-                                title: "最多缓存条目数",
-                                subtitle: "超出数量上限后会自动淘汰最早的普通缓存",
-                                hint: "限制「临时单条缓存」最多保留多少条记录（达到上限后按 LRU 自动淘汰最早的一条）。不影响「一键提前授权」载入的整批条目数量。"
+                                title: service.t("最多缓存条目数", "Max On-Demand Entries"),
+                                subtitle: service.t("超出数量上限后会自动淘汰最早的普通缓存", "Oldest on-demand entries are evicted automatically via LRU when exceeded"),
+                                hint: service.t("限制「临时单条缓存」最多保留多少条记录（达到上限后按 LRU 自动淘汰最早的一条）。不影响「一键提前授权」载入的整批条目数量。", "Caps ad-hoc on-demand cache entries via LRU; does not limit Pre-Authorize batch size.")
                             ) {
                                 TahoeSegmentedControl(
                                     selection: Binding(
                                         get: { service.config.maxEntries },
                                         set: { n in
-                                            Task { await service.updateConfig(maxEntries: n, notice: "最大条数已设为 \(n)") }
+                                            Task {
+                                                await service.updateConfig(
+                                                    maxEntries: n,
+                                                    notice: service.t("最大条数已设为 \(n)", "Max entries set to \(n)")
+                                                )
+                                            }
                                         }
                                     ),
                                     options: [
@@ -2009,10 +2137,10 @@ struct DashboardView: View {
                                 }
                                 Spacer(minLength: 8)
                                 HStack(spacing: 8) {
-                                    Button("在 Finder 中显示") { service.revealConfigFile() }
+                                    Button(service.t("在 Finder 中显示", "Reveal in Finder")) { service.revealConfigFile() }
                                         .modifier(TahoeRegularButtonModifier())
                                         .controlSize(.regular)
-                                    Button("恢复默认") { Task { await service.resetConfig() } }
+                                    Button(service.t("恢复默认", "Reset Defaults")) { Task { await service.resetConfig() } }
                                         .modifier(TahoeRegularButtonModifier())
                                         .controlSize(.regular)
                                         .disabled(service.isBusy)
@@ -2040,45 +2168,57 @@ struct DashboardView: View {
                     LiveStatusDot(color: .green, size: 8)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 8) {
-                            Text("提前授权生效中")
+                        HStack(spacing: 6) {
+                            Text(service.t("提前授权生效中", "Pre-Auth Active"))
                                 .font(.system(size: 13.5, weight: .semibold))
-                            Text("\(snap.itemCount) 条")
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                            Text(service.t("\(snap.itemCount) 条", "\(snap.itemCount) items"))
                                 .font(.system(size: 12.5))
                                 .monospacedDigit()
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                             if snap.keepOnLock {
-                                quietTag("锁屏后继续生效")
+                                quietTag(service.t("锁屏后继续生效", "Kept on lock"))
                             }
                             if service.config.sshAgentEnabled && service.status?.sshAgentActive == true {
                                 let k = service.status?.sshAgentKeys ?? 0
-                                quietTag(k > 0 ? "SSH 免弹窗 · \(k) 把密钥" : "SSH 代理运行中")
+                                quietTag(k > 0
+                                    ? service.t("SSH 免弹窗 · \(k) 把密钥", "SSH · \(k) key\(k == 1 ? "" : "s")")
+                                    : service.t("SSH 代理运行中", "SSH Active"))
                             }
                         }
-                        Text("\(snap.scopeLabel) · 剩余 \(formatShortDuration(snap.remainingSeconds))，到期自动清空")
+                        let localizedScope = service.localizeDaemonText(snap.scopeLabel)
+                        let rem = formatShortDuration(snap.remainingSeconds)
+                        Text(service.t("\(localizedScope) · 剩余 \(rem)，到期自动清空", "\(localizedScope) · \(rem) left, auto-clears"))
                             .font(.system(size: 11.5))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
 
-                    Spacer()
+                    Spacer(minLength: 8)
 
                     HStack(spacing: 8) {
                         if showInspectButton {
-                            Button("查看已缓存") {
+                            Button(service.t("查看已缓存", "Inspect")) {
                                 withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
                                     selectedTab = .cache
                                 }
                             }
                             .modifier(TahoeRegularButtonModifier())
                             .controlSize(.regular)
+                            .fixedSize()
                         }
 
-                        Button("立即清空") {
+                        Button(service.t("立即清空", "Clear")) {
                             Task { await service.clearCache() }
                         }
                         .modifier(TahoeRegularButtonModifier())
                         .controlSize(.regular)
+                        .fixedSize()
                         .disabled(service.isBusy)
                     }
                 }
@@ -2106,7 +2246,7 @@ struct DashboardView: View {
                     Button {
                         Task { await service.cancelPreauth() }
                     } label: {
-                        Text("取消")
+                        Text(service.t("取消", "Cancel"))
                             .padding(.horizontal, 6)
                     }
                     .modifier(TahoeRegularButtonModifier())
@@ -2126,11 +2266,12 @@ struct DashboardView: View {
             Image(systemName: "clock")
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.orange)
-            Text("提前授权将在 \(formatShortDuration(snap.remainingSeconds)) 后自动清空")
+            let rem = formatShortDuration(snap.remainingSeconds)
+            Text(service.t("提前授权将在 \(rem) 后自动清空", "Pre-Auth will auto-shred in \(rem)"))
                 .font(.system(size: 12))
                 .monospacedDigit()
             Spacer()
-            Button("一键续期") {
+            Button(service.t("一键续期", "Renew")) {
                 Task {
                     await service.runPreauthWithSavedDefaults(
                         vault: snap.vaultFilter.isEmpty ? nil : snap.vaultFilter,
@@ -2152,11 +2293,14 @@ struct DashboardView: View {
             Image(systemName: "sparkles")
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(Color.accentColor)
-            Text("检测到 1Password 有 \(snap.newItemsDetected) 条未在提前授权中的新条目")
+            Text(service.t(
+                "检测到 1Password 有 \(snap.newItemsDetected) 条未在提前授权中的新条目",
+                "Detected \(snap.newItemsDetected) new 1Password item\(snap.newItemsDetected == 1 ? "" : "s") not in Pre-Auth"
+            ))
                 .font(.system(size: 12))
                 .monospacedDigit()
             Spacer()
-            Button("立即同步") {
+            Button(service.t("立即同步", "Sync Now")) {
                 Task {
                     await service.runPreauthWithSavedDefaults(
                         vault: snap.vaultFilter.isEmpty ? nil : snap.vaultFilter,
@@ -2174,7 +2318,7 @@ struct DashboardView: View {
     }
 
     private func floatingFeedbackToast(_ msg: String, isError: Bool) -> some View {
-        let isNeutralInfo = !isError && msg.contains("已取消")
+        let isNeutralInfo = !isError && (msg.contains("已取消") || msg.lowercased().contains("cancelled"))
         return HStack(spacing: 7) {
             Image(systemName: isError ? "exclamationmark.circle.fill" : (isNeutralInfo ? "info.circle.fill" : "checkmark.circle.fill"))
                 .font(.system(size: 13))
@@ -2198,10 +2342,13 @@ struct DashboardView: View {
             Image(systemName: "exclamationmark.triangle")
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.orange)
-            Text("检测到 1Password CLI 已更新：\(oldVer) → \(newVer)（新增命令将自动直接调用官方 op）")
+            Text(service.t(
+                "检测到 1Password CLI 已更新：\(oldVer) → \(newVer)（新增命令将自动直接调用官方 op）",
+                "1Password CLI updated: \(oldVer) → \(newVer) (new commands pass through automatically)"
+            ))
                 .font(.system(size: 12))
             Spacer()
-            Button("知道了") { Task { await service.acknowledgeOpVersion() } }
+            Button(service.t("知道了", "Got it")) { Task { await service.acknowledgeOpVersion() } }
                 .modifier(TahoeRegularButtonModifier())
                 .controlSize(.regular)
                 .disabled(service.isBusy)
@@ -2324,6 +2471,8 @@ struct DashboardView: View {
         Text(text)
             .font(.system(size: 10.5, weight: .medium))
             .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 7)
             .padding(.vertical, 2)
             .background(
@@ -2345,12 +2494,12 @@ struct DashboardView: View {
 
     private func outcomeMeta(_ outcome: String) -> (String, Color) {
         switch outcome {
-        case "hit": return ("免弹窗", Color.accentColor)
-        case "miss": return ("弹指纹", Color.orange)
-        case "preauth": return ("提前授权", Color.green)
-        case "keep": return ("锁屏保留", Color.secondary)
-        case "clear": return ("已清空", Color.secondary)
-        case "delete": return ("已移出", Color.secondary)
+        case "hit": return (service.t("免弹窗", "Cached"), Color.accentColor)
+        case "miss": return (service.t("弹指纹", "Touch ID"), Color.orange)
+        case "preauth": return (service.t("提前授权", "Pre-Auth"), Color.green)
+        case "keep": return (service.t("锁屏保留", "Kept"), Color.secondary)
+        case "clear": return (service.t("已清空", "Cleared"), Color.secondary)
+        case "delete": return (service.t("已移出", "Removed"), Color.secondary)
         default: return (outcome, Color.secondary)
         }
     }
@@ -2378,7 +2527,10 @@ struct DashboardView: View {
         let trimmed = customTTLInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !service.isBusy else { return }
         Task {
-            let ok = await service.updateConfig(ttl: trimmed, notice: "默认缓存时长已设为 \(trimmed)")
+            let ok = await service.updateConfig(
+                ttl: trimmed,
+                notice: service.t("默认缓存时长已设为 \(trimmed)", "Default on-demand TTL set to \(trimmed)")
+            )
             if ok && customTTLInput.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed {
                 customTTLInput = ""
             }
@@ -2406,63 +2558,73 @@ struct DashboardView: View {
     }
 
     private func preauthProgressTitle(_ prog: PreauthProgress) -> String {
+        let scope = service.localizeDaemonText(prog.scope)
         switch prog.phase {
         case "waiting_auth":
-            return "正在等待 1Password 指纹确认（\(prog.scope)）…"
+            return service.t("正在等待 1Password 指纹确认（\(scope)）…", "Waiting for 1Password Touch ID (\(scope))…")
         case "saving":
-            return "正在加密存入内存…"
+            return service.t("正在加密存入内存…", "Encrypting into RAM…")
         default:
             if prog.total > 0 {
-                return "正在载入加密缓存（\(prog.scope)）…"
+                return service.t("正在载入加密缓存（\(scope)）…", "Loading encrypted cache (\(scope))…")
             }
-            return "正在读取 1Password 条目清单（\(prog.scope)）…"
+            return service.t("正在读取 1Password 条目清单（\(scope)）…", "Listing 1Password items (\(scope))…")
         }
     }
 
     private func preauthScopeDescription(_ scope: String) -> String {
         switch scope {
         case "dev":
-            return "包含 API 凭据、数据库、服务器、SSH 密钥、密码与登录账号。"
+            return service.t(
+                "包含 API 凭据、数据库、服务器、SSH 密钥、密码与登录账号。",
+                "Includes API credentials, databases, servers, SSH keys, passwords, and logins."
+            )
         case "all":
-            return "包含工作开发全量、会员与奖励计划，仍排除银行卡、信用卡与个人证件。"
+            return service.t(
+                "包含工作开发全量、会员与奖励计划，仍排除银行卡、信用卡与个人证件。",
+                "Includes all work/dev items plus memberships & rewards; still excludes cards, banks, and IDs."
+            )
         default:
-            return "包含登录、API 凭据、数据库、服务器、SSH 密钥、密码、备忘录、软件许可、邮箱与路由。"
+            return service.t(
+                "包含登录、API 凭据、数据库、服务器、SSH 密钥、密码、备忘录、软件许可、邮箱与路由。",
+                "Includes logins, API credentials, databases, servers, SSH keys, passwords, notes, licenses, email & routers."
+            )
         }
     }
 
     private func friendlyCommandName(_ raw: String) -> String {
         switch raw {
-        case "op item get": return "读取条目"
-        case "op read": return "读取字段"
-        case "op item list": return "列出条目"
-        case "op vault list": return "列出保险库"
-        case "op vault get": return "查看保险库"
-        case "op account list": return "列出账号"
-        case "op account get": return "查看账号"
-        case "op user list": return "列出用户"
-        case "op user get": return "查看用户"
-        case "op group list": return "列出用户组"
-        case "op group get": return "查看用户组"
-        case "op whoami": return "当前账号"
-        case "ssh-agent sign": return "SSH / Git 签名"
-        default: return raw
+        case "op item get": return service.t("读取条目", "Get Item")
+        case "op read": return service.t("读取字段", "Read Field")
+        case "op item list": return service.t("列出条目", "List Items")
+        case "op vault list": return service.t("列出保险库", "List Vaults")
+        case "op vault get": return service.t("查看保险库", "Get Vault")
+        case "op account list": return service.t("列出账号", "List Accounts")
+        case "op account get": return service.t("查看账号", "Get Account")
+        case "op user list": return service.t("列出用户", "List Users")
+        case "op user get": return service.t("查看用户", "Get User")
+        case "op group list": return service.t("列出用户组", "List Groups")
+        case "op group get": return service.t("查看用户组", "Get Group")
+        case "op whoami": return service.t("当前账号", "Whoami")
+        case "ssh-agent sign": return service.t("SSH / Git 签名", "SSH / Git Sign")
+        default: return service.localizeDaemonText(raw)
         }
     }
 
     private func friendlyCategoryName(_ raw: String) -> String {
         switch raw.uppercased().replacingOccurrences(of: " ", with: "_") {
-        case "LOGIN": return "登录"
-        case "API_CREDENTIAL": return "API 凭据"
-        case "DATABASE": return "数据库"
-        case "SERVER": return "服务器"
-        case "SSH_KEY": return "SSH 密钥"
-        case "PASSWORD": return "密码"
-        case "SECURE_NOTE": return "备忘录"
-        case "SOFTWARE_LICENSE": return "软件许可"
-        case "EMAIL_ACCOUNT": return "邮箱"
-        case "WIRELESS_ROUTER": return "路由"
-        case "MEMBERSHIP": return "会员"
-        case "REWARD_PROGRAM": return "奖励计划"
+        case "LOGIN": return service.t("登录", "Login")
+        case "API_CREDENTIAL": return service.t("API 凭据", "API Credential")
+        case "DATABASE": return service.t("数据库", "Database")
+        case "SERVER": return service.t("服务器", "Server")
+        case "SSH_KEY": return service.t("SSH 密钥", "SSH Key")
+        case "PASSWORD": return service.t("密码", "Password")
+        case "SECURE_NOTE": return service.t("备忘录", "Secure Note")
+        case "SOFTWARE_LICENSE": return service.t("软件许可", "Software License")
+        case "EMAIL_ACCOUNT": return service.t("邮箱", "Email")
+        case "WIRELESS_ROUTER": return service.t("路由", "Router")
+        case "MEMBERSHIP": return service.t("会员", "Membership")
+        case "REWARD_PROGRAM": return service.t("奖励计划", "Reward Program")
         default: return raw
         }
     }
@@ -2489,13 +2651,25 @@ struct DashboardView: View {
             if service.status?.sshAgentActive == true {
                 let n = service.status?.sshAgentKeys ?? 0
                 if n > 0 {
-                    return "代理运行中 · 已缓存 \(n) 把 SSH 密钥（仅本应用运行时生效，退出或崩溃自动走 1Password 默认代理；关闭开关即彻底还原 ~/.ssh/config）"
+                    return service.t(
+                        "代理运行中 · 已缓存 \(n) 把 SSH 密钥（仅本应用运行时生效，退出或崩溃自动走 1Password 默认代理；关闭开关即彻底还原 ~/.ssh/config）",
+                        "Agent active · \(n) SSH key\(n == 1 ? "" : "s") cached (active only while App runs; auto-falls back to 1Password on exit)"
+                    )
                 }
-                return "代理运行中（点「一键提前授权」后生效）；未运行本应用时自动走 1Password，关闭开关彻底还原 ~/.ssh/config"
+                return service.t(
+                    "代理运行中（点「一键提前授权」后生效）；未运行本应用时自动走 1Password，关闭开关彻底还原 ~/.ssh/config",
+                    "Agent ready (run Pre-Authorize to load SSH keys); falls back to 1Password when stopped"
+                )
             }
-            return "等待后台服务启动；未运行本应用时自动走 1Password 默认代理"
+            return service.t(
+                "等待后台服务启动；未运行本应用时自动走 1Password 默认代理",
+                "Waiting for daemon; falls back to 1Password default SSH agent when stopped"
+            )
         }
-        return "仅在本应用运行时自动接管 ssh / git 免弹指纹（原 1Password 配置不动，退出/崩溃自动回退）；关闭开关彻底还原 ~/.ssh/config"
+        return service.t(
+            "仅在本应用运行时自动接管 ssh / git 免弹指纹（原 1Password 配置不动，退出/崩溃自动回退）；关闭开关彻底还原 ~/.ssh/config",
+            "Dynamically routes ssh / git through cached keys only while this App runs; restores ~/.ssh/config cleanly when off"
+        )
     }
 
     private var lockPolicyIsProtected: Bool {
@@ -2507,16 +2681,19 @@ struct DashboardView: View {
 
     private var lockPolicyShortValue: String {
         if let snap = service.status?.snapshot, snap.active, snap.keepOnLock {
-            return "锁屏保留"
+            return service.t("锁屏保留", "Kept")
         }
-        return service.config.clearOnScreenLock ? "锁屏清空" : "手动清空"
+        return service.config.clearOnScreenLock ? service.t("锁屏清空", "Auto-Clear") : service.t("手动清空", "Manual")
     }
 
     private var lockPolicySubtitle: String {
         if let snap = service.status?.snapshot, snap.active, snap.keepOnLock {
-            return "允许后台读取 · \(formatShortDuration(snap.remainingSeconds)) 后清空"
+            let rem = formatShortDuration(snap.remainingSeconds)
+            return service.t("允许后台读取 · \(rem) 后清空", "Background active · \(rem) left")
         }
-        return service.config.clearOnScreenLock ? "锁屏或休眠立即清除" : "仅到期或手动清空"
+        return service.config.clearOnScreenLock
+            ? service.t("锁屏或休眠立即清除", "Shreds immediately on lock/sleep")
+            : service.t("仅到期或手动清空", "Clears on expiry or manually")
     }
 
     private var statusColor: Color {
@@ -2526,10 +2703,10 @@ struct DashboardView: View {
     }
 
     private var statusShortText: String {
-        if !service.config.enabled { return "已暂停" }
-        if service.status?.snapshot?.active == true { return "提前授权中" }
-        if service.status?.running == true { return "运行中" }
-        return "待机"
+        if !service.config.enabled { return service.t("已暂停", "Paused") }
+        if service.status?.snapshot?.active == true { return service.t("提前授权中", "Pre-Auth") }
+        if service.status?.running == true { return service.t("运行中", "Running") }
+        return service.t("待机", "Standby")
     }
 
     private var todayHitRateHasData: Bool {
@@ -2583,11 +2760,11 @@ struct DashboardView: View {
 
     private func outcomeDetailDescription(_ outcome: String) -> String {
         switch outcome {
-        case "hit": return "已直接从加密内存返回，未触发 1Password 指纹弹窗"
-        case "miss": return "缓存未命中，已回源官方 1Password 并触发验证"
-        case "preauth": return "已通过一次指纹验证批量载入加密内存缓存"
-        case "clear": return "已清空内存缓存并轮换加密密钥"
-        case "delete": return "已从内存缓存中移出该条目"
+        case "hit": return service.t("已直接从加密内存返回，未触发 1Password 指纹弹窗", "Served directly from encrypted RAM without triggering Touch ID")
+        case "miss": return service.t("缓存未命中，已回源官方 1Password 并触发验证", "Cache miss — fetched from official 1Password with authentication")
+        case "preauth": return service.t("已通过一次指纹验证批量载入加密内存缓存", "Batch-loaded into encrypted RAM with a single Touch ID prompt")
+        case "clear": return service.t("已清空内存缓存并轮换加密密钥", "Shredded RAM cache and rotated ephemeral encryption key")
+        case "delete": return service.t("已从内存缓存中移出该条目", "Removed this entry from encrypted RAM cache")
         default: return outcome
         }
     }
@@ -2612,31 +2789,11 @@ struct DashboardView: View {
     }
 
     private func formatDuration(_ secs: Int64) -> String {
-        if secs < 60 { return "\(secs)s" }
-        if secs >= 86400 {
-            let days = secs / 86400
-            let remHrs = (secs % 86400) / 3600
-            return remHrs == 0 ? "\(days) 天" : "\(days) 天 \(remHrs)h"
-        }
-        let mins = secs / 60
-        if mins < 60 { return "\(mins)m" }
-        let hrs = mins / 60
-        let remMins = mins % 60
-        return remMins == 0 ? "\(hrs)h" : "\(hrs)h\(remMins)m"
+        L10n.formatDuration(secs, en: service.isEnglish)
     }
 
     private func formatShortDuration(_ secs: Int64) -> String {
-        if secs < 60 { return "\(secs)s" }
-        if secs >= 86400 {
-            let d = secs / 86400
-            let remH = (secs % 86400) / 3600
-            return remH == 0 ? "\(d) 天" : "\(d)天\(remH)h"
-        }
-        if secs % 3600 == 0 { return "\(secs / 3600)h" }
-        if secs < 3600 { return "\(secs / 60)m" }
-        let h = secs / 3600
-        let m = (secs % 3600) / 60
-        return m == 0 ? "\(h)h" : "\(h)h\(m)m"
+        L10n.formatShortDuration(secs, en: service.isEnglish)
     }
 
     private func formatBytes(_ bytes: Int) -> String {

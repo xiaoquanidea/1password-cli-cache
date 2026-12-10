@@ -458,8 +458,24 @@ final class CacheService: ObservableObject {
     @Published var feedbackIsError: Bool = false
     @Published var launchAtLogin: Bool = false
     @Published var appearanceMode: AppAppearanceMode = .system
+    @Published var languageMode: AppLanguageMode = .system
+    var skipAutoRefresh: Bool = false
 
     private static let appearanceDefaultsKey = "appAppearanceMode"
+    private static let languageDefaultsKey = "appLanguageMode"
+
+    var isEnglish: Bool {
+        languageMode.resolvedIsEnglish
+    }
+
+    @inline(__always)
+    func t(_ zh: String, _ en: String) -> String {
+        L10n.t(zh, en, en: isEnglish)
+    }
+
+    func localizeDaemonText(_ raw: String) -> String {
+        L10n.localizeDaemonText(raw, en: isEnglish)
+    }
 
     private var busyCount: Int = 0 {
         didSet { isBusy = busyCount > 0 }
@@ -500,16 +516,37 @@ final class CacheService: ObservableObject {
     }
 
     var preauthQuickLabel: String {
-        let dur = Self.formatShortTTL(config.preauthTTLSeconds)
-        return config.preauthKeepOnLock ? "\(dur) · 锁屏后继续生效" : dur
+        let dur = L10n.formatShortDuration(config.preauthTTLSeconds, en: isEnglish)
+        if config.preauthKeepOnLock {
+            return t("\(dur) · 锁屏后继续生效", "\(dur) · stays active when locked")
+        }
+        return dur
     }
 
     init() {
         self.launchAtLogin = SMAppService.mainApp.status == .enabled
-        if let saved = UserDefaults.standard.string(forKey: Self.appearanceDefaultsKey),
-           let mode = AppAppearanceMode(rawValue: saved) {
+        if let envApp = ProcessInfo.processInfo.environment["OP_APP_APPEARANCE"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           let mode = AppAppearanceMode(rawValue: envApp) {
+            self.appearanceMode = mode
+        } else if let saved = UserDefaults.standard.string(forKey: Self.appearanceDefaultsKey),
+                  let mode = AppAppearanceMode(rawValue: saved) {
             self.appearanceMode = mode
         }
+        if let envLang = ProcessInfo.processInfo.environment["OP_APP_LANG"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            if envLang.hasPrefix("en") {
+                self.languageMode = .en
+            } else if envLang.hasPrefix("zh") {
+                self.languageMode = .zhHans
+            }
+        } else if let savedLang = UserDefaults.standard.string(forKey: Self.languageDefaultsKey),
+                  let mode = AppLanguageMode(rawValue: savedLang) {
+            self.languageMode = mode
+        }
+    }
+
+    func setLanguageMode(_ mode: AppLanguageMode) {
+        languageMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: Self.languageDefaultsKey)
     }
 
     func setAppearanceMode(_ mode: AppAppearanceMode) {
@@ -610,6 +647,9 @@ final class CacheService: ObservableObject {
     }
 
     func refresh(checkOpVersion: Bool = false) async {
+        if skipAutoRefresh {
+            return
+        }
         // Avoid spamming Gatekeeper prompts every 2 seconds if macOS blocked the CLI binary.
         if !checkOpVersion && Date() < cliBlockedUntil {
             return
@@ -627,7 +667,8 @@ final class CacheService: ObservableObject {
             if res.exitCode == 137 {
                 cliBlockedUntil = Date().addingTimeInterval(60)
             }
-            showFeedback("读取状态失败：\(res.stderr.isEmpty ? "请确认已安装 CLI" : res.stderr)", isError: true)
+            let errFallback = t("请确认已安装 CLI", "Please verify CLI is installed")
+            showFeedback(t("读取状态失败：\(res.stderr.isEmpty ? errFallback : res.stderr)", "Failed to read status: \(res.stderr.isEmpty ? errFallback : res.stderr)"), isError: true)
             return
         }
         cliBlockedUntil = .distantPast
@@ -652,11 +693,14 @@ final class CacheService: ObservableObject {
                         || lower.contains("authorization prompt dismissed")
                         || lower.contains("user canceled")
                         || lower.contains("user cancelled")
-                    let displayMsg = isCancelled ? "已取消指纹授权" : errMsg
+                    let displayMsg = isCancelled ? t("已取消指纹授权", "Fingerprint prompt cancelled") : localizeDaemonText(errMsg)
                     showFeedback(displayMsg, isError: !isCancelled)
                 } else if let snap = decoded.snapshot, snap.active {
-                    let lockHint = snap.keepOnLock ? "，锁屏期间保留" : ""
-                    showFeedback("预授权就绪：已加密装入 \(snap.itemCount) 条凭据\(lockHint)", isError: false)
+                    let lockHint = snap.keepOnLock ? t("，锁屏期间保留", ", kept across screen lock") : ""
+                    showFeedback(
+                        t("预授权就绪：已加密装入 \(snap.itemCount) 条凭据\(lockHint)", "Pre-Auth ready: \(snap.itemCount) items cached in RAM\(lockHint)"),
+                        isError: false
+                    )
                 }
             }
             let daemonCrashed = wasDaemonRunning && !decoded.running
@@ -679,7 +723,7 @@ final class CacheService: ObservableObject {
                 Task { _ = await self.runCLI(["config", "set", "--ssh-agent=true"], timeoutSeconds: 3.0) }
             }
         } catch {
-            showFeedback("解析状态失败：\(error.localizedDescription)", isError: true)
+            showFeedback(t("解析状态失败：\(error.localizedDescription)", "Failed to parse status: \(error.localizedDescription)"), isError: true)
         }
     }
 
@@ -742,7 +786,7 @@ final class CacheService: ObservableObject {
         guard let res = resultBox.get() else { return false }
         if res.exitCode != 0 {
             let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            showFeedback(msg.isEmpty ? "更新配置失败" : msg, isError: true)
+            showFeedback(msg.isEmpty ? t("更新配置失败", "Failed to update settings") : localizeDaemonText(msg), isError: true)
             if myConfigSeq == configUpdateSeq {
                 await refresh()
             }
@@ -769,6 +813,7 @@ final class CacheService: ObservableObject {
                 guard let val = Int64(numBuf) else { return nil }
                 numBuf = ""
                 switch ch {
+                case "d": total += val * 86400
                 case "h": total += val * 3600
                 case "m": total += val * 60
                 case "s": total += val
@@ -788,9 +833,9 @@ final class CacheService: ObservableObject {
         let res = await runCLI(["config", "reset"])
         await refresh(checkOpVersion: true)
         if res.exitCode == 0 {
-            showFeedback("已恢复默认参数", isError: false)
+            showFeedback(t("已恢复默认参数", "Restored default settings"), isError: false)
         } else {
-            showFeedback("恢复默认失败：\(res.stderr)", isError: true)
+            showFeedback(t("恢复默认失败：\(res.stderr)", "Failed to reset: \(res.stderr)"), isError: true)
         }
     }
 
@@ -802,9 +847,9 @@ final class CacheService: ObservableObject {
         let res = await runCLI(["config", "ack-op-version"])
         await refresh(checkOpVersion: true)
         if res.exitCode == 0 {
-            showFeedback("已确认当前官方 op 版本", isError: false)
+            showFeedback(t("已确认当前官方 op 版本", "Acknowledged official op version"), isError: false)
         } else {
-            showFeedback("确认版本失败：\(res.stderr)", isError: true)
+            showFeedback(t("确认版本失败：\(res.stderr)", "Failed to acknowledge version: \(res.stderr)"), isError: true)
         }
     }
 
@@ -816,9 +861,9 @@ final class CacheService: ObservableObject {
         let res = await runCLI(["delete", id])
         await refresh()
         if res.exitCode == 0 {
-            showFeedback("已移出单条缓存", isError: false)
+            showFeedback(t("已移出单条缓存", "Removed cached entry"), isError: false)
         } else {
-            showFeedback("移出失败：\(res.stderr)", isError: true)
+            showFeedback(t("移出失败：\(res.stderr)", "Remove failed: \(res.stderr)"), isError: true)
         }
     }
 
@@ -830,9 +875,12 @@ final class CacheService: ObservableObject {
         let res = await runCLI(["delete-index", id])
         await refresh()
         if res.exitCode == 0 {
-            showFeedback("已移出「\(title)」，下次读取将重新验证指纹", isError: false)
+            showFeedback(
+                t("已移出「\(title)」，下次读取将重新验证指纹", "Removed \"\(title)\" — next read will require Touch ID"),
+                isError: false
+            )
         } else {
-            showFeedback("移出失败：\(res.stderr)", isError: true)
+            showFeedback(t("移出失败：\(res.stderr)", "Remove failed: \(res.stderr)"), isError: true)
         }
     }
 
@@ -845,9 +893,9 @@ final class CacheService: ObservableObject {
         await refresh()
         if !silent {
             if res.exitCode == 0 {
-                showFeedback("已清空全部加密缓存并轮换内存密钥", isError: false)
+                showFeedback(t("已清空全部加密缓存并轮换内存密钥", "Cleared all cached secrets and rotated RAM key"), isError: false)
             } else {
-                showFeedback("清空失败：\(res.stderr)", isError: true)
+                showFeedback(t("清空失败：\(res.stderr)", "Clear failed: \(res.stderr)"), isError: true)
             }
         }
     }
@@ -858,7 +906,7 @@ final class CacheService: ObservableObject {
         defer { endBusy() }
         let res = await runCLI(["start"])
         await refresh()
-        showFeedback(res.exitCode == 0 ? "后台服务已启动" : "启动失败：\(res.stderr)", isError: res.exitCode != 0)
+        showFeedback(res.exitCode == 0 ? t("后台服务已启动", "Background service started") : t("启动失败：\(res.stderr)", "Start failed: \(res.stderr)"), isError: res.exitCode != 0)
     }
 
     func stopDaemon() async {
@@ -868,7 +916,7 @@ final class CacheService: ObservableObject {
         cancelExpiryNotification()
         let res = await runCLI(["stop"])
         await refresh()
-        showFeedback(res.exitCode == 0 ? "后台服务已停止并擦除密钥" : "停止失败：\(res.stderr)", isError: res.exitCode != 0)
+        showFeedback(res.exitCode == 0 ? t("后台服务已停止并擦除密钥", "Background service stopped & keys shredded") : t("停止失败：\(res.stderr)", "Stop failed: \(res.stderr)"), isError: res.exitCode != 0)
     }
 
     func restartDaemon() async {
@@ -878,7 +926,7 @@ final class CacheService: ObservableObject {
         cancelExpiryNotification()
         let res = await runCLI(["restart"])
         await refresh()
-        showFeedback(res.exitCode == 0 ? "后台服务已重启" : "重启失败：\(res.stderr)", isError: res.exitCode != 0)
+        showFeedback(res.exitCode == 0 ? t("后台服务已重启", "Background service restarted") : t("重启失败：\(res.stderr)", "Restart failed: \(res.stderr)"), isError: res.exitCode != 0)
     }
 
     // MARK: - One-Click Pre-Authorization
@@ -927,7 +975,7 @@ final class CacheService: ObservableObject {
         let res = await runCLI(args, timeoutSeconds: 8.0)
         if res.exitCode != 0 {
             let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            showFeedback(msg.isEmpty ? "启动预授权失败" : msg, isError: true)
+            showFeedback(msg.isEmpty ? t("启动预授权失败", "Failed to start pre-authorization") : localizeDaemonText(msg), isError: true)
         } else {
             wasPreauthRunning = true
         }
@@ -942,9 +990,9 @@ final class CacheService: ObservableObject {
         let res = await runCLI(["preauth", "cancel"], timeoutSeconds: 5.0)
         await refresh()
         if res.exitCode == 0 {
-            showFeedback("已取消预授权", isError: false)
+            showFeedback(t("已取消预授权", "Pre-authorization cancelled"), isError: false)
         } else {
-            showFeedback("取消失败：\(res.stderr)", isError: true)
+            showFeedback(t("取消失败：\(res.stderr)", "Cancel failed: \(res.stderr)"), isError: true)
         }
     }
 
@@ -1014,20 +1062,20 @@ final class CacheService: ObservableObject {
                 let st = SMAppService.mainApp.status
                 launchAtLogin = (st == .enabled)
                 if st == .requiresApproval {
-                    showFeedback("请在「系统设置 → 通用 → 登录项」中允许本应用开机自启", isError: true)
+                    showFeedback(t("请在「系统设置 → 通用 → 登录项」中允许本应用开机自启", "Please allow Login Item in System Settings → General → Login Items"), isError: true)
                 } else if st == .enabled {
-                    showFeedback("已开启开机自动启动（登录时静默驻留菜单栏）", isError: false)
+                    showFeedback(t("已开启开机自动启动（登录时静默驻留菜单栏）", "Launch at login enabled (starts quietly in menu bar)"), isError: false)
                 } else {
-                    showFeedback("未能开启开机自启，请在系统设置中检查权限", isError: true)
+                    showFeedback(t("未能开启开机自启，请在系统设置中检查权限", "Could not enable launch at login. Check System Settings."), isError: true)
                 }
             } else {
                 try SMAppService.mainApp.unregister()
                 launchAtLogin = SMAppService.mainApp.status == .enabled
-                showFeedback("已关闭开机自动启动", isError: false)
+                showFeedback(t("已关闭开机自动启动", "Launch at login disabled"), isError: false)
             }
         } catch {
             launchAtLogin = SMAppService.mainApp.status == .enabled
-            showFeedback("设置开机自启失败：\(error.localizedDescription)", isError: true)
+            showFeedback(t("设置开机自启失败：\(error.localizedDescription)", "Failed to update launch at login: \(error.localizedDescription)"), isError: true)
         }
     }
 
@@ -1061,8 +1109,11 @@ final class CacheService: ObservableObject {
         guard fireIn > 5.0 else { return }
 
         let content = UNMutableNotificationContent()
-        content.title = "1Password CLI Cache 预授权即将到期"
-        content.body = "当前加密内存索引（\(snap.itemCount) 条）将在约 15 分钟后自动销毁；再次点击一键提前授权会自动增量续期，约 1 秒完成。"
+        content.title = t("1Password CLI Cache 预授权即将到期", "1Password CLI Cache Pre-Auth Expiring Soon")
+        content.body = t(
+            "当前加密内存索引（\(snap.itemCount) 条）将在约 15 分钟后自动销毁；再次点击一键提前授权会自动增量续期，约 1 秒完成。",
+            "Your encrypted RAM index (\(snap.itemCount) items) will expire in ~15 minutes. Click Pre-Authorize to renew incrementally in ~1s."
+        )
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval: fireIn, repeats: false)
         let req = UNNotificationRequest(identifier: "preauth-expiring", content: content, trigger: trigger)
         center.add(req)
@@ -1251,6 +1302,7 @@ final class CacheService: ObservableObject {
 
     private func runCLI(_ args: [String], timeoutSeconds: Double = 6.0) async -> CommandResult {
         let bin = cliBinaryPath
+        let isEn = self.isEnglish
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let process = Process()
@@ -1316,7 +1368,11 @@ final class CacheService: ObservableObject {
                 let exitCode: Int32 = killedBySystem ? 137 : process.terminationStatus
                 var stderrText = String(data: errBox.get(), encoding: .utf8) ?? ""
                 if killedBySystem && stderrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    stderrText = "CLI 被 macOS 拦截（quarantine），请在终端执行：xattr -dr com.apple.quarantine \"$(brew --prefix)/Caskroom/1password-cli-cache\""
+                    stderrText = L10n.t(
+                        "CLI 被 macOS 拦截（quarantine），请在终端执行：xattr -dr com.apple.quarantine \"$(brew --prefix)/Caskroom/1password-cli-cache\"",
+                        "CLI blocked by macOS Gatekeeper (quarantine). Run in Terminal: xattr -dr com.apple.quarantine \"$(brew --prefix)/Caskroom/1password-cli-cache\"",
+                        en: isEn
+                    )
                 }
 
                 continuation.resume(returning: CommandResult(

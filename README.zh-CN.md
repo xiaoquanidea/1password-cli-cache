@@ -19,6 +19,25 @@
 
 专为多终端、`ssh` / `git`、自动化脚本及 AI Coding Agent 频繁在新子 Shell 中调用 `op` 或 1Password SSH 密钥导致反复弹出 Touch ID 指纹框的场景设计——无需拆分现有 `Personal` / `Private` 保险库，也无需给每个新项目维护 `.env` 引用文件。
 
+## 界面预览
+
+<p align="center">
+  <img src="docs/assets/screenshot-dashboard-zh.png" width="760" alt="主窗口运行概览（浅色模式）" />
+</p>
+
+<table align="center">
+  <tr>
+    <td align="center" width="66%">
+      <img src="docs/assets/screenshot-settings-dark-zh.png" alt="深色模式设置页与中英双语切换" />
+      <br /><sub><b>深色模式与设置</b> — 外观主题（自动/浅色/深色）、中英双语切换、SSH / Git 免弹窗代理</sub>
+    </td>
+    <td align="center" width="34%">
+      <img src="docs/assets/screenshot-popover-zh.png" width="275" alt="菜单栏快捷控制弹窗" />
+      <br /><sub><b>菜单栏快捷面板</b> — 一键提前授权、倒计时进度与 4h–7天 快捷时长</sub>
+    </td>
+  </tr>
+</table>
+
 ## 快速开始（Homebrew，推荐）
 
 本仓库已配置 GitHub Actions：每次推送代码到 `main` 分支都会自动跑全量测试、编译 macOS Universal 安装包（同时包含 CLI 与 App）、发布 GitHub Release 并自动更新仓库内的 Homebrew Cask，安装、配置、升级与卸载均可一键自动完成。
@@ -53,8 +72,9 @@ brew uninstall --cask 1password-cli-cache
 - **内置纯内存 SSH Agent 缓存代理（`ssh` / `git` 免弹指纹）**：
   - 直接复用内存加密缓存中的 1Password SSH Key（支持 Ed25519 / RSA / ECDSA，私钥绝不落盘、签名后立即内存清零、零第三方 Go 依赖）。
   - 通过 OpenSSH 原生 `Match exec` 在 `~/.ssh/config` 中动态路由，**完全不动你原本的 1Password `IdentityAgent` 配置**：仅在应用运行时走缓存代理，应用未启动、正常退出、崩溃或 `kill -9` 时均自动回退到 1Password 默认代理；关闭开关或卸载时整段无损还原 `~/.ssh/config`。
-- **一键提前授权（离开电脑安心挂机）**：离开电脑前只需按 **1 次指纹**，在单个共享 PTY 会话中并发拉取所选范围（`work` / `dev` / `all`）并加密装入内存索引；自动跳过银行卡、信用卡、证件等高危资产并剥离实时 OTP。
-- **原生 macOS Tahoe 液态玻璃主窗口 + 菜单栏 App**：
+- **一键提前授权 & 智能增量续期（离开电脑安心挂机）**：离开电脑前只需按 **1 次指纹**，通过多并发分批流式管道（`op item get -`）将所选范围（`work` / `dev` / `all`）加密装入内存索引；最长支持 **7 天**有效期（`4h` / `8h` / `12h` / `24h` / `3天` / `7天`），已生效时再点自动仅同步新增/变更条目并续期（约 1 秒完成）；自动跳过银行卡、信用卡、证件等高危资产并剥离实时 OTP。
+- **原生 macOS Tahoe 液态玻璃主窗口 + 菜单栏 App（中英双语 · 浅色/深色主题）**：
+  - 自动跟随 macOS 系统语言与外观主题，也可在 **「设置 → 通用」** 中随时手动切换 **跟随系统 / 中文 / English** 与 **跟随系统 / 浅色 / 深色**。
   - 实时运行概览、可交互的 12 小时原生 Swift Charts 趋势图（悬停/点击下钻时段明细）、`⌘1`–`⌘5` 快捷键与弹窗详情页。
   - 全链路调用溯源（识别真实调用的 Agent / 脚本文件名 / `ssh` + 1Password 条目标题，绝不记录任何明文密码）。
   - 透明查看内存中所有提前授权缓存与按需单条缓存，支持逐条精准移出。

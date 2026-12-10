@@ -92,7 +92,7 @@ struct PopoverView: View {
                     Task {
                         await service.updateConfig(
                             enabled: newVal,
-                            notice: newVal ? "已启用内存缓存" : "已暂停缓存并清空内存"
+                            notice: newVal ? service.t("已启用内存缓存", "Memory cache enabled") : service.t("已暂停缓存并清空内存", "Cache paused & RAM cleared")
                         )
                     }
                 }
@@ -100,7 +100,7 @@ struct PopoverView: View {
             .labelsHidden()
             .toggleStyle(.switch)
             .controlSize(.small)
-            .help("开启/暂停内存缓存；关闭后会立即清空全部已缓存密码")
+            .help(service.t("开启/暂停内存缓存；关闭后会立即清空全部已缓存密码", "Enable or pause RAM cache; disabling immediately shreds all cached secrets"))
         }
         .padding(.horizontal, 2)
     }
@@ -109,24 +109,27 @@ struct PopoverView: View {
 
     private var controlCenterTiles: some View {
         let preauthSubtitle: String = {
-            if service.isPreauthRunning { return "正在装载…" }
+            if service.isPreauthRunning { return service.t("正在装载…", "Loading…") }
             if let snap = service.status?.snapshot, snap.active {
-                return "\(snap.itemCount) 条 · \(formatShortDuration(snap.remainingSeconds))"
+                let dur = formatShortDuration(snap.remainingSeconds)
+                return service.t("\(snap.itemCount) 条 · \(dur)", "\(snap.itemCount) items · \(dur)")
             }
-            return "默认 \(CacheService.formatShortTTL(service.config.preauthTTLSeconds))"
+            let defDur = formatShortDuration(service.config.preauthTTLSeconds)
+            return service.t("默认 \(defDur)", "Default \(defDur)")
         }()
 
         let clearSubtitle: String = {
             if service.totalCachedCount > 0 {
-                return "\(formatBytes(Int(service.status?.totalBytes ?? 0))) 内存"
+                let bytes = formatBytes(Int(service.status?.totalBytes ?? 0))
+                return service.t("\(bytes) 内存", "\(bytes) RAM")
             }
-            return "当前无缓存"
+            return service.t("当前无缓存", "Empty")
         }()
 
         return HStack(spacing: 9) {
             ControlCenterGlassTile(
                 icon: "touchid",
-                title: service.isPreauthRunning ? "授权中…" : "一键提前授权",
+                title: service.isPreauthRunning ? service.t("授权中…", "Authorizing…") : service.t("一键提前授权", "Pre-Authorize"),
                 subtitle: preauthSubtitle,
                 isAccent: service.config.enabled,
                 isLoading: service.isPreauthRunning,
@@ -137,7 +140,7 @@ struct PopoverView: View {
 
             ControlCenterGlassTile(
                 icon: "trash",
-                title: "清空缓存",
+                title: service.t("清空缓存", "Clear Cache"),
                 subtitle: clearSubtitle,
                 isAccent: false,
                 isLoading: false,
@@ -154,10 +157,11 @@ struct PopoverView: View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
                 VStack(alignment: .leading, spacing: 1.5) {
-                    Text("今日免弹窗")
+                    Text(service.t("今日免弹窗", "Saved Today"))
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
-                    Text("\(service.status?.todayHits ?? 0) 次")
+                    let hits = service.status?.todayHits ?? 0
+                    Text(service.t("\(hits) 次", "\(hits)"))
                         .font(.system(size: 16, weight: .semibold))
                         .monospacedDigit()
                 }
@@ -165,7 +169,7 @@ struct PopoverView: View {
                 Spacer()
 
                 VStack(alignment: .trailing, spacing: 1.5) {
-                    Text("免弹窗比例")
+                    Text(service.t("免弹窗比例", "Hit Rate"))
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                     Text(todayHitRateText)
@@ -179,13 +183,15 @@ struct PopoverView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.mini)
-                        Text(prog.total > 0 ? "正在装载（\(prog.loaded)/\(prog.total)）" : "等待指纹确认…")
+                        Text(prog.total > 0
+                            ? service.t("正在装载（\(prog.loaded)/\(prog.total)）", "Loading (\(prog.loaded)/\(prog.total))")
+                            : service.t("等待指纹确认…", "Waiting for Touch ID…"))
                             .font(.system(size: 11, weight: .medium))
                         Spacer()
                         Button {
                             Task { await service.cancelPreauth() }
                         } label: {
-                            Text("取消")
+                            Text(service.t("取消", "Cancel"))
                                 .font(.system(size: 12, weight: .medium))
                                 .padding(.horizontal, 4)
                         }
@@ -204,11 +210,14 @@ struct PopoverView: View {
                 Divider().opacity(0.28)
                 VStack(alignment: .leading, spacing: 5) {
                     HStack {
-                        Text(snap.keepOnLock ? "提前授权 · 锁屏后继续生效" : "提前授权倒计时")
+                        Text(snap.keepOnLock
+                            ? service.t("提前授权 · 锁屏后继续生效", "Pre-Auth · Kept when locked")
+                            : service.t("提前授权倒计时", "Pre-Auth Countdown"))
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Text("剩余 \(formatShortDuration(snap.remainingSeconds))")
+                        let rem = formatShortDuration(snap.remainingSeconds)
+                        Text(service.t("剩余 \(rem)", "\(rem) left"))
                             .font(.system(size: 11, weight: .medium))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
@@ -219,7 +228,10 @@ struct PopoverView: View {
                             Image(systemName: "sparkles")
                                 .font(.system(size: 10, weight: .medium))
                                 .foregroundStyle(Color.accentColor)
-                            Text("检测到 \(snap.newItemsDetected) 条新条目 · 点上方按钮可 1 秒同步")
+                            Text(service.t(
+                                "检测到 \(snap.newItemsDetected) 条新条目 · 点上方按钮可 1 秒同步",
+                                "\(snap.newItemsDetected) new item(s) detected · Click above to sync"
+                            ))
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(Color.accentColor)
                         }
@@ -234,15 +246,15 @@ struct PopoverView: View {
                     Image(systemName: "terminal")
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(service.status?.sshAgentActive == true ? Color.accentColor : .secondary)
-                    Text("SSH / Git 代理")
+                    Text(service.t("SSH / Git 代理", "SSH / Git Agent"))
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
                     Spacer()
                     let k = service.status?.sshAgentKeys ?? 0
                     Text(
                         service.status?.sshAgentActive == true
-                            ? (k > 0 ? "免弹窗 · \(k) 把密钥" : "就绪（待授权）")
-                            : "待启动"
+                            ? (k > 0 ? service.t("免弹窗 · \(k) 把密钥", "Active · \(k) key\(k == 1 ? "" : "s")") : service.t("就绪（待授权）", "Ready (unloaded)"))
+                            : service.t("待启动", "Standby")
                     )
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(service.status?.sshAgentActive == true && k > 0 ? .primary : .secondary)
@@ -279,7 +291,7 @@ struct PopoverView: View {
     private var quickTTLSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("提前授权有效时长")
+                Text(service.t("提前授权有效时长", "Pre-Auth Duration"))
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -288,17 +300,17 @@ struct PopoverView: View {
                     .foregroundStyle(.tertiary)
             }
             .padding(.horizontal, 2)
-            .help("设置点击「一键提前授权」后的有效时长；修改后从下次授权起生效")
+            .help(service.t("设置点击「一键提前授权」后的有效时长；修改后从下次授权起生效", "Duration for Pre-Authorize sessions; applies on the next authorization"))
 
             TahoeSegmentedControl(
                 selection: Binding(
                     get: { service.config.preauthTTLSeconds },
                     set: { secs in
-                        let label = Self.preauthPresetLabel(for: secs)
+                        let label = preauthPresetLabel(for: secs)
                         let hasActive = service.status?.snapshot?.active == true
                         let notice = hasActive
-                            ? "提前授权时长已设为 \(label)（下次授权生效）"
-                            : "提前授权时长已设为 \(label)"
+                            ? service.t("提前授权时长已设为 \(label)（下次授权生效）", "Pre-Auth duration set to \(label) (applies next run)")
+                            : service.t("提前授权时长已设为 \(label)", "Pre-Auth duration set to \(label)")
                         Task { await service.updateConfig(preauthTTL: "\(secs)", notice: notice) }
                     }
                 ),
@@ -307,8 +319,8 @@ struct PopoverView: View {
                     (Int64(28800), "8h"),
                     (Int64(43200), "12h"),
                     (Int64(86400), "24h"),
-                    (Int64(259200), "3天"),
-                    (Int64(604800), "7天"),
+                    (Int64(259200), service.t("3天", "3d")),
+                    (Int64(604800), service.t("7天", "7d")),
                 ],
                 height: 27,
                 fontSize: 11
@@ -324,14 +336,14 @@ struct PopoverView: View {
             Image(systemName: "exclamationmark.triangle")
                 .font(.system(size: 11))
                 .foregroundStyle(.orange)
-            Text("op 已更新：\(oldVer) → \(newVer)")
+            Text(service.t("op 已更新：\(oldVer) → \(newVer)", "op updated: \(oldVer) → \(newVer)"))
                 .font(.system(size: 11.5))
                 .lineLimit(1)
             Spacer()
             Button {
                 Task { await service.acknowledgeOpVersion() }
             } label: {
-                Text("知道了")
+                Text(service.t("知道了", "Got it"))
                     .font(.system(size: 12, weight: .medium))
                     .padding(.horizontal, 4)
             }
@@ -345,7 +357,7 @@ struct PopoverView: View {
     }
 
     private func floatingPopoverToast(_ msg: String, isError: Bool) -> some View {
-        let isNeutralInfo = !isError && msg.contains("已取消")
+        let isNeutralInfo = !isError && (msg.contains("已取消") || msg.lowercased().contains("cancelled"))
         return HStack(spacing: 6) {
             Image(systemName: isError ? "exclamationmark.circle.fill" : (isNeutralInfo ? "info.circle.fill" : "checkmark.circle.fill"))
                 .font(.system(size: 11.5))
@@ -367,7 +379,7 @@ struct PopoverView: View {
                 onOpenDashboard()
             } label: {
                 HStack(spacing: 4) {
-                    Text("打开主窗口")
+                    Text(service.t("打开主窗口", "Open Dashboard"))
                     Image(systemName: "arrow.up.right")
                         .font(.system(size: 10, weight: .semibold))
                 }
@@ -385,12 +397,12 @@ struct PopoverView: View {
                     .foregroundStyle(.tertiary)
             }
 
-            Menu("退出") {
-                Button("仅退出菜单栏（后台缓存继续）") {
+            Menu(service.t("退出", "Quit")) {
+                Button(service.t("仅退出菜单栏（后台缓存继续）", "Close Menu Bar Only (Keep Daemon)")) {
                     service.keepDaemonOnTerminate = true
                     NSApplication.shared.terminate(nil)
                 }
-                Button("退出并停止服务（恢复默认 SSH 配置）") {
+                Button(service.t("退出并停止服务（恢复默认 SSH 配置）", "Quit & Stop Service (Restore SSH)")) {
                     service.stopDaemonAndQuit()
                 }
             }
@@ -411,20 +423,20 @@ struct PopoverView: View {
     }
 
     private var statusSubtitle: String {
-        if !service.config.enabled { return "缓存已暂停" }
+        if !service.config.enabled { return service.t("缓存已暂停", "Cache paused") }
         if let prog = service.status?.preauthProgress, prog.running {
             if prog.total > 0 {
-                return "正在载入缓存 \(prog.loaded)/\(prog.total)…"
+                return service.t("正在载入缓存 \(prog.loaded)/\(prog.total)…", "Loading cache \(prog.loaded)/\(prog.total)…")
             }
-            return prog.phase == "waiting_auth" ? "等待指纹确认…" : "读取条目清单…"
+            return prog.phase == "waiting_auth" ? service.t("等待指纹确认…", "Waiting for Touch ID…") : service.t("读取条目清单…", "Listing vault items…")
         }
         if let snap = service.status?.snapshot, snap.active {
-            return "提前授权生效中 · \(snap.itemCount) 条"
+            return service.t("提前授权生效中 · \(snap.itemCount) 条", "Pre-Auth active · \(snap.itemCount) items")
         }
         if service.status?.running == true {
-            return service.config.clearOnScreenLock ? "运行中 · 锁屏立即清空" : "运行中"
+            return service.config.clearOnScreenLock ? service.t("运行中 · 锁屏立即清空", "Running · clears on lock") : service.t("运行中", "Running")
         }
-        return "待机中 · 调用 op 时自动启动"
+        return service.t("待机中 · 调用 op 时自动启动", "Standby · starts on demand")
     }
 
     private var todayHitRateText: String {
@@ -435,30 +447,20 @@ struct PopoverView: View {
         return String(format: "%.0f%%", Double(h) / Double(total) * 100.0)
     }
 
-    private static func preauthPresetLabel(for secs: Int64) -> String {
+    private func preauthPresetLabel(for secs: Int64) -> String {
         switch secs {
         case 14400: return "4h"
         case 28800: return "8h"
         case 43200: return "12h"
         case 86400: return "24h"
-        case 259200: return "3 天"
-        case 604800: return "7 天"
+        case 259200: return service.t("3 天", "3d")
+        case 604800: return service.t("7 天", "7d")
         default: return "\(secs)s"
         }
     }
 
     private func formatShortDuration(_ secs: Int64) -> String {
-        if secs < 60 { return "\(secs)s" }
-        if secs >= 86400 {
-            let d = secs / 86400
-            let remH = (secs % 86400) / 3600
-            return remH == 0 ? "\(d) 天" : "\(d)天\(remH)h"
-        }
-        if secs % 3600 == 0 { return "\(secs / 3600)h" }
-        if secs < 3600 { return "\(secs / 60)m" }
-        let h = secs / 3600
-        let m = (secs % 3600) / 60
-        return m == 0 ? "\(h)h" : "\(h)h\(m)m"
+        L10n.formatShortDuration(secs, en: service.isEnglish)
     }
 
     private func formatBytes(_ bytes: Int) -> String {

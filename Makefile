@@ -17,7 +17,7 @@ verify-e2e: build
 	@TMP_SNAP=$$(mktemp -d /tmp/op-contract-XXXXXX); \
 	OP_CACHE_BIN="$$(pwd)/bin/$(BINARY)" OP_VERIFY_EXPORT_DIR="$$TMP_SNAP" python3 scripts/verify_e2e.py && \
 	swiftc -parse-as-library -framework AppKit -framework Combine -framework ServiceManagement -framework UserNotifications \
-		macos/Sources/CacheService.swift scripts/verify_swift_contract.swift -o "$$TMP_SNAP/verify_swift_contract" && \
+		macos/Sources/Localization.swift macos/Sources/CacheService.swift scripts/verify_swift_contract.swift -o "$$TMP_SNAP/verify_swift_contract" && \
 	"$$TMP_SNAP/verify_swift_contract" "$$TMP_SNAP"; \
 	RC=$$?; rm -rf "$$TMP_SNAP"; exit $$RC
 
@@ -48,6 +48,7 @@ build-app:
 	cp macos/Resources/AppIcon.icns "bin/$(APP_NAME)/Contents/Resources/AppIcon.icns"
 	swiftc -O -parse-as-library -target $$(uname -m)-apple-macosx13.0 \
 		-framework SwiftUI -framework AppKit -framework Combine -framework ServiceManagement -framework Charts -framework UserNotifications \
+		macos/Sources/Localization.swift \
 		macos/Sources/CacheService.swift \
 		macos/Sources/DashboardView.swift \
 		macos/Sources/PopoverView.swift \

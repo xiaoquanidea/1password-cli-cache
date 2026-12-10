@@ -19,6 +19,25 @@
 
 Eliminate repetitive Touch ID prompts when terminals, scripts, `ssh`/`git`, and AI coding agents invoke `op` or 1Password SSH keys across fresh subshells—without splitting your `Personal`/`Private` vault or maintaining per-project `.env` files.
 
+## Screenshots
+
+<p align="center">
+  <img src="docs/assets/screenshot-dashboard-en.png" width="760" alt="Dashboard Overview (Light Mode)" />
+</p>
+
+<table align="center">
+  <tr>
+    <td align="center" width="66%">
+      <img src="docs/assets/screenshot-settings-dark-en.png" alt="Settings — Dark Mode & Language Switcher" />
+      <br /><sub><b>Dark Mode & Settings</b> — Light / Dark / Auto theme, English / 中文 switcher, SSH Agent proxy</sub>
+    </td>
+    <td align="center" width="34%">
+      <img src="docs/assets/screenshot-popover-en.png" width="275" alt="Menu Bar Quick Control Popover" />
+      <br /><sub><b>Menu Bar Popover</b> — One-click Pre-Auth, live countdown & 4h–7d TTL</sub>
+    </td>
+  </tr>
+</table>
+
 ## Quick Start (Homebrew)
 
 Every push to `main` automatically builds Universal macOS binaries (both CLI & App), publishes a GitHub Release, and updates the Homebrew Cask in this repository.
@@ -35,7 +54,7 @@ open -a "1Password CLI Cache"
 1password-cli-cache doctor
 ```
 
-> **Optional — Zero-Popup SSH / Git Agent**: Disabled by default so `~/.ssh/config` is never touched without your opt-in. Enable it in **Settings → 免弹窗代理 SSH / Git 密钥** (or run `1password-cli-cache ssh-agent enable`), then click **One-Click Pre-Auth** once. Requires 1Password Desktop's built-in SSH Agent to be enabled.
+> **Optional — Zero-Popup SSH / Git Agent**: Disabled by default so `~/.ssh/config` is never touched without your opt-in. Enable it in **Settings → Prompt-Free SSH / Git Agent** (or run `1password-cli-cache ssh-agent enable`), then click **Pre-Authorize** once. Requires 1Password Desktop's built-in SSH Agent to be enabled.
 
 ### Upgrade & Uninstall
 
@@ -53,8 +72,9 @@ brew uninstall --cask 1password-cli-cache
 - **Integrated In-Memory SSH Agent Cache Proxy (Zero-Popup `ssh` / `git`)**:
   - Signs Ed25519, RSA, and ECDSA SSH requests directly from encrypted RAM using your pre-authorized 1Password SSH keys (zero private keys ever touch disk, zero extra Go dependencies).
   - Uses native OpenSSH `Match exec` dynamic routing in `~/.ssh/config` **without touching your original 1Password `IdentityAgent` line**—if the App is not running, quits, crashes, or is `kill -9`'d, SSH seamlessly falls back to 1Password's default agent. Turning off the toggle or uninstalling removes the block losslessly.
-- **One-Click Pre-Authorization (Unattended Mode)**: Authenticate with Touch ID **once** before stepping away from your Mac. Fetches your chosen scope (`work` / `dev` / `all`) in parallel over a single shared PTY into an encrypted in-memory index—automatically skipping financial/identity items and stripping live OTP codes.
-- **Native macOS Tahoe Liquid Glass Dashboard & Menu Bar App**:
+- **One-Click Pre-Authorization & Smart Incremental Sync (Unattended Mode)**: Authenticate with Touch ID **once** before stepping away from your Mac. Fetches your chosen scope (`work` / `dev` / `all`) via concurrent batched streaming (`op item get -`) into an encrypted in-memory index—with TTLs up to **7 days** (`4h` / `8h` / `12h` / `24h` / `3d` / `7d`), automatic zero-leak incremental renewal (~1s when re-clicked), automatic skipping of financial/identity items, and live OTP stripping.
+- **Native macOS Tahoe Liquid Glass Dashboard & Menu Bar App (Bilingual EN / 中文 · Light & Dark Themes)**:
+  - Automatically follows macOS system language and appearance, or lets you manually switch **Auto / 中文 / English** and **Auto / Light / Dark** anytime in **Settings → General**.
   - Live KPI overview, interactive 12-hour Swift Charts hit/miss trend (hover/click any hour to drill down), `⌘1`–`⌘5` tab shortcuts, and click-to-inspect detail sheets.
   - Full caller attribution (resolves invoking Agent / script filename / `ssh` + real 1Password item title, never logging plaintext secrets).
   - Inspect every cached item (both pre-auth index & on-demand entries) and surgically evict any single item.

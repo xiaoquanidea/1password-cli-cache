@@ -97,6 +97,7 @@ jobs:
             -O -parse-as-library
             -framework SwiftUI -framework AppKit -framework Combine
             -framework ServiceManagement -framework Charts -framework UserNotifications
+            macos/Sources/Localization.swift
             macos/Sources/CacheService.swift
             macos/Sources/DashboardView.swift
             macos/Sources/PopoverView.swift
