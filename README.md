@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/icon.png" width="88" height="88" alt="1Password CLI Cache Icon" />
+<img src="docs/assets/app-icon.png" width="88" height="88" alt="1Password CLI Cache Icon" />
 
 # 1password-cli-cache
 
@@ -17,7 +17,7 @@
 
 ---
 
-Eliminate repetitive Touch ID prompts when terminals, scripts, `ssh`/`git`, and AI coding agents invoke `op` or 1Password SSH keys across fresh subshells—without splitting your `Private` vault or maintaining per-project `.env` files.
+Eliminate repetitive Touch ID prompts when terminals, scripts, `ssh`/`git`, and AI coding agents invoke `op` or 1Password SSH keys across fresh subshells—without splitting your `Personal`/`Private` vault or maintaining per-project `.env` files.
 
 ## Quick Start (Homebrew)
 
@@ -36,6 +36,8 @@ Open a new terminal (or run `exec $SHELL`), then launch the App:
 open -a "1Password CLI Cache"
 1password-cli-cache doctor
 ```
+
+> **Optional — Zero-Popup SSH / Git Agent**: Disabled by default so `~/.ssh/config` is never touched without your opt-in. Enable it in **Settings → 免弹窗代理 SSH / Git 密钥** (or run `1password-cli-cache ssh-agent enable`), then click **One-Click Pre-Auth** once. Requires 1Password Desktop's built-in SSH Agent to be enabled.
 
 ### Upgrade & Uninstall
 
@@ -77,7 +79,7 @@ Like `ssh-agent` or `sudo` timestamp caching, any **non-sandboxed local process 
 ## Management Commands
 
 ```bash
-1password-cli-cache preauth [--scope=work|dev|all] [--ttl=8h] [--keep-on-lock=true]
+1password-cli-cache preauth [--scope=work|dev|all] [--ttl=8h] [--vault=...] [--tags=...] [--keep-on-lock=true]
 1password-cli-cache status [--json] [--fast]   # Show daemon status, snapshot, stats, and audit log
 1password-cli-cache delete-index <item-id>     # Evict a single item from the pre-auth encrypted index
 1password-cli-cache delete <entry-id>          # Evict a single on-demand cached entry

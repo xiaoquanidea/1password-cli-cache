@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/icon.png" width="88" height="88" alt="1Password CLI Cache Icon" />
+<img src="docs/assets/app-icon.png" width="88" height="88" alt="1Password CLI Cache Icon" />
 
 # 1password-cli-cache
 
@@ -17,7 +17,7 @@
 
 ---
 
-专为多终端、`ssh` / `git`、自动化脚本及 AI Coding Agent 频繁在新子 Shell 中调用 `op` 或 1Password SSH 密钥导致反复弹出 Touch ID 指纹框的场景设计——无需拆分现有 `Private` 保险库，也无需给每个新项目维护 `.env` 引用文件。
+专为多终端、`ssh` / `git`、自动化脚本及 AI Coding Agent 频繁在新子 Shell 中调用 `op` 或 1Password SSH 密钥导致反复弹出 Touch ID 指纹框的场景设计——无需拆分现有 `Personal` / `Private` 保险库，也无需给每个新项目维护 `.env` 引用文件。
 
 ## 快速开始（Homebrew，推荐）
 
@@ -36,6 +36,8 @@ brew tap xiaoquanidea/1password-cli-cache https://github.com/xiaoquanidea/1passw
 open -a "1Password CLI Cache"
 1password-cli-cache doctor
 ```
+
+> **可选 · 开启 SSH / Git 免弹窗代理**：默认关闭（未授权前不改动 `~/.ssh/config`）。在 App 的 **「设置 → 免弹窗代理 SSH / Git 密钥」** 打开开关（或运行 `1password-cli-cache ssh-agent enable`），再点一次 **「一键提前授权」** 即可对 `ssh` / `git` 生效（需先开启 1Password Desktop 自带的 SSH Agent）。
 
 ### 更新与卸载
 
@@ -57,12 +59,12 @@ brew uninstall --cask 1password-cli-cache
 - **原生 macOS Tahoe 液态玻璃主窗口 + 菜单栏 App**：
   - 实时运行概览、可交互的 12 小时原生 Swift Charts 趋势图（悬停/点击下钻时段明细）、`⌘1`–`⌘5` 快捷键与弹窗详情页。
   - 全链路调用溯源（识别真实调用的 Agent / 脚本文件名 / `ssh` + 1Password 条目标题，绝不记录任何明文密码）。
-  - 透明查看内存中所有预授权索引与按需单条缓存，支持逐条精准移出。
-  - macOS 锁屏、休眠、屏保与切换用户时同步直连 Unix Socket `<1ms` 擦除密钥（挂机模式下可保留预授权索引，同时仍立即清空按需临时缓存）。
-  - 官方 `op` 版本变更自动提醒 + 预授权到期前 15 分钟系统通知。
+  - 透明查看内存中所有提前授权缓存与按需单条缓存，支持逐条精准移出。
+  - macOS 锁屏、休眠、屏保与切换用户时同步直连 Unix Socket `<1ms` 擦除密钥（若开启「锁屏后继续生效」，可保留提前授权缓存，同时仍立即清空按需临时缓存）。
+  - 官方 `op` 版本变更自动提醒 + 提前授权到期前 15 分钟系统通知。
 - **严格安全边界与官方 CLI 全功能兼容**：
-  - **绝不落盘**：禁用 core dump（`RLIMIT_CORE=0`），按需缓存与预授权索引使用独立 32 字节 `Mlock` 随机密钥，到期/清空/停止时立即碎纸清零；目录 `0700` + Socket `0600` + 内核 `LOCAL_PEERCRED` 同 UID 校验。
-  - **高危资产与实时 2FA 绝不进缓存**：信用卡、银行卡、护照、驾照、SSN、身份证明及所有 OTP/TOTP 查询（无论预授权还是按需查询）均强制直通官方 `op`。
+  - **绝不落盘**：禁用 core dump（`RLIMIT_CORE=0`），按需缓存与提前授权使用独立 32 字节 `Mlock` 随机密钥，到期/清空/停止时立即碎纸清零；目录 `0700` + Socket `0600` + 内核 `LOCAL_PEERCRED` 同 UID 校验。
+  - **高危资产与实时 2FA 绝不进缓存**：信用卡、银行卡、护照、驾照、SSN、身份证明及所有 OTP/TOTP 查询（无论提前授权还是按需查询）均强制直通官方 `op`。
   - **双白名单向前兼容**：仅白名单内的只读命令与已知安全参数才走缓存；任何官方未来新增命令/参数，以及 `op run`、`op inject`、`op document get`、`op plugin run`、`-o/--out-file`、`--otp` 一律原样透传；写操作自动清空缓存。
 
 ## 安全模型与权衡说明
@@ -71,14 +73,14 @@ brew uninstall --cask 1password-cli-cache
 
 - 银行卡、信用卡、证件与实时验证码强制不进缓存，访问即触发官方 Touch ID；
 - 纯内存运行、绝不落盘，且每次调用都会记下调用方脚本/Agent 与条目标题，异常一眼可见；
-- 建议日常使用默认按需缓存，仅在离开电脑挂机跑长任务时启用一键预授权（优先选「纯开发运维」范围）。
+- 建议日常使用默认按需缓存，仅在离开电脑挂机跑长任务时启用一键提前授权（优先选「仅开发运维」范围）。
 
 ## 常用管理命令
 
 ```bash
-1password-cli-cache preauth [--scope=work|dev|all] [--ttl=8h] [--keep-on-lock=true]
-1password-cli-cache status [--json] [--fast]   # 查看状态、预授权索引、统计与近期审计
-1password-cli-cache delete-index <item-id>     # 从预授权索引中移出单条凭据
+1password-cli-cache preauth [--scope=work|dev|all] [--ttl=8h] [--vault=...] [--tags=...] [--keep-on-lock=true]
+1password-cli-cache status [--json] [--fast]   # 查看状态、提前授权缓存、统计与近期调用记录
+1password-cli-cache delete-index <item-id>     # 从提前授权缓存中移出单条凭据
 1password-cli-cache delete <entry-id>          # 移出单条按需缓存
 1password-cli-cache clear                      # 立即碎纸清空全部缓存并轮换内存密钥
 1password-cli-cache shim install|uninstall|status  # 安装/卸载透明 ~/.local/bin/op 软链接
