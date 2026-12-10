@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/xiaoquanidea/1password-cli-cache/internal/config"
 )
 
 const (
@@ -16,7 +18,7 @@ const (
 
 // DefaultUpstreamSocket returns 1Password's official macOS SSH Agent socket path.
 func DefaultUpstreamSocket() string {
-	home, err := os.UserHomeDir()
+	home, err := config.UserHomeDir()
 	if err != nil || home == "" {
 		return ""
 	}
@@ -25,7 +27,7 @@ func DefaultUpstreamSocket() string {
 
 // DefaultSSHConfigPath returns ~/.ssh/config.
 func DefaultSSHConfigPath() string {
-	home, err := os.UserHomeDir()
+	home, err := config.UserHomeDir()
 	if err != nil || home == "" {
 		return ""
 	}
@@ -41,7 +43,7 @@ func ProxySocketPath(daemonSockPath string) string {
 func ExpandHome(p string) string {
 	s := strings.TrimSpace(strings.Trim(p, `"`))
 	if strings.HasPrefix(s, "~/") {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if home, err := config.UserHomeDir(); err == nil && home != "" {
 			return filepath.Join(home, s[2:])
 		}
 	}
@@ -50,7 +52,7 @@ func ExpandHome(p string) string {
 
 // ContractHome replaces $HOME prefix with ~/ for clean ~/.ssh/config formatting.
 func ContractHome(p string) string {
-	home, err := os.UserHomeDir()
+	home, err := config.UserHomeDir()
 	if err == nil && home != "" {
 		if p == home {
 			return "~"

@@ -95,3 +95,14 @@ func TestPreauthExtendedTTLUpTo7Days(t *testing.T) {
 		t.Fatal("expected >24h single-item TTL to fail validation")
 	}
 }
+
+func TestUserHomeDirBypassesHomebrewSandbox(t *testing.T) {
+	t.Setenv("HOME", "/opt/homebrew/var/homebrew/sandbox/cask-abc123/home")
+	got, err := UserHomeDir()
+	if err != nil {
+		t.Fatalf("UserHomeDir: %v", err)
+	}
+	if got == "" || got == "/opt/homebrew/var/homebrew/sandbox/cask-abc123/home" {
+		t.Fatalf("expected real user home dir instead of sandbox temp home, got %q", got)
+	}
+}

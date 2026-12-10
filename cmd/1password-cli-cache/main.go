@@ -1804,7 +1804,7 @@ func runShim(client *cache.Client, sock string, args []string) int {
 			}
 		}
 	}
-	home, err := os.UserHomeDir()
+	home, err := config.UserHomeDir()
 	if err != nil || home == "" {
 		fmt.Fprintf(os.Stderr, "cannot resolve home directory: %v\n", err)
 		return 1

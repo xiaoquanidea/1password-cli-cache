@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -82,12 +83,27 @@ func Default() Config {
 	}
 }
 
+// UserHomeDir returns the user's real home directory. When invoked inside a
+// Homebrew 7.0 cask install_steps sandbox (which overrides $HOME to a temporary
+// `/var/homebrew/sandbox/cask-.../home` directory), it falls back to the OS
+// account home via os/user so shim/config/socket/SSH operations target the real home.
+func UserHomeDir() (string, error) {
+	home, err := os.UserHomeDir()
+	if err == nil && home != "" && !strings.Contains(home, "/homebrew/sandbox/") {
+		return home, nil
+	}
+	if u, uerr := user.Current(); uerr == nil && u.HomeDir != "" {
+		return u.HomeDir, nil
+	}
+	return home, err
+}
+
 // Path returns the config file path (~/.config/1password-cli-cache/config.json).
 func Path() string {
 	if custom := strings.TrimSpace(os.Getenv("OP_CACHE_CONFIG")); custom != "" {
 		return custom
 	}
-	home, err := os.UserHomeDir()
+	home, err := UserHomeDir()
 	if err != nil || home == "" {
 		return filepath.Join(os.TempDir(), fmt.Sprintf("1password-cli-cache-%d", os.Getuid()), "config.json")
 	}

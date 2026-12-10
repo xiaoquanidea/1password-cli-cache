@@ -13,7 +13,7 @@ import (
 	"github.com/xiaoquanidea/1password-cli-cache/internal/vaultindex"
 )
 
-var DaemonVersion = "0.9.4"
+var DaemonVersion = "0.9.5"
 
 const (
 	ProtocolVersion = 4
@@ -27,7 +27,7 @@ const (
 
 // DefaultSocketPath returns the standard production daemon socket path (ignoring OP_CACHE_SOCK).
 func DefaultSocketPath() string {
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
+	if home, err := config.UserHomeDir(); err == nil && home != "" {
 		p := filepath.Join(home, "Library", "Caches", "op-cache", "d.sock")
 		if len(p) <= 96 {
 			return p

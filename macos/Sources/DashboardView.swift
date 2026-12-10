@@ -1100,6 +1100,7 @@ struct DashboardView: View {
                                         Task { await service.clearCache() }
                                     }
                                     .modifier(TahoeRegularButtonModifier())
+                                    .controlSize(.large)
                                     .disabled(service.isBusy)
                                 }
 
@@ -1117,7 +1118,7 @@ struct DashboardView: View {
                                             Text("授权中…")
                                         }
                                     } else {
-                                        Text(service.status?.snapshot?.active == true ? "更新授权" : "一键提前授权")
+                                        Text("一键提前授权")
                                     }
                                 }
                                 .modifier(TahoeProminentButtonModifier())
@@ -1901,7 +1902,7 @@ struct DashboardView: View {
                             settingsRow(
                                 title: "自定义保留时长",
                                 subtitle: "支持如 90m、6h 等自定义时长",
-                                hint: "为「临时单条保留时长」设置上方预设之外的自定义时间（如 45m、6h，最长 12h）。"
+                                hint: "为「临时单条保留时长」设置上方预设之外的自定义时间（如 45m、6h，最长 24h）。"
                             ) {
                                 HStack(spacing: 8) {
                                     TextField("如 6h / 90m", text: $customTTLInput)
@@ -1915,7 +1916,7 @@ struct DashboardView: View {
                                         Text("应用").padding(.horizontal, 6)
                                     }
                                     .modifier(TahoeRegularButtonModifier())
-                                    .controlSize(.regular)
+                                    .controlSize(.large)
                                     .disabled(service.isBusy || customTTLInput.trimmingCharacters(in: .whitespaces).isEmpty)
                                 }
                             }

@@ -16,6 +16,10 @@ cask "1password-cli-cache" do
     run "/usr/bin/xattr",
         args:         ["-dr", "com.apple.quarantine", "{{appdir}}/1Password CLI Cache.app", "{{staged_path}}"],
         must_succeed: false
+    mkdir_p "~/.local/bin"
+    symlink "bin/1password-cli-cache", "~/.local/bin/op",
+            source_base: :homebrew_prefix,
+            overwrite:   true
     run "bin/1password-cli-cache",
         base:           :homebrew_prefix,
         args:           ["shim", "install", "--shell"],
@@ -49,6 +53,7 @@ cask "1password-cli-cache" do
           must_succeed:   false,
           writable_paths: ["~/.local", "~/.zshrc", "~/.bashrc", "~/.bash_profile", "~/.config/fish"]
     end
+    remove "~/.local/bin/op", symlink_target_contains: "1password-cli-cache"
   end
 
   uninstall quit: "com.xiaoquanidea.1password-cli-cache"

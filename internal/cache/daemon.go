@@ -900,7 +900,7 @@ func (d *Daemon) handleStartPreauth(pr *PreauthRequest) Response {
 	}
 
 	cmd := exec.Command(self, args...)
-	home, _ := os.UserHomeDir()
+	home, _ := config.UserHomeDir()
 	basePath := fmt.Sprintf("%s/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", home)
 	if curPath := os.Getenv("PATH"); curPath != "" {
 		basePath = basePath + ":" + curPath
