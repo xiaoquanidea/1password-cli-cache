@@ -125,6 +125,7 @@ struct CacheConfig: Codable, Equatable {
     var preauthScope: String
     var preauthTTLSeconds: Int64
     var preauthKeepOnLock: Bool
+    var sshAgentEnabled: Bool
     var knownOpVersion: String
 
     enum CodingKeys: String, CodingKey {
@@ -139,6 +140,7 @@ struct CacheConfig: Codable, Equatable {
         case preauthScope = "preauth_scope"
         case preauthTTLSeconds = "preauth_ttl_seconds"
         case preauthKeepOnLock = "preauth_keep_on_lock"
+        case sshAgentEnabled = "ssh_agent_enabled"
         case knownOpVersion = "known_op_version"
     }
 
@@ -154,6 +156,7 @@ struct CacheConfig: Codable, Equatable {
         preauthScope: "work",
         preauthTTLSeconds: 28800,
         preauthKeepOnLock: true,
+        sshAgentEnabled: false,
         knownOpVersion: ""
     )
 
@@ -169,6 +172,7 @@ struct CacheConfig: Codable, Equatable {
         preauthScope: String,
         preauthTTLSeconds: Int64,
         preauthKeepOnLock: Bool,
+        sshAgentEnabled: Bool = false,
         knownOpVersion: String
     ) {
         self.enabled = enabled
@@ -182,6 +186,7 @@ struct CacheConfig: Codable, Equatable {
         self.preauthScope = preauthScope
         self.preauthTTLSeconds = preauthTTLSeconds
         self.preauthKeepOnLock = preauthKeepOnLock
+        self.sshAgentEnabled = sshAgentEnabled
         self.knownOpVersion = knownOpVersion
     }
 
@@ -199,6 +204,7 @@ struct CacheConfig: Codable, Equatable {
         self.preauthScope = try c.decodeIfPresent(String.self, forKey: .preauthScope) ?? d.preauthScope
         self.preauthTTLSeconds = try c.decodeIfPresent(Int64.self, forKey: .preauthTTLSeconds) ?? d.preauthTTLSeconds
         self.preauthKeepOnLock = try c.decodeIfPresent(Bool.self, forKey: .preauthKeepOnLock) ?? d.preauthKeepOnLock
+        self.sshAgentEnabled = try c.decodeIfPresent(Bool.self, forKey: .sshAgentEnabled) ?? d.sshAgentEnabled
         self.knownOpVersion = try c.decodeIfPresent(String.self, forKey: .knownOpVersion) ?? d.knownOpVersion
     }
 }
@@ -295,6 +301,9 @@ struct StatusPayload: Codable, Equatable {
     let todayHits: UInt64
     let todayMisses: UInt64
     let socket: String
+    let sshAgentSocket: String
+    let sshAgentActive: Bool
+    let sshAgentKeys: Int
     let configPath: String
     let realOp: String
     var realOpVersion: String
@@ -323,6 +332,9 @@ struct StatusPayload: Codable, Equatable {
         case todayHits = "today_hits"
         case todayMisses = "today_misses"
         case socket
+        case sshAgentSocket = "ssh_agent_socket"
+        case sshAgentActive = "ssh_agent_active"
+        case sshAgentKeys = "ssh_agent_keys"
         case configPath = "config_path"
         case realOp = "real_op"
         case realOpVersion = "real_op_version"
@@ -353,6 +365,9 @@ struct StatusPayload: Codable, Equatable {
         self.todayHits = try c.decodeIfPresent(UInt64.self, forKey: .todayHits) ?? 0
         self.todayMisses = try c.decodeIfPresent(UInt64.self, forKey: .todayMisses) ?? 0
         self.socket = try c.decodeIfPresent(String.self, forKey: .socket) ?? ""
+        self.sshAgentSocket = try c.decodeIfPresent(String.self, forKey: .sshAgentSocket) ?? ""
+        self.sshAgentActive = try c.decodeIfPresent(Bool.self, forKey: .sshAgentActive) ?? false
+        self.sshAgentKeys = try c.decodeIfPresent(Int.self, forKey: .sshAgentKeys) ?? 0
         self.configPath = try c.decodeIfPresent(String.self, forKey: .configPath) ?? ""
         self.realOp = try c.decodeIfPresent(String.self, forKey: .realOp) ?? ""
         self.realOpVersion = try c.decodeIfPresent(String.self, forKey: .realOpVersion) ?? ""
@@ -390,6 +405,23 @@ private final class LockedDataBox: @unchecked Sendable {
     }
 }
 
+private final class LockedCommandResultBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: CommandResult?
+
+    func set(_ result: CommandResult) {
+        lock.lock()
+        value = result
+        lock.unlock()
+    }
+
+    func get() -> CommandResult? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
 @MainActor
 final class CacheService: ObservableObject {
     @Published var status: StatusPayload?
@@ -405,13 +437,23 @@ final class CacheService: ObservableObject {
     private var started: Bool = false
     private var observers: [NSObjectProtocol] = []
     private var wsObservers: [NSObjectProtocol] = []
+    private var appObservers: [NSObjectProtocol] = []
+    private var autoRefreshTask: Task<Void, Never>?
+    private var lastRefreshCompletedAt: Date = .distantPast
     private var feedbackClearTask: Task<Void, Never>?
     private var refreshSeq: UInt64 = 0
+    private var configUpdateSeq: UInt64 = 0
+    private var lastConfigTask: Task<Void, Never>?
+    private var deletingIDs: Set<String> = []
     private var lastFullOpCheck: Date = .distantPast
     private var detectedRealOpVersion: String?
     private var lastSyncClearTime: Date = .distantPast
     private var wasPreauthRunning: Bool = false
+    private var wasDaemonRunning: Bool = false
     private var scheduledExpiryCreatedAt: String = ""
+    var keepDaemonOnTerminate: Bool = false
+    private var didCleanTerminate: Bool = false
+    private var lastSSHHealAttemptAt: Date = .distantPast
 
     private static var hasNotificationBundle: Bool {
         Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
@@ -428,7 +470,7 @@ final class CacheService: ObservableObject {
 
     var preauthQuickLabel: String {
         let dur = Self.formatShortTTL(config.preauthTTLSeconds)
-        return config.preauthKeepOnLock ? "\(dur) · 挂机锁屏保留" : dur
+        return config.preauthKeepOnLock ? "\(dur) · 锁屏后继续生效" : dur
     }
 
     init() {
@@ -439,15 +481,35 @@ final class CacheService: ObservableObject {
         guard !started else { return }
         started = true
         setupSystemEventObservers()
-        Task { await refresh(checkOpVersion: true) }
+        autoRefreshTask = Task { [weak self] in
+            guard let self else { return }
+            await self.refresh(checkOpVersion: true)
+            // If SSH Agent proxy is enabled, ensure the background daemon is running on app launch.
+            if self.config.sshAgentEnabled && self.status?.running != true {
+                await self.startDaemon()
+            }
+            while !Task.isCancelled {
+                let ns: UInt64 = self.isPreauthRunning ? 1_000_000_000 : 10_000_000_000
+                try? await Task.sleep(nanoseconds: ns)
+                guard !Task.isCancelled else { break }
+                // Skip if foreground Dashboard/Popover just refreshed recently.
+                if Date().timeIntervalSince(self.lastRefreshCompletedAt) >= 4.0 {
+                    await self.refresh()
+                }
+            }
+        }
     }
 
     deinit {
+        autoRefreshTask?.cancel()
         for obs in observers {
             DistributedNotificationCenter.default().removeObserver(obs)
         }
         for obs in wsObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        for obs in appObservers {
+            NotificationCenter.default.removeObserver(obs)
         }
     }
 
@@ -534,11 +596,25 @@ final class CacheService: ObservableObject {
                     showFeedback("预授权就绪：已加密装入 \(snap.itemCount) 条凭据\(lockHint)", isError: false)
                 }
             }
+            let daemonCrashed = wasDaemonRunning && !decoded.running
+            wasDaemonRunning = decoded.running
             wasPreauthRunning = nowRunning
             self.status = decoded
             self.config = decoded.config
             self.launchAtLogin = SMAppService.mainApp.status == .enabled
+            self.lastRefreshCompletedAt = Date()
             syncExpiryNotification(decoded.snapshot)
+            if daemonCrashed && decoded.config.sshAgentEnabled {
+                // Daemon died unexpectedly: restore default 1Password SSH config & failover socket
+                // only if no replacement daemon has already acquired daemon.lock.
+                Task { _ = await self.runCLI(["ssh-agent", "restore", "--if-stopped"], timeoutSeconds: 3.0) }
+            } else if decoded.running && decoded.config.sshAgentEnabled && !decoded.sshAgentActive &&
+                        Date().timeIntervalSince(lastSSHHealAttemptAt) >= 30.0 {
+                // Self-heal: if SSH Agent proxy is enabled and daemon is running but proxy isn't active,
+                // ask daemon to resync its SSH Agent listener & ~/.ssh/config Match exec block.
+                lastSSHHealAttemptAt = Date()
+                Task { _ = await self.runCLI(["config", "set", "--ssh-agent=true"], timeoutSeconds: 3.0) }
+            }
         } catch {
             showFeedback("解析状态失败：\(error.localizedDescription)", isError: true)
         }
@@ -555,11 +631,27 @@ final class CacheService: ObservableObject {
         preauthScope: String? = nil,
         preauthTTL: String? = nil,
         preauthKeepOnLock: Bool? = nil,
+        sshAgentEnabled: Bool? = nil,
         notice: String? = nil
     ) async -> Bool {
-        guard !isBusy else { return false }
-        beginBusy()
-        defer { endBusy() }
+        // Optimistically update local config immediately so switches/pickers never bounce or flash.
+        var nextConfig = self.config
+        if let enabled { nextConfig.enabled = enabled }
+        if let ttl, let secs = Self.parseDurationSeconds(ttl) { nextConfig.ttlSeconds = secs }
+        if let listTTL, let secs = Self.parseDurationSeconds(listTTL) { nextConfig.listTTLSeconds = secs }
+        if let inflight, let secs = Self.parseDurationSeconds(inflight) { nextConfig.inflightTimeoutSeconds = secs }
+        if let maxEntries { nextConfig.maxEntries = maxEntries }
+        if let clearOnLock { nextConfig.clearOnScreenLock = clearOnLock }
+        if let preauthScope { nextConfig.preauthScope = preauthScope }
+        if let preauthTTL, let secs = Self.parseDurationSeconds(preauthTTL) { nextConfig.preauthTTLSeconds = secs }
+        if let preauthKeepOnLock { nextConfig.preauthKeepOnLock = preauthKeepOnLock }
+        if let sshAgentEnabled { nextConfig.sshAgentEnabled = sshAgentEnabled }
+        self.config = nextConfig
+
+        // Invalidate any in-flight background status poll so stale state cannot overwrite optimistic UI.
+        refreshSeq &+= 1
+        configUpdateSeq &+= 1
+        let myConfigSeq = configUpdateSeq
 
         var args = ["config", "set"]
         if let enabled { args.append("--enabled=\(enabled ? "true" : "false")") }
@@ -571,19 +663,58 @@ final class CacheService: ObservableObject {
         if let preauthScope { args.append("--preauth-scope=\(preauthScope)") }
         if let preauthTTL { args.append("--preauth-ttl=\(preauthTTL)") }
         if let preauthKeepOnLock { args.append("--preauth-keep-on-lock=\(preauthKeepOnLock ? "true" : "false")") }
+        if let sshAgentEnabled { args.append("--ssh-agent=\(sshAgentEnabled ? "true" : "false")") }
 
-        let res = await runCLI(args)
+        let previousTask = lastConfigTask
+        let resultBox = LockedCommandResultBox()
+        let task = Task { [weak self] in
+            await previousTask?.value
+            guard let self else { return }
+            let res = await self.runCLI(args)
+            resultBox.set(res)
+        }
+        lastConfigTask = task
+        await task.value
+
+        guard let res = resultBox.get() else { return false }
         if res.exitCode != 0 {
             let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             showFeedback(msg.isEmpty ? "更新配置失败" : msg, isError: true)
-            await refresh()
+            if myConfigSeq == configUpdateSeq {
+                await refresh()
+            }
             return false
         }
-        await refresh()
-        if let notice {
-            showFeedback(notice, isError: false)
+        if myConfigSeq == configUpdateSeq {
+            await refresh()
+            if let notice {
+                showFeedback(notice, isError: false)
+            }
         }
         return true
+    }
+
+    private static func parseDurationSeconds(_ raw: String) -> Int64? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let plain = Int64(s), plain > 0 { return plain }
+        var total: Int64 = 0
+        var numBuf = ""
+        for ch in s {
+            if ch.isNumber {
+                numBuf.append(ch)
+            } else {
+                guard let val = Int64(numBuf) else { return nil }
+                numBuf = ""
+                switch ch {
+                case "h": total += val * 3600
+                case "m": total += val * 60
+                case "s": total += val
+                default: return nil
+                }
+            }
+        }
+        if !numBuf.isEmpty { return nil }
+        return total > 0 ? total : nil
     }
 
     func resetConfig() async {
@@ -615,9 +746,10 @@ final class CacheService: ObservableObject {
     }
 
     func deleteEntry(id: String) async {
-        guard !isBusy else { return }
-        beginBusy()
-        defer { endBusy() }
+        guard !deletingIDs.contains(id) else { return }
+        deletingIDs.insert(id)
+        defer { deletingIDs.remove(id) }
+        refreshSeq &+= 1
         let res = await runCLI(["delete", id])
         await refresh()
         if res.exitCode == 0 {
@@ -628,13 +760,14 @@ final class CacheService: ObservableObject {
     }
 
     func deleteSnapshotItem(id: String, title: String) async {
-        guard !isBusy else { return }
-        beginBusy()
-        defer { endBusy() }
+        guard !deletingIDs.contains(id) else { return }
+        deletingIDs.insert(id)
+        defer { deletingIDs.remove(id) }
+        refreshSeq &+= 1
         let res = await runCLI(["delete-index", id])
         await refresh()
         if res.exitCode == 0 {
-            showFeedback("已从预授权索引移出「\(title)」（后续访问将重新触发指纹）", isError: false)
+            showFeedback("已移出「\(title)」，下次读取将重新验证指纹", isError: false)
         } else {
             showFeedback("移出失败：\(res.stderr)", isError: true)
         }
@@ -748,10 +881,59 @@ final class CacheService: ObservableObject {
     }
 
     func stopDaemonAndQuit() {
-        cancelExpiryNotification()
-        let sock = status?.socket.isEmpty == false ? status!.socket : defaultSocketPath
-        _ = Self.sendDirectSocketCommand(sockPath: sock, jsonLine: "{\"op\":\"shutdown\"}\n")
+        keepDaemonOnTerminate = false
+        performCleanStopAndRestore()
         NSApplication.shared.terminate(nil)
+    }
+
+    func handleAppWillTerminate() {
+        guard !keepDaemonOnTerminate else { return }
+        if config.sshAgentEnabled {
+            // If user quits the App via Cmd+Q / Dock Quit (not "仅退出菜单栏"), cleanly stop daemon
+            // (waiting for exit) and restore default 1Password SSH config + failover socket.
+            performCleanStopAndRestore()
+        } else if status?.running != true && !didCleanTerminate {
+            didCleanTerminate = true
+            runCLISync(["ssh-agent", "restore", "--if-stopped"])
+        }
+    }
+
+    private func performCleanStopAndRestore() {
+        guard !didCleanTerminate else { return }
+        didCleanTerminate = true
+        cancelExpiryNotification()
+        // `stop` cleanly shuts down the daemon, waits for exit, restores ~/.ssh/config,
+        // and installs the failover symlink with zero race against UnixListener.Close().
+        if !runCLISync(["stop"], timeoutSeconds: 3.5) {
+            let sock = status?.socket.isEmpty == false ? status!.socket : defaultSocketPath
+            _ = Self.sendDirectSocketCommand(sockPath: sock, jsonLine: "{\"op\":\"shutdown\"}\n")
+            _ = runCLISync(["ssh-agent", "restore"], timeoutSeconds: 1.5)
+        }
+    }
+
+    @discardableResult
+    private func runCLISync(_ args: [String], timeoutSeconds: Double = 2.0) -> Bool {
+        let bin = cliBinaryPath
+        guard FileManager.default.isExecutableFile(atPath: bin) else { return false }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: bin)
+        process.arguments = args
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+        do {
+            try process.run()
+            let deadline = Date().addingTimeInterval(timeoutSeconds)
+            while process.isRunning && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            if process.isRunning {
+                process.terminate()
+                return false
+            }
+            return process.terminationStatus == 0
+        } catch {
+            return false
+        }
     }
 
     func setLaunchAtLogin(_ enable: Bool) {
@@ -884,6 +1066,18 @@ final class CacheService: ObservableObject {
             }
         }
         wsObservers.append(wakeObs)
+
+        let activeObs = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                Task { await self.refresh() }
+            }
+        }
+        appObservers.append(activeObs)
     }
 
     private func clearSynchronouslyOnSystemEvent() {
@@ -962,7 +1156,7 @@ final class CacheService: ObservableObject {
         }
     }
 
-    private func showFeedback(_ message: String, isError: Bool) {
+    func showFeedback(_ message: String, isError: Bool = false) {
         feedbackMessage = message
         feedbackIsError = isError
         feedbackClearTask?.cancel()

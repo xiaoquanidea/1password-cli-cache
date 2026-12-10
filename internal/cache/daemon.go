@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/xiaoquanidea/1password-cli-cache/internal/config"
+	"github.com/xiaoquanidea/1password-cli-cache/internal/sshagent"
 	"github.com/xiaoquanidea/1password-cli-cache/internal/vaultindex"
 )
 
@@ -39,6 +40,7 @@ type encryptedSnapshot struct {
 	tagsFilter  []string
 	index       *vaultindex.IndexState
 	cipherItems map[string]snapshotItem
+	sshPubKeys  map[string]sshagent.PublicKeyEntry
 	totalBytes  int64
 	createdAt   time.Time
 	expiresAt   time.Time
@@ -107,6 +109,8 @@ type Daemon struct {
 
 	lockFile  *os.File
 	listener  net.Listener
+	sshSyncMu sync.Mutex
+	sshServer *sshagent.Server
 	stopCh    chan struct{}
 	stoppedCh chan struct{}
 	stopOnce  sync.Once
@@ -325,6 +329,8 @@ func (d *Daemon) Start() error {
 	d.lockFile = lf
 	d.listener = ln
 
+	d.syncSSHAgent(true)
+
 	go d.sweepLoop()
 	go d.acceptLoop()
 	return nil
@@ -383,6 +389,7 @@ func (d *Daemon) Stop() {
 		d.mu.Unlock()
 
 		killPreauthProcess(pgid, pid)
+		d.syncSSHAgent(false)
 
 		_ = os.Remove(d.sockPath)
 		if d.lockFile != nil {
@@ -522,7 +529,7 @@ func (d *Daemon) handleConn(conn net.Conn) {
 		d.handleCancelPreauth()
 		d.writeResp(conn, Response{Status: "ok"})
 	case "abort":
-		resp := d.handleAbort(req.Key, req.Token)
+		resp := d.handleAbort(req)
 		d.writeResp(conn, resp)
 	case "clear":
 		caller := resolveCallerName(callerPID)
@@ -693,6 +700,8 @@ func (d *Daemon) handlePut(req Request) Response {
 		}
 		d.totalBytes += int64(len(req.Data))
 		d.appendEventLocked(now, in.caller, req.Summary, req.TargetHint, "miss", len(req.Data))
+	} else {
+		d.appendEventLocked(time.Now(), in.caller, req.Summary, req.TargetHint, "miss", len(req.Data))
 	}
 
 	return Response{Status: "ok"}
@@ -738,14 +747,20 @@ func (d *Daemon) evictOldestLocked() bool {
 	return true
 }
 
-func (d *Daemon) handleAbort(key, token string) Response {
-	if key == "" || token == "" {
+func (d *Daemon) handleAbort(req Request) Response {
+	if req.Key == "" || req.Token == "" {
 		return Response{Status: "ok"}
 	}
 	d.mu.Lock()
-	if in, ok := d.inflight[key]; ok && in.token == token {
+	if in, ok := d.inflight[req.Key]; ok && in.token == req.Token {
 		close(in.done)
-		delete(d.inflight, key)
+		delete(d.inflight, req.Key)
+		// Keep recent_events consistent with todayMisses/hourly misses recorded in handleAcquire.
+		cmd := strings.TrimSpace(req.Summary)
+		if cmd == "" {
+			cmd = "op"
+		}
+		d.appendEventLocked(time.Now(), in.caller, cmd, req.TargetHint, "miss", 0)
 	}
 	d.mu.Unlock()
 	return Response{Status: "ok"}
@@ -1059,6 +1074,7 @@ func (d *Daemon) handlePutSnapshot(payload *vaultindex.SnapshotPayload, caller s
 	d.initSnapshotKeyLocked()
 
 	cipherItems := make(map[string]snapshotItem, len(payload.ItemFullJSONs))
+	sshPubKeys := make(map[string]sshagent.PublicKeyEntry)
 	var snapBytes int64
 	budgetTruncated := false
 	for id, plain := range payload.ItemFullJSONs {
@@ -1081,6 +1097,10 @@ func (d *Daemon) handlePutSnapshot(payload *vaultindex.SnapshotPayload, caller s
 			return Response{Status: "error", Error: "encrypt snapshot item failed"}
 		}
 		cipherItems[id] = snapshotItem{ciphertext: sealed, plainSize: len(plain)}
+		if pubEntry, ok := sshagent.ExtractPublicKeyFromOpJSON(plain); ok {
+			pubEntry.ItemID = id
+			sshPubKeys[string(pubEntry.Blob)] = pubEntry
+		}
 		snapBytes += need
 	}
 
@@ -1113,6 +1133,7 @@ func (d *Daemon) handlePutSnapshot(payload *vaultindex.SnapshotPayload, caller s
 			Items:        keptMeta,
 		},
 		cipherItems: cipherItems,
+		sshPubKeys:  sshPubKeys,
 		totalBytes:  snapBytes,
 		createdAt:   now,
 		expiresAt:   now.Add(time.Duration(ttlSecs) * time.Second),
@@ -1155,6 +1176,11 @@ func (d *Daemon) handleDeleteSnapshotItem(itemID, caller string) bool {
 	}
 	zeroBytes(si.ciphertext)
 	delete(d.snapshot.cipherItems, itemID)
+	for blobKey, pub := range d.snapshot.sshPubKeys {
+		if pub.ItemID == itemID {
+			delete(d.snapshot.sshPubKeys, blobKey)
+		}
+	}
 
 	title := itemID
 	nextItems := make([]vaultindex.ItemMeta, 0, len(d.snapshot.index.Items))
@@ -1327,6 +1353,7 @@ func (d *Daemon) handleReloadConfig() *DaemonStats {
 		}
 	}
 	d.mu.Unlock()
+	d.syncSSHAgent(true)
 	return d.handleStatus()
 }
 
@@ -1403,6 +1430,16 @@ func (d *Daemon) handleStatus() *DaemonStats {
 		d.preauthProgress.LastError = ""
 		progCopy.LastError = ""
 	}
+	sshActive := d.sshServer != nil
+	sshKeys := 0
+	if d.snapshot != nil && d.cfg.Enabled && d.cfg.SSHAgentEnabled {
+		sshKeys = len(d.snapshot.sshPubKeys)
+	}
+	sshSock := ""
+	if sshActive {
+		sshSock = d.sshServer.SocketPath()
+	}
+
 	return &DaemonStats{
 		DaemonVersion:     DaemonVersion,
 		ProtocolVersion:   ProtocolVersion,
@@ -1418,6 +1455,9 @@ func (d *Daemon) handleStatus() *DaemonStats {
 		TodayHits:         d.todayHits,
 		TodayMisses:       d.todayMisses,
 		Socket:            d.sockPath,
+		SSHAgentSocket:    sshSock,
+		SSHAgentActive:    sshActive,
+		SSHAgentKeys:      sshKeys,
 		Config:            d.cfg,
 		Snapshot:          snapSummary,
 		PreauthProgress:   &progCopy,

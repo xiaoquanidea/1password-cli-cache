@@ -36,12 +36,14 @@ install: build
 
 uninstall:
 	-"$(INSTALL_DIR)/$(BINARY)" stop 2>/dev/null || true
+	-"$(INSTALL_DIR)/$(BINARY)" ssh-agent restore 2>/dev/null || true
 	rm -f "$(INSTALL_DIR)/op" "$(INSTALL_DIR)/$(BINARY)"
 	@echo "Removed $(INSTALL_DIR)/op and $(INSTALL_DIR)/$(BINARY)"
 
 build-app:
 	@rm -rf "bin/$(APP_NAME)"
 	@mkdir -p "bin/$(APP_NAME)/Contents/MacOS" "bin/$(APP_NAME)/Contents/Resources"
+	@touch bin/.metadata_never_index
 	cp macos/Info.plist "bin/$(APP_NAME)/Contents/Info.plist"
 	cp macos/Resources/AppIcon.icns "bin/$(APP_NAME)/Contents/Resources/AppIcon.icns"
 	swiftc -O -parse-as-library -target $$(uname -m)-apple-macosx13.0 \
@@ -76,12 +78,13 @@ install-app: build-app
 		mv "$(APP_INSTALL_DIR)/$(APP_NAME)" "$(APP_INSTALL_DIR)/$(APP_NAME).old"; \
 	fi; \
 	mv "$(APP_INSTALL_DIR)/$(APP_NAME).tmp" "$(APP_INSTALL_DIR)/$(APP_NAME)"; \
-	rm -rf "$(APP_INSTALL_DIR)/$(APP_NAME).old"; \
+	rm -rf "$(APP_INSTALL_DIR)/$(APP_NAME).old" "bin/$(APP_NAME)"; \
 	touch "$(APP_INSTALL_DIR)/$(APP_NAME)"; \
 	if [ "$$WAS_RUNNING" = "1" ]; then open -a "$(APP_INSTALL_DIR)/$(APP_NAME)"; fi
 	@echo "Installed $(APP_INSTALL_DIR)/$(APP_NAME)"
 
 uninstall-app:
+	-"$(INSTALL_DIR)/$(BINARY)" ssh-agent restore 2>/dev/null || true
 	-pkill -x "$(APP_EXEC)" 2>/dev/null || true
 	rm -f "$(HOME)/Library/LaunchAgents/com.xiaoquanidea.1password-cli-cache.app.plist"
 	rm -rf "$(APP_INSTALL_DIR)/$(APP_NAME)"

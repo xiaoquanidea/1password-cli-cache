@@ -22,6 +22,7 @@ import (
 	"github.com/xiaoquanidea/1password-cli-cache/internal/config"
 	"github.com/xiaoquanidea/1password-cli-cache/internal/ptyrun"
 	"github.com/xiaoquanidea/1password-cli-cache/internal/realop"
+	"github.com/xiaoquanidea/1password-cli-cache/internal/sshagent"
 	"github.com/xiaoquanidea/1password-cli-cache/internal/vaultindex"
 	"github.com/xiaoquanidea/1password-cli-cache/internal/wrapper"
 )
@@ -44,6 +45,9 @@ type statusJSON struct {
 	TodayHits        uint64                    `json:"today_hits"`
 	TodayMisses      uint64                    `json:"today_misses"`
 	Socket           string                    `json:"socket"`
+	SSHAgentSocket   string                    `json:"ssh_agent_socket,omitempty"`
+	SSHAgentActive   bool                      `json:"ssh_agent_active,omitempty"`
+	SSHAgentKeys     int                       `json:"ssh_agent_keys,omitempty"`
 	ConfigPath       string                    `json:"config_path"`
 	RealOp           string                    `json:"real_op"`
 	RealOpVersion    string                    `json:"real_op_version"`
@@ -137,13 +141,20 @@ func runCLI(args []string) int {
 		return 0
 
 	case "stop":
+		cfg := config.Load()
 		if err := client.Shutdown(); err != nil {
+			cache.RestoreSSHAgentDefaults(sock, cfg)
 			fmt.Fprintf(os.Stderr, "1password-cli-cache is not running (%v)\n", err)
 			return 0
 		}
 		client.WaitStopped(3 * time.Second)
+		cache.BootoutDaemonLaunchd(sock)
+		cache.RestoreSSHAgentDefaultsIfStopped(sock, cfg)
 		fmt.Println("1password-cli-cache daemon stopped and memory shredded.")
 		return 0
+
+	case "ssh-agent":
+		return runSSHAgentCmd(client, sock, args[1:])
 
 	case "restart":
 		_ = client.Shutdown()
@@ -320,6 +331,9 @@ func runStatus(client *cache.Client, sock string, args []string) int {
 			out.TodayHits = stats.TodayHits
 			out.TodayMisses = stats.TodayMisses
 			out.Socket = stats.Socket
+			out.SSHAgentSocket = stats.SSHAgentSocket
+			out.SSHAgentActive = stats.SSHAgentActive
+			out.SSHAgentKeys = stats.SSHAgentKeys
 			out.Config = stats.Config
 			if stats.Snapshot != nil {
 				out.Snapshot = stats.Snapshot
@@ -1122,6 +1136,7 @@ func runConfig(client *cache.Client, args []string) int {
 			return 1
 		}
 		_, _ = client.ReloadConfig()
+		cache.RestoreSSHAgentDefaults(cache.SocketPath(), cfg)
 		fmt.Printf("Reset config to defaults at %s\n", config.Path())
 		return 0
 	}
@@ -1160,6 +1175,7 @@ func runConfig(client *cache.Client, args []string) int {
 		preauthScopeStr := fs.String("preauth-scope", "", "default preauth scope (work/dev/all)")
 		preauthTTLStr := fs.String("preauth-ttl", "", "default preauth duration (e.g. 4h, 8h, 12h)")
 		preauthKeepStr := fs.String("preauth-keep-on-lock", "", "default preauth keep-on-lock (true/false)")
+		sshAgentStr := fs.String("ssh-agent", "", "enable or disable integrated SSH Agent cache proxy (true/false)")
 
 		if err := fs.Parse(args[1:]); err != nil {
 			return 2
@@ -1167,6 +1183,8 @@ func runConfig(client *cache.Client, args []string) int {
 
 		cfg := config.Load()
 		justDisabled := false
+		sshAgentToggled := false
+		sshAgentWant := cfg.SSHAgentEnabled
 		if *enabledStr != "" {
 			v, err := strconv.ParseBool(*enabledStr)
 			if err != nil {
@@ -1240,6 +1258,26 @@ func runConfig(client *cache.Client, args []string) int {
 			}
 			cfg.PreauthKeepOnLock = v
 		}
+		if *sshAgentStr != "" {
+			v, err := strconv.ParseBool(*sshAgentStr)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "invalid --ssh-agent %q: %v\n", *sshAgentStr, err)
+				return 2
+			}
+			cfg.SSHAgentEnabled = v
+			sshAgentToggled = true
+			sshAgentWant = v
+			if v && strings.TrimSpace(cfg.SSHAgentUpstream) == "" {
+				if cfgPath := cache.EffectiveSSHConfigPath(); cfgPath != "" {
+					if detected, err := sshagent.EnableSSHConfig(cfgPath, sshagent.ProxySocketPath(cache.SocketPath())); err == nil && detected != "" {
+						cfg.SSHAgentUpstream = detected
+					}
+				}
+				if strings.TrimSpace(cfg.SSHAgentUpstream) == "" {
+					cfg.SSHAgentUpstream = sshagent.DefaultUpstreamSocket()
+				}
+			}
+		}
 
 		if err := config.Save(cfg); err != nil {
 			fmt.Fprintf(os.Stderr, "save config failed: %v\n", err)
@@ -1248,7 +1286,17 @@ func runConfig(client *cache.Client, args []string) int {
 		if justDisabled {
 			_, _ = client.ClearWithReason("暂停缓存自动清空")
 		}
+		if sshAgentToggled && sshAgentWant {
+			if err := client.EnsureRunning(); err != nil {
+				cache.RestoreSSHAgentDefaults(cache.SocketPath(), cfg)
+				fmt.Fprintf(os.Stderr, "failed to start daemon for ssh-agent: %v\n", err)
+				return 1
+			}
+		}
 		_, _ = client.ReloadConfig()
+		if sshAgentToggled && !sshAgentWant {
+			cache.RestoreSSHAgentDefaults(cache.SocketPath(), cfg)
+		}
 
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
@@ -1311,6 +1359,30 @@ func runDoctor(client *cache.Client, sock string) int {
 		}
 	} else {
 		fmt.Printf("[INFO] macOS App not installed at %s\n", appPath)
+	}
+
+	cfg := config.Load()
+	proxySock := sshagent.ProxySocketPath(sock)
+	sshCfgPath := cache.EffectiveSSHConfigPath()
+	if cfg.SSHAgentEnabled {
+		managed := sshagent.IsSSHConfigManaged(sshCfgPath)
+		if stats, err := client.Status(); err == nil && stats.SSHAgentActive {
+			fmt.Printf("[OK]   SSH Agent proxy active (%d cached key(s), socket: %s, ssh_config managed=%v)\n",
+				stats.SSHAgentKeys, proxySock, managed)
+		} else {
+			fmt.Printf("[WARN] SSH Agent enabled in config but proxy not active (socket: %s, ssh_config managed=%v)\n",
+				proxySock, managed)
+		}
+		if out, err := exec.Command("ssh", "-G", "github.com").Output(); err == nil {
+			for _, line := range strings.Split(string(out), "\n") {
+				if strings.HasPrefix(strings.ToLower(strings.TrimSpace(line)), "identityagent ") {
+					fmt.Printf("[INFO] Live 'ssh -G github.com' -> %s\n", strings.TrimSpace(line))
+					break
+				}
+			}
+		}
+	} else {
+		fmt.Printf("[INFO] SSH Agent proxy disabled (enable via App Settings or '1password-cli-cache ssh-agent enable')\n")
 	}
 
 	fmt.Println("[NOTE] Passthrough commands (not cached): op run, op inject, op document get, op plugin run, --otp")
@@ -1552,6 +1624,58 @@ func resolveStableSelfPath(home string) string {
 	return "/opt/homebrew/bin/1password-cli-cache"
 }
 
+func runSSHAgentCmd(client *cache.Client, sock string, args []string) int {
+	sub := "status"
+	if len(args) > 0 {
+		sub = strings.ToLower(strings.TrimSpace(args[0]))
+	}
+	switch sub {
+	case "enable":
+		return runConfig(client, []string{"set", "--ssh-agent=true"})
+	case "disable":
+		return runConfig(client, []string{"set", "--ssh-agent=false"})
+	case "restore":
+		cfg := config.Load()
+		ifStopped := false
+		for _, a := range args[1:] {
+			if a == "--if-stopped" {
+				ifStopped = true
+			}
+		}
+		if ifStopped {
+			if cache.RestoreSSHAgentDefaultsIfStopped(sock, cfg) {
+				fmt.Println("Restored default SSH Agent configuration and failover socket.")
+			} else {
+				fmt.Println("Daemon is currently running; skipped restore.")
+			}
+			return 0
+		}
+		cache.RestoreSSHAgentDefaults(sock, cfg)
+		fmt.Println("Restored default SSH Agent configuration and failover socket.")
+		return 0
+	case "status":
+		cfg := config.Load()
+		stats, err := client.Status()
+		proxySock := sshagent.ProxySocketPath(sock)
+		upstream := cache.EffectiveSSHUpstream(cfg)
+		active := err == nil && stats != nil && stats.SSHAgentActive
+		keys := 0
+		if err == nil && stats != nil {
+			keys = stats.SSHAgentKeys
+		}
+		fmt.Printf("Enabled:     %v\n", cfg.SSHAgentEnabled)
+		fmt.Printf("Active:      %v\n", active)
+		fmt.Printf("Cached Keys: %d\n", keys)
+		fmt.Printf("Proxy Sock:  %s\n", proxySock)
+		fmt.Printf("Upstream:    %s\n", upstream)
+		fmt.Printf("SSH Config:  managed=%v (%s)\n", sshagent.IsSSHConfigManaged(cache.EffectiveSSHConfigPath()), cache.EffectiveSSHConfigPath())
+		return 0
+	default:
+		fmt.Fprintln(os.Stderr, "usage: 1password-cli-cache ssh-agent [enable|disable|restore|status]")
+		return 2
+	}
+}
+
 func runDaemon() {
 	cfg := config.Load()
 	d := cache.NewDaemonWithConfig(cache.SocketPath(), cfg)
@@ -1572,6 +1696,7 @@ Usage:
   1password-cli-cache clear                     Shred RAM key and clear all cached entries
   1password-cli-cache doctor                    Diagnose PATH, official op, daemon, and App status
   1password-cli-cache shim install|uninstall|status  Install/remove transparent ~/.local/bin/op shim (for Homebrew)
+  1password-cli-cache ssh-agent [enable|disable|restore|status]  Manage integrated SSH Agent cache proxy
   1password-cli-cache config show|set|reset|ack-op-version
   1password-cli-cache start|stop|restart        Manage background daemon
   1password-cli-cache real                      Print resolved path to official op binary

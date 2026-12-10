@@ -4,7 +4,7 @@
 
 # 1password-cli-cache
 
-**纯内存 AES-256-GCM 加密的 1Password CLI (`op`) 透明缓存层 + 原生 macOS 独立主窗口与菜单栏 App**
+**纯内存 AES-256-GCM 加密的 1Password CLI (`op`) & SSH Agent 缓存层 + 原生 macOS 液态玻璃 App**
 
 [![Release](https://img.shields.io/github/v/release/xiaoquanidea/1password-cli-cache?style=flat-square&logo=github)](https://github.com/xiaoquanidea/1password-cli-cache/releases)
 [![Build](https://img.shields.io/github/actions/workflow/status/xiaoquanidea/1password-cli-cache/release.yml?branch=main&style=flat-square&label=build)](https://github.com/xiaoquanidea/1password-cli-cache/actions/workflows/release.yml)
@@ -17,7 +17,7 @@
 
 ---
 
-专为多终端、自动化脚本及 AI Coding Agent 频繁在新子 Shell 中调用 `op` 导致反复弹出 Touch ID 指纹框的场景设计——无需拆分现有 `Private` 保险库，也无需给每个新项目维护 `.env` 引用文件。
+专为多终端、`ssh` / `git`、自动化脚本及 AI Coding Agent 频繁在新子 Shell 中调用 `op` 或 1Password SSH 密钥导致反复弹出 Touch ID 指纹框的场景设计——无需拆分现有 `Private` 保险库，也无需给每个新项目维护 `.env` 引用文件。
 
 ## 快速开始（Homebrew，推荐）
 
@@ -43,17 +43,20 @@ open -a "1Password CLI Cache"
 # 一键更新升级（自动更新软链接并重启守护进程）
 brew upgrade --cask 1password-cli-cache
 
-# 一键完全卸载（自动停止守护进程、清理软链接与 PATH 标记、退出 App）
+# 一键完全卸载（自动停止守护进程、还原 ~/.ssh/config、清理软链接与 PATH 标记、退出 App）
 brew uninstall --cask 1password-cli-cache
 ```
 
 ## 核心特性
 
 - **对所有终端、脚本与 AI 工具 100% 透明**：在 `~/.local/bin/op` 建立软链接（`PATH` 优先级高于 `/opt/homebrew/bin/op`），无需修改任何现有脚本或 Agent 提示词。
-- **一键预授权（离开电脑安心挂机）**：离开电脑前只需按 **1 次指纹**，在单个共享 PTY 会话中并发拉取所选范围（`work` / `dev` / `all`）并加密装入内存索引；自动跳过银行卡、信用卡、证件等高危资产并剥离实时 OTP。
-- **原生 macOS 独立主窗口 + 菜单栏 App**：
-  - 实时运行概览（今日免弹窗次数、命中率、内存占用、12 小时原生 Swift Charts 趋势图）。
-  - 全链路调用溯源（识别真实调用的 Agent / 脚本文件名 + 1Password 条目标题，绝不记录任何明文密码）。
+- **内置纯内存 SSH Agent 缓存代理（`ssh` / `git` 免弹指纹）**：
+  - 直接复用内存加密缓存中的 1Password SSH Key（支持 Ed25519 / RSA / ECDSA，私钥绝不落盘、签名后立即内存清零、零第三方 Go 依赖）。
+  - 通过 OpenSSH 原生 `Match exec` 在 `~/.ssh/config` 中动态路由，**完全不动你原本的 1Password `IdentityAgent` 配置**：仅在应用运行时走缓存代理，应用未启动、正常退出、崩溃或 `kill -9` 时均自动回退到 1Password 默认代理；关闭开关或卸载时整段无损还原 `~/.ssh/config`。
+- **一键提前授权（离开电脑安心挂机）**：离开电脑前只需按 **1 次指纹**，在单个共享 PTY 会话中并发拉取所选范围（`work` / `dev` / `all`）并加密装入内存索引；自动跳过银行卡、信用卡、证件等高危资产并剥离实时 OTP。
+- **原生 macOS Tahoe 液态玻璃主窗口 + 菜单栏 App**：
+  - 实时运行概览、可交互的 12 小时原生 Swift Charts 趋势图（悬停/点击下钻时段明细）、`⌘1`–`⌘5` 快捷键与弹窗详情页。
+  - 全链路调用溯源（识别真实调用的 Agent / 脚本文件名 / `ssh` + 1Password 条目标题，绝不记录任何明文密码）。
   - 透明查看内存中所有预授权索引与按需单条缓存，支持逐条精准移出。
   - macOS 锁屏、休眠、屏保与切换用户时同步直连 Unix Socket `<1ms` 擦除密钥（挂机模式下可保留预授权索引，同时仍立即清空按需临时缓存）。
   - 官方 `op` 版本变更自动提醒 + 预授权到期前 15 分钟系统通知。
@@ -79,7 +82,8 @@ brew uninstall --cask 1password-cli-cache
 1password-cli-cache delete <entry-id>          # 移出单条按需缓存
 1password-cli-cache clear                      # 立即碎纸清空全部缓存并轮换内存密钥
 1password-cli-cache shim install|uninstall|status  # 安装/卸载透明 ~/.local/bin/op 软链接
-1password-cli-cache doctor                     # 一键自检 PATH、官方 op、守护进程与 App 状态
+1password-cli-cache ssh-agent [enable|disable|restore|status]  # 管理内置 SSH Agent 缓存代理与 ~/.ssh/config
+1password-cli-cache doctor                     # 一键自检 PATH、官方 op、守护进程、SSH 代理与 App 状态
 1password-cli-cache config show|set|reset|ack-op-version
 1password-cli-cache start|stop|restart         # 管理后台守护进程
 1password-cli-cache real                       # 输出底层官方 op 真实路径
@@ -97,6 +101,7 @@ brew uninstall --cask 1password-cli-cache
 | `OP_CACHE_DEBUG=1` | 未设置 | 向 `stderr` 输出命中/未命中/透传诊断信息 |
 | `OP_REAL_BIN` | 自动探测 | 指定底层官方 `op` 路径 |
 | `OP_CACHE_SOCK` | `~/Library/Caches/op-cache/d.sock` | 覆盖 Unix Socket 路径 |
+| `OP_CACHE_SSH_CONFIG` | `~/.ssh/config` | 覆盖 SSH 配置文件路径（设为 `none` 可跳过修改） |
 
 ## 从源码编译安装
 

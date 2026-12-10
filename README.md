@@ -4,7 +4,7 @@
 
 # 1password-cli-cache
 
-**Pure in-memory AES-256-GCM read-through cache for 1Password CLI (`op`) + Native macOS Dashboard & Menu Bar App**
+**Pure in-memory AES-256-GCM cache for 1Password CLI (`op`) & SSH Agent + Native macOS Tahoe Liquid Glass App**
 
 [![Release](https://img.shields.io/github/v/release/xiaoquanidea/1password-cli-cache?style=flat-square&logo=github)](https://github.com/xiaoquanidea/1password-cli-cache/releases)
 [![Build](https://img.shields.io/github/actions/workflow/status/xiaoquanidea/1password-cli-cache/release.yml?branch=main&style=flat-square&label=build)](https://github.com/xiaoquanidea/1password-cli-cache/actions/workflows/release.yml)
@@ -17,7 +17,7 @@
 
 ---
 
-Eliminate repetitive Touch ID prompts when terminals, scripts, and AI coding agents invoke `op` across fresh subshells—without splitting your `Private` vault or maintaining per-project `.env` files.
+Eliminate repetitive Touch ID prompts when terminals, scripts, `ssh`/`git`, and AI coding agents invoke `op` or 1Password SSH keys across fresh subshells—without splitting your `Private` vault or maintaining per-project `.env` files.
 
 ## Quick Start (Homebrew)
 
@@ -43,17 +43,20 @@ open -a "1Password CLI Cache"
 # One-command upgrade (automatically refreshes shim & restarts daemon)
 brew upgrade --cask 1password-cli-cache
 
-# One-command uninstall (automatically stops daemon, removes shim & PATH block, quits App)
+# One-command uninstall (automatically stops daemon, restores ~/.ssh/config, removes shim & PATH block, quits App)
 brew uninstall --cask 1password-cli-cache
 ```
 
 ## Highlights
 
 - **100% Transparent to Terminals, Scripts & AI Agents**: Installs a lightweight shim at `~/.local/bin/op` ahead of `/opt/homebrew/bin/op` in `PATH`. All existing tools keep calling `op` with zero configuration changes.
+- **Integrated In-Memory SSH Agent Cache Proxy (Zero-Popup `ssh` / `git`)**:
+  - Signs Ed25519, RSA, and ECDSA SSH requests directly from encrypted RAM using your pre-authorized 1Password SSH keys (zero private keys ever touch disk, zero extra Go dependencies).
+  - Uses native OpenSSH `Match exec` dynamic routing in `~/.ssh/config` **without touching your original 1Password `IdentityAgent` line**—if the App is not running, quits, crashes, or is `kill -9`'d, SSH seamlessly falls back to 1Password's default agent. Turning off the toggle or uninstalling removes the block losslessly.
 - **One-Click Pre-Authorization (Unattended Mode)**: Authenticate with Touch ID **once** before stepping away from your Mac. Fetches your chosen scope (`work` / `dev` / `all`) in parallel over a single shared PTY into an encrypted in-memory index—automatically skipping financial/identity items and stripping live OTP codes.
-- **Native macOS Dashboard & Menu Bar App**:
-  - Live KPI overview & 12-hour Swift Charts hit/miss trend.
-  - Full caller attribution (resolves invoking Agent / script filename + real 1Password item title, never logging plaintext secrets).
+- **Native macOS Tahoe Liquid Glass Dashboard & Menu Bar App**:
+  - Live KPI overview, interactive 12-hour Swift Charts hit/miss trend (hover/click any hour to drill down), `⌘1`–`⌘5` tab shortcuts, and click-to-inspect detail sheets.
+  - Full caller attribution (resolves invoking Agent / script filename / `ssh` + real 1Password item title, never logging plaintext secrets).
   - Inspect every cached item (both pre-auth index & on-demand entries) and surgically evict any single item.
   - Synchronous `<1ms` RAM shredding on macOS screen lock, sleep, screensaver, and fast user switching (with optional unattended keep-on-lock retention for pre-auth index while still shredding on-demand entries).
   - Official `op` version drift alert and 15-minute pre-auth expiry notification.
@@ -80,7 +83,8 @@ Like `ssh-agent` or `sudo` timestamp caching, any **non-sandboxed local process 
 1password-cli-cache delete <entry-id>          # Evict a single on-demand cached entry
 1password-cli-cache clear                      # Shred RAM keys and wipe all cached secrets immediately
 1password-cli-cache shim install|uninstall|status
-1password-cli-cache doctor                     # Diagnose PATH, official op, daemon, and App status
+1password-cli-cache ssh-agent [enable|disable|restore|status]  # Manage SSH Agent cache proxy & ~/.ssh/config
+1password-cli-cache doctor                     # Diagnose PATH, official op, daemon, SSH Agent, and App status
 1password-cli-cache config show|set|reset|ack-op-version
 1password-cli-cache start|stop|restart         # Manage background daemon
 1password-cli-cache real                       # Print resolved official op binary path
@@ -98,6 +102,7 @@ Like `ssh-agent` or `sudo` timestamp caching, any **non-sandboxed local process 
 | `OP_CACHE_DEBUG=1` | unset | Print cache hit/miss/action diagnostics to stderr |
 | `OP_REAL_BIN` | auto-detected | Explicit path to the official `op` binary |
 | `OP_CACHE_SOCK` | `~/Library/Caches/op-cache/d.sock` | Override Unix domain socket path |
+| `OP_CACHE_SSH_CONFIG` | `~/.ssh/config` | Override SSH config path (set `none` to skip editing `~/.ssh/config`) |
 
 ## Build from Source
 

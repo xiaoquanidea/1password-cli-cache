@@ -13,7 +13,7 @@ import (
 	"github.com/xiaoquanidea/1password-cli-cache/internal/vaultindex"
 )
 
-var DaemonVersion = "0.8.2"
+var DaemonVersion = "0.9.0"
 
 const (
 	ProtocolVersion = 4
@@ -25,12 +25,8 @@ const (
 	MaxEvents     = 100
 )
 
-// SocketPath returns a deterministic, short, per-user Unix domain socket path
-// that does NOT depend on $TMPDIR.
-func SocketPath() string {
-	if custom := strings.TrimSpace(os.Getenv("OP_CACHE_SOCK")); custom != "" {
-		return custom
-	}
+// DefaultSocketPath returns the standard production daemon socket path (ignoring OP_CACHE_SOCK).
+func DefaultSocketPath() string {
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		p := filepath.Join(home, "Library", "Caches", "op-cache", "d.sock")
 		if len(p) <= 96 {
@@ -38,6 +34,15 @@ func SocketPath() string {
 		}
 	}
 	return filepath.Join("/tmp", fmt.Sprintf("op-cache-%d", os.Getuid()), "d.sock")
+}
+
+// SocketPath returns a deterministic, short, per-user Unix domain socket path
+// that does NOT depend on $TMPDIR.
+func SocketPath() string {
+	if custom := strings.TrimSpace(os.Getenv("OP_CACHE_SOCK")); custom != "" {
+		return custom
+	}
+	return DefaultSocketPath()
 }
 
 // ParseTTL parses OP_CACHE_TTL (duration like "4h", "30m" or integer seconds),
@@ -165,9 +170,12 @@ type DaemonStats struct {
 	Inflight          int                 `json:"inflight"`
 	Hits              uint64              `json:"hits"`
 	Misses            uint64              `json:"misses"`
-	TodayHits         uint64              `json:"today_hits"`
-	TodayMisses       uint64              `json:"today_misses"`
-	Socket            string              `json:"socket"`
+	TodayHits         uint64                      `json:"today_hits"`
+	TodayMisses       uint64                      `json:"today_misses"`
+	Socket            string                      `json:"socket"`
+	SSHAgentSocket    string                      `json:"ssh_agent_socket,omitempty"`
+	SSHAgentActive    bool                        `json:"ssh_agent_active,omitempty"`
+	SSHAgentKeys      int                         `json:"ssh_agent_keys,omitempty"`
 	Config            config.Config               `json:"config"`
 	Snapshot          *vaultindex.SnapshotSummary `json:"snapshot,omitempty"`
 	PreauthProgress   *PreauthProgress            `json:"preauth_progress,omitempty"`

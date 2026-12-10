@@ -171,16 +171,36 @@ func runCacheable(opts Options, cfg config.Config, decision classify.Decision) i
 			if opts.Debug {
 				fmt.Fprintf(opts.Stderr, "[1password-cli-cache] put error: %v\n", err)
 			}
-			opts.Client.Abort(key, token)
+			opts.Client.AbortWithInfo(key, token, decision.Summary, hint)
 		}
 	} else {
-		if code == 0 && opts.Debug && classify.ContainsOTPOutput(decision.CmdKey, captured) {
-			fmt.Fprintln(opts.Stderr, "[1password-cli-cache] skipped caching output containing OTP/TOTP")
+		abortHint := decision.TargetHint
+		if code == 0 && classify.ContainsOTPOutput(decision.CmdKey, captured) {
+			if opts.Debug {
+				fmt.Fprintln(opts.Stderr, "[1password-cli-cache] skipped caching output containing OTP/TOTP")
+			}
+			if abortHint != "" {
+				abortHint += "（含动态码，不缓存）"
+			} else {
+				abortHint = "含动态码，不缓存"
+			}
+		} else if code == 0 && classify.ContainsExcludedCategoryOutput(decision.CmdKey, captured) {
+			if opts.Debug {
+				fmt.Fprintln(opts.Stderr, "[1password-cli-cache] skipped caching excluded financial/identity category")
+			}
+			if abortHint != "" {
+				abortHint += "（敏感分类，不缓存）"
+			} else {
+				abortHint = "敏感分类，不缓存"
+			}
+		} else if code != 0 {
+			if abortHint != "" {
+				abortHint += "（未完成或已取消）"
+			} else {
+				abortHint = "未完成或已取消"
+			}
 		}
-		if code == 0 && opts.Debug && classify.ContainsExcludedCategoryOutput(decision.CmdKey, captured) {
-			fmt.Fprintln(opts.Stderr, "[1password-cli-cache] skipped caching excluded financial/identity category")
-		}
-		opts.Client.Abort(key, token)
+		opts.Client.AbortWithInfo(key, token, decision.Summary, abortHint)
 	}
 	return code
 }

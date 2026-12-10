@@ -151,3 +151,41 @@ func TestDaemonSingleFlightDeduplication(t *testing.T) {
 		t.Fatalf("expected %d deduplicated hits, got %d", workers-1, hits.Load())
 	}
 }
+
+func TestDaemonAbortRecordsMatchingMissEvent(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "op-abort-ev-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	sock := filepath.Join(dir, "d.sock")
+	d := NewDaemon(sock, 10*time.Second)
+	if err := d.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer d.Stop()
+
+	c := NewClient(sock)
+	res, _, tok, err := c.Acquire("k-abort")
+	if err != nil || res != AcquireMiss || tok == "" {
+		t.Fatalf("expected miss, got res=%v tok=%q err=%v", res, tok, err)
+	}
+	c.AbortWithInfo("k-abort", tok, "op item list", "未完成或已取消")
+
+	stats, err := c.Status()
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if stats.Misses != 1 {
+		t.Fatalf("expected Misses=1, got %d", stats.Misses)
+	}
+	missEvents := 0
+	for _, ev := range stats.RecentEvents {
+		if ev.Outcome == "miss" && ev.Command == "op item list" && ev.TargetHint == "未完成或已取消" {
+			missEvents++
+		}
+	}
+	if missEvents != 1 {
+		t.Fatalf("expected 1 matching miss event after AbortWithInfo, got %d (events=%+v)", missEvents, stats.RecentEvents)
+	}
+}

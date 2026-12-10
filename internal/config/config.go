@@ -56,6 +56,8 @@ type Config struct {
 	PreauthScope           string       `json:"preauth_scope"`
 	PreauthTTLSeconds      int64        `json:"preauth_ttl_seconds"`
 	PreauthKeepOnLock      bool         `json:"preauth_keep_on_lock"`
+	SSHAgentEnabled        bool         `json:"ssh_agent_enabled"`
+	SSHAgentUpstream       string       `json:"ssh_agent_upstream,omitempty"`
 	KnownOpVersion         string       `json:"known_op_version,omitempty"`
 	WarmupItems            []WarmupItem `json:"warmup_items,omitempty"`
 }
@@ -74,6 +76,7 @@ func Default() Config {
 		PreauthScope:           DefaultPreauthScope,
 		PreauthTTLSeconds:      DefaultPreauthTTLSeconds,
 		PreauthKeepOnLock:      true,
+		SSHAgentEnabled:        false,
 		WarmupItems:            []WarmupItem{},
 	}
 }

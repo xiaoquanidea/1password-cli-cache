@@ -102,6 +102,7 @@ jobs:
             macos/Sources/AppMain.swift
           )
 
+          swift --version
           swiftc -target arm64-apple-macosx13.0 "${SWIFT_FLAGS[@]}" -o dist/app-slices/1PasswordCLICache-arm64
           swiftc -target x86_64-apple-macosx13.0 "${SWIFT_FLAGS[@]}" -o dist/app-slices/1PasswordCLICache-x86_64
           lipo -create \
@@ -162,7 +163,7 @@ jobs:
 
             url "https://github.com/${{ github.repository }}/releases/download/v#{version}/1Password-CLI-Cache-#{version}-darwin-universal.zip"
             name "1Password CLI Cache"
-            desc "Pure in-memory AES-256-GCM read-through cache for 1Password CLI (op) and native macOS App"
+            desc "Pure in-memory AES-256-GCM cache for 1Password CLI (op) & SSH Agent with native macOS App"
             homepage "https://github.com/${{ github.repository }}"
 
             depends_on macos: :ventura
@@ -181,6 +182,12 @@ jobs:
 
             uninstall_preflight do
               if File.executable?("#{HOMEBREW_PREFIX}/bin/1password-cli-cache")
+                system_command "#{HOMEBREW_PREFIX}/bin/1password-cli-cache",
+                               args:         ["stop"],
+                               must_succeed: false
+                system_command "#{HOMEBREW_PREFIX}/bin/1password-cli-cache",
+                               args:         ["ssh-agent", "restore"],
+                               must_succeed: false
                 system_command "#{HOMEBREW_PREFIX}/bin/1password-cli-cache",
                                args:         ["shim", "uninstall", "--shell"],
                                must_succeed: false
