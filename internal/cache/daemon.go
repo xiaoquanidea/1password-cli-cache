@@ -33,20 +33,23 @@ type snapshotItem struct {
 }
 
 type encryptedSnapshot struct {
-	scope       string
-	scopeLabel  string
-	categories  []string
-	vaultFilter string
-	tagsFilter  []string
-	index       *vaultindex.IndexState
-	cipherItems map[string]snapshotItem
-	sshPubKeys  map[string]sshagent.PublicKeyEntry
-	totalBytes  int64
-	createdAt   time.Time
-	expiresAt   time.Time
-	ttlSeconds   int64
-	keepOnLock   bool
-	newItemHints map[string]struct{}
+	scope            string
+	scopeLabel       string
+	categories       []string
+	vaultFilter      string
+	tagsFilter       []string
+	index            *vaultindex.IndexState
+	cipherItems      map[string]snapshotItem
+	sshPubKeys       map[string]sshagent.PublicKeyEntry
+	totalBytes       int64
+	createdAt        time.Time
+	expiresAt        time.Time
+	ttlSeconds       int64
+	keepOnLock       bool
+	failedCount      int
+	budgetTruncated  bool
+	incompleteVaults []string
+	newItemHints     map[string]struct{}
 }
 
 type cacheEntry struct {
@@ -61,12 +64,13 @@ type cacheEntry struct {
 }
 
 type inflightCall struct {
-	token     string
-	done      chan struct{}
-	expiresAt time.Time
-	gen       uint64
-	peerPID   int
-	caller    string
+	token      string
+	done       chan struct{}
+	expiresAt  time.Time
+	gen        uint64
+	peerPID    int
+	caller     string
+	missReason string
 }
 
 type hourStat struct {
@@ -263,6 +267,10 @@ func (d *Daemon) recordMetricLocked(now time.Time, isHit bool) {
 }
 
 func (d *Daemon) appendEventLocked(now time.Time, caller, cmd, hint, outcome string, sizeBytes int) {
+	d.appendEventWithReasonLocked(now, caller, cmd, hint, outcome, sizeBytes, "")
+}
+
+func (d *Daemon) appendEventWithReasonLocked(now time.Time, caller, cmd, hint, outcome string, sizeBytes int, missReason string) {
 	d.nextEventID++
 	if caller == "" {
 		caller = "op"
@@ -278,6 +286,7 @@ func (d *Daemon) appendEventLocked(now time.Time, caller, cmd, hint, outcome str
 		TargetHint: hint,
 		Outcome:    outcome,
 		SizeBytes:  sizeBytes,
+		MissReason: missReason,
 	}
 	if len(d.events) >= MaxEvents {
 		copy(d.events, d.events[1:])
@@ -510,7 +519,7 @@ func (d *Daemon) handleConn(conn net.Conn) {
 	switch req.Op {
 	case "acquire":
 		caller := resolveCallerName(callerPID)
-		resp := d.handleAcquire(req.Key, req.Args, req.AccountScope, req.DefaultFormat, callerPID, caller)
+		resp := d.handleAcquire(req.Key, req.Args, req.AccountScope, req.DefaultFormat, req.DefaultVault, callerPID, caller)
 		defer zeroBytes(resp.Data)
 		d.writeResp(conn, resp)
 	case "put":
@@ -561,7 +570,7 @@ func (d *Daemon) handleConn(conn net.Conn) {
 	}
 }
 
-func (d *Daemon) handleAcquire(key string, args []string, accountScope, defaultFormat string, callerPID int, caller string) Response {
+func (d *Daemon) handleAcquire(key string, args []string, accountScope, defaultFormat, defaultVault string, callerPID int, caller string) Response {
 	if key == "" {
 		return Response{Status: "error", Error: "empty key"}
 	}
@@ -582,32 +591,39 @@ func (d *Daemon) handleAcquire(key string, args []string, accountScope, defaultF
 					d.recordMetricLocked(now, true)
 					d.appendEventLocked(now, caller, e.summary, e.targetHint, "hit", e.plainSize)
 					d.mu.Unlock()
-					return Response{Status: "hit", Data: plain}
+					return Response{Status: "hit", Data: plain, HitSource: "ondemand"}
 				}
 			}
 			d.deleteEntryLocked(key, e)
 		}
 
 		// Try resolving directly from the active encrypted vault snapshot before triggering Touch ID.
-		if len(args) > 0 && d.snapshot != nil {
+		snapMissReason := ""
+		if d.snapshot != nil {
 			d.expireSnapshotLocked(now)
 			if d.snapshot != nil {
-				res := d.snapshot.index.Resolve(vaultindex.QueryInput{
-					Args:          args,
-					AccountScope:  accountScope,
-					DefaultFormat: defaultFormat,
-				}, func(itemID string) ([]byte, error) {
-					si, ok := d.snapshot.cipherItems[itemID]
-					if !ok {
-						return nil, errors.New("item not in snapshot")
+				if len(args) == 0 {
+					snapMissReason = "bypass_env"
+				} else {
+					res := d.snapshot.index.Resolve(vaultindex.QueryInput{
+						Args:          args,
+						AccountScope:  accountScope,
+						DefaultFormat: defaultFormat,
+						DefaultVault:  defaultVault,
+					}, func(itemID string) ([]byte, error) {
+						si, ok := d.snapshot.cipherItems[itemID]
+						if !ok {
+							return nil, errors.New("item not in snapshot")
+						}
+						return d.decryptSnapshotLocked(si.ciphertext)
+					})
+					if res.Matched {
+						d.recordMetricLocked(now, true)
+						d.appendEventLocked(now, caller, res.Summary, res.TargetHint, "hit", len(res.Output))
+						d.mu.Unlock()
+						return Response{Status: "hit", Data: res.Output, HitSource: "snapshot"}
 					}
-					return d.decryptSnapshotLocked(si.ciphertext)
-				})
-				if res.Matched {
-					d.recordMetricLocked(now, true)
-					d.appendEventLocked(now, caller, res.Summary, res.TargetHint, "hit", len(res.Output))
-					d.mu.Unlock()
-					return Response{Status: "hit", Data: res.Output}
+					snapMissReason = res.MissReason
 				}
 			}
 		}
@@ -631,16 +647,17 @@ func (d *Daemon) handleAcquire(key string, args []string, accountScope, defaultF
 
 		tok := randomToken()
 		d.inflight[key] = &inflightCall{
-			token:     tok,
-			done:      make(chan struct{}),
-			expiresAt: now.Add(waitTimeout),
-			gen:       d.generation,
-			peerPID:   callerPID,
-			caller:    caller,
+			token:      tok,
+			done:       make(chan struct{}),
+			expiresAt:  now.Add(waitTimeout),
+			gen:        d.generation,
+			peerPID:    callerPID,
+			caller:     caller,
+			missReason: snapMissReason,
 		}
 		d.recordMetricLocked(now, false)
 		d.mu.Unlock()
-		return Response{Status: "miss", Token: tok}
+		return Response{Status: "miss", Token: tok, MissReason: snapMissReason}
 	}
 }
 
@@ -704,10 +721,10 @@ func (d *Daemon) handlePut(req Request) Response {
 		}
 		d.totalBytes += int64(len(req.Data))
 		d.recordSnapshotNewItemLocked(now, req.Summary, req.TargetHint, req.Key)
-		d.appendEventLocked(now, in.caller, req.Summary, req.TargetHint, "miss", len(req.Data))
+		d.appendEventWithReasonLocked(now, in.caller, req.Summary, req.TargetHint, "miss", len(req.Data), in.missReason)
 	} else {
 		d.recordSnapshotNewItemLocked(time.Now(), req.Summary, req.TargetHint, req.Key)
-		d.appendEventLocked(time.Now(), in.caller, req.Summary, req.TargetHint, "miss", len(req.Data))
+		d.appendEventWithReasonLocked(time.Now(), in.caller, req.Summary, req.TargetHint, "miss", len(req.Data), in.missReason)
 	}
 
 	return Response{Status: "ok"}
@@ -787,7 +804,7 @@ func (d *Daemon) handleAbort(req Request) Response {
 		if cmd == "" {
 			cmd = "op"
 		}
-		d.appendEventLocked(time.Now(), in.caller, cmd, req.TargetHint, "miss", 0)
+		d.appendEventWithReasonLocked(time.Now(), in.caller, cmd, req.TargetHint, "miss", 0, in.missReason)
 	}
 	d.mu.Unlock()
 	return Response{Status: "ok"}
@@ -1234,15 +1251,36 @@ func (d *Daemon) handlePutSnapshot(payload *vaultindex.SnapshotPayload, caller s
 		}
 	}
 
-	// Only retain summaries whose full JSON made it into cipherItems.
+	// Only retain summaries whose full JSON made it into cipherItems for Items (secret cache),
+	// while preserving the complete non-sensitive Step-2 ItemSummaries in ListItems so a single
+	// failed item get or 64 MiB budget truncation does not disable `op item list` resolution.
 	keptMeta := make([]vaultindex.ItemMeta, 0, len(payload.ItemSummaries))
 	for _, m := range payload.ItemSummaries {
 		if _, ok := cipherItems[m.ID]; ok {
 			keptMeta = append(keptMeta, m)
 		}
 	}
+	listItems := append([]vaultindex.ItemMeta(nil), payload.ItemSummaries...)
 
-	incomplete := payload.Incomplete || budgetTruncated || (len(payload.ItemSummaries) > len(keptMeta))
+	missingScopes := append([]vaultindex.IncompleteScope(nil), payload.IncompleteVaults...)
+	incompleteVaultNames := make([]string, 0, len(payload.IncompleteVaults))
+	for _, iv := range payload.IncompleteVaults {
+		name := iv.VaultName
+		if name == "" {
+			name = iv.VaultID
+		}
+		if name != "" {
+			incompleteVaultNames = append(incompleteVaultNames, name)
+		}
+	}
+	failedCount := payload.FailedCount
+	if missingSecretCount := len(payload.ItemSummaries) - len(keptMeta); missingSecretCount > failedCount && !budgetTruncated {
+		failedCount = missingSecretCount
+	}
+	// Legacy global incomplete flag: only set when caller flagged Incomplete without granular info
+	// (e.g. an older CLI or direct unit test passing Incomplete=true with no FailedCount/IncompleteVaults).
+	legacyListIncomplete := payload.Incomplete && len(payload.IncompleteVaults) == 0 && payload.FailedCount == 0 && !budgetTruncated && len(payload.ItemSummaries) == len(keptMeta)
+
 	d.snapshot = &encryptedSnapshot{
 		scope:       payload.Scope,
 		scopeLabel:  payload.ScopeLabel,
@@ -1250,24 +1288,29 @@ func (d *Daemon) handlePutSnapshot(payload *vaultindex.SnapshotPayload, caller s
 		vaultFilter: payload.VaultFilter,
 		tagsFilter:  payload.TagsFilter,
 		index: &vaultindex.IndexState{
-			AccountScope: payload.AccountScope,
-			Categories:   payload.Categories,
-			VaultFilter:  payload.VaultFilter,
-			TagsFilter:   payload.TagsFilter,
-			Incomplete:   incomplete,
-			Vaults:       vaults,
-			VaultsRaw:    payload.VaultsRaw,
-			WhoamiRaw:    payload.WhoamiRaw,
-			AccountsRaw:  payload.AccountsRaw,
-			Items:        keptMeta,
+			AccountScope:  payload.AccountScope,
+			Categories:    payload.Categories,
+			VaultFilter:   payload.VaultFilter,
+			TagsFilter:    payload.TagsFilter,
+			Incomplete:    legacyListIncomplete,
+			MissingScopes: missingScopes,
+			Vaults:        vaults,
+			VaultsRaw:     payload.VaultsRaw,
+			WhoamiRaw:     payload.WhoamiRaw,
+			AccountsRaw:   payload.AccountsRaw,
+			Items:         keptMeta,
+			ListItems:     listItems,
 		},
-		cipherItems: cipherItems,
-		sshPubKeys:  sshPubKeys,
-		totalBytes:  snapBytes,
-		createdAt:   now,
-		expiresAt:   now.Add(time.Duration(ttlSecs) * time.Second),
-		ttlSeconds:  ttlSecs,
-		keepOnLock:  payload.KeepOnLock,
+		cipherItems:      cipherItems,
+		sshPubKeys:       sshPubKeys,
+		totalBytes:       snapBytes,
+		createdAt:        now,
+		expiresAt:        now.Add(time.Duration(ttlSecs) * time.Second),
+		ttlSeconds:       ttlSecs,
+		keepOnLock:       payload.KeepOnLock,
+		failedCount:      failedCount,
+		budgetTruncated:  budgetTruncated,
+		incompleteVaults: incompleteVaultNames,
 	}
 
 	d.preauthProgress = PreauthProgress{}
@@ -1322,9 +1365,12 @@ func (d *Daemon) handleDeleteSnapshotItem(itemID, caller string) bool {
 	}
 
 	title := itemID
+	var removedMeta *vaultindex.ItemMeta
 	nextItems := make([]vaultindex.ItemMeta, 0, len(d.snapshot.index.Items))
 	for _, it := range d.snapshot.index.Items {
 		if it.ID == itemID {
+			cp := it
+			removedMeta = &cp
 			if it.Title != "" {
 				if it.VaultName != "" {
 					title = fmt.Sprintf("%s (%s)", it.Title, it.VaultName)
@@ -1337,7 +1383,29 @@ func (d *Daemon) handleDeleteSnapshotItem(itemID, caller string) bool {
 		nextItems = append(nextItems, it)
 	}
 	d.snapshot.index.Items = nextItems
-	d.snapshot.index.Incomplete = true
+	if len(d.snapshot.index.ListItems) > 0 {
+		nextList := make([]vaultindex.ItemMeta, 0, len(d.snapshot.index.ListItems))
+		for _, it := range d.snapshot.index.ListItems {
+			if it.ID == itemID {
+				if removedMeta == nil {
+					cp := it
+					removedMeta = &cp
+				}
+				continue
+			}
+			nextList = append(nextList, it)
+		}
+		d.snapshot.index.ListItems = nextList
+	}
+	if removedMeta != nil {
+		d.snapshot.index.MissingScopes = append(d.snapshot.index.MissingScopes, vaultindex.IncompleteScope{
+			VaultID:   removedMeta.VaultID,
+			VaultName: removedMeta.VaultName,
+			Category:  removedMeta.Category,
+		})
+	} else {
+		d.snapshot.index.Incomplete = true
+	}
 
 	// If the last item was removed, retire the empty snapshot cleanly and rotate snapshot key.
 	if len(d.snapshot.cipherItems) == 0 {
@@ -1376,6 +1444,11 @@ func (d *Daemon) snapshotSummaryLocked(now time.Time) *vaultindex.SnapshotSummar
 		}
 		return li < lj
 	})
+	isIncomplete := d.snapshot.index.Incomplete || len(d.snapshot.index.MissingScopes) > 0 || d.snapshot.failedCount > 0 || d.snapshot.budgetTruncated
+	listCount := len(d.snapshot.index.ListItems)
+	if listCount == 0 {
+		listCount = len(d.snapshot.index.Items)
+	}
 	return &vaultindex.SnapshotSummary{
 		Active:           true,
 		Scope:            d.snapshot.scope,
@@ -1384,6 +1457,7 @@ func (d *Daemon) snapshotSummaryLocked(now time.Time) *vaultindex.SnapshotSummar
 		VaultFilter:      d.snapshot.vaultFilter,
 		TagsFilter:       d.snapshot.tagsFilter,
 		ItemCount:        len(d.snapshot.cipherItems),
+		ListItemCount:    listCount,
 		VaultCount:       len(d.snapshot.index.Vaults),
 		TotalBytes:       d.snapshot.totalBytes,
 		CreatedAt:        d.snapshot.createdAt.Format(time.RFC3339),
@@ -1391,6 +1465,10 @@ func (d *Daemon) snapshotSummaryLocked(now time.Time) *vaultindex.SnapshotSummar
 		TTLSeconds:       d.snapshot.ttlSeconds,
 		RemainingSeconds: rem,
 		KeepOnLock:       d.snapshot.keepOnLock,
+		Incomplete:       isIncomplete,
+		FailedCount:      d.snapshot.failedCount,
+		BudgetTruncated:  d.snapshot.budgetTruncated,
+		IncompleteVaults: d.snapshot.incompleteVaults,
 		NewItemsDetected: len(d.snapshot.newItemHints),
 		Items:            views,
 	}
@@ -1579,6 +1657,8 @@ func (d *Daemon) handleStatus() *DaemonStats {
 	if sshActive {
 		sshSock = d.sshServer.SocketPath()
 	}
+	sshCfgMode := sshagent.SSHConfigMode(EffectiveSSHConfigPathForSocket(d.sockPath))
+	sshCfgManaged := sshCfgMode != ""
 
 	return &DaemonStats{
 		DaemonVersion:     DaemonVersion,
@@ -1598,6 +1678,8 @@ func (d *Daemon) handleStatus() *DaemonStats {
 		SSHAgentSocket:    sshSock,
 		SSHAgentActive:    sshActive,
 		SSHAgentKeys:      sshKeys,
+		SSHConfigManaged:  sshCfgManaged,
+		SSHConfigMode:     sshCfgMode,
 		Config:            d.cfg,
 		Snapshot:          snapSummary,
 		PreauthProgress:   &progCopy,

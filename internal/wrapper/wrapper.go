@@ -109,15 +109,25 @@ func runCacheable(opts Options, cfg config.Config, decision classify.Decision) i
 	key := classify.CacheKey(opts.Args, opts.Env, resolvedReal)
 	acctScope := vaultindex.AccountScopeKey(opts.Args, opts.Env)
 	envFormat := strings.ToLower(strings.TrimSpace(envValue(opts.Env, "OP_FORMAT")))
-	bypassSnap := isTruthyEnv(opts.Env, "OP_INCLUDE_ARCHIVE") ||
-		isTruthyEnv(opts.Env, "OP_ISO_TIMESTAMPS") ||
-		strings.TrimSpace(envValue(opts.Env, "OP_ENCODING")) != ""
+	envVault := strings.TrimSpace(envValue(opts.Env, "OP_VAULT"))
+	envEncoding := strings.ToLower(strings.TrimSpace(envValue(opts.Env, "OP_ENCODING")))
+	bypassReason := ""
+	switch {
+	case isTruthyEnv(opts.Env, "OP_INCLUDE_ARCHIVE"):
+		bypassReason = "OP_INCLUDE_ARCHIVE"
+	case isTruthyEnv(opts.Env, "OP_ISO_TIMESTAMPS"):
+		bypassReason = "OP_ISO_TIMESTAMPS"
+	case envEncoding != "" && envEncoding != "utf-8" && envEncoding != "utf8":
+		bypassReason = "OP_ENCODING=" + envEncoding
+	}
 
 	var queryArgs []string
-	if !bypassSnap {
+	if bypassReason == "" {
 		queryArgs = opts.Args
 	}
-	res, data, token, err := opts.Client.AcquireWithQuery(key, queryArgs, acctScope, envFormat, cfg.InflightTimeout()+10*time.Second)
+	res, data, token, hitSource, missReason, err := opts.Client.AcquireWithQueryEx(
+		key, queryArgs, acctScope, envFormat, envVault, cfg.InflightTimeout()+10*time.Second,
+	)
 	if err != nil {
 		if opts.Debug {
 			fmt.Fprintf(opts.Stderr, "[1password-cli-cache] acquire error (%v), falling back to real op\n", err)
@@ -127,7 +137,11 @@ func runCacheable(opts Options, cfg config.Config, decision classify.Decision) i
 
 	if res == cache.AcquireHit {
 		if opts.Debug {
-			fmt.Fprintln(opts.Stderr, "[1password-cli-cache] cache HIT")
+			if hitSource != "" {
+				fmt.Fprintf(opts.Stderr, "[1password-cli-cache] cache HIT (source=%s)\n", hitSource)
+			} else {
+				fmt.Fprintln(opts.Stderr, "[1password-cli-cache] cache HIT")
+			}
 		}
 		_, writeErr := opts.Stdout.Write(data)
 		zeroSlice(data)
@@ -148,7 +162,15 @@ func runCacheable(opts Options, cfg config.Config, decision classify.Decision) i
 	}
 
 	if opts.Debug {
-		fmt.Fprintln(opts.Stderr, "[1password-cli-cache] cache MISS -> invoking real op")
+		reason := missReason
+		if bypassReason != "" {
+			reason = "bypass_env:" + bypassReason
+		}
+		if reason != "" {
+			fmt.Fprintf(opts.Stderr, "[1password-cli-cache] cache MISS (snapshot_miss=%s) -> invoking real op\n", reason)
+		} else {
+			fmt.Fprintln(opts.Stderr, "[1password-cli-cache] cache MISS -> invoking real op")
+		}
 	}
 
 	limit := cfg.MaxEntryBytes

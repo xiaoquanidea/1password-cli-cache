@@ -271,22 +271,34 @@ func (c *Client) AcquireWithTimeout(key string, timeout time.Duration) (AcquireR
 }
 
 func (c *Client) AcquireWithQuery(key string, args []string, accountScope, defaultFormat string, timeout time.Duration) (AcquireResult, []byte, string, error) {
+	res, data, tok, _, _, err := c.AcquireWithQueryEx(key, args, accountScope, defaultFormat, "", timeout)
+	return res, data, tok, err
+}
+
+func (c *Client) AcquireWithQueryEx(key string, args []string, accountScope, defaultFormat, defaultVault string, timeout time.Duration) (AcquireResult, []byte, string, string, string, error) {
 	if timeout < 15*time.Second {
 		timeout = 15 * time.Second
 	}
-	resp, err := c.do(Request{Op: "acquire", Key: key, Args: args, AccountScope: accountScope, DefaultFormat: defaultFormat}, timeout)
+	resp, err := c.do(Request{
+		Op:            "acquire",
+		Key:           key,
+		Args:          args,
+		AccountScope:  accountScope,
+		DefaultFormat: defaultFormat,
+		DefaultVault:  defaultVault,
+	}, timeout)
 	if err != nil {
-		return AcquireMiss, nil, "", err
+		return AcquireMiss, nil, "", "", "", err
 	}
 	switch resp.Status {
 	case "hit":
-		return AcquireHit, resp.Data, "", nil
+		return AcquireHit, resp.Data, "", resp.HitSource, "", nil
 	case "miss":
-		return AcquireMiss, nil, resp.Token, nil
+		return AcquireMiss, nil, resp.Token, "", resp.MissReason, nil
 	case "timeout":
-		return AcquireTimeout, nil, "", nil
+		return AcquireTimeout, nil, "", "", "", nil
 	default:
-		return AcquireMiss, nil, "", errors.New(resp.Error)
+		return AcquireMiss, nil, "", "", "", errors.New(resp.Error)
 	}
 }
 

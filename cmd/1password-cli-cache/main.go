@@ -52,6 +52,10 @@ type statusJSON struct {
 	SSHAgentSocket   string                    `json:"ssh_agent_socket,omitempty"`
 	SSHAgentActive   bool                      `json:"ssh_agent_active,omitempty"`
 	SSHAgentKeys     int                       `json:"ssh_agent_keys,omitempty"`
+	SSHConfigManaged bool                      `json:"ssh_config_managed,omitempty"`
+	SSHConfigMode    string                    `json:"ssh_config_mode,omitempty"`
+	SSHClient        *sshagent.SSHClientInfo   `json:"ssh_client,omitempty"`
+	OpPathConflict   string                    `json:"op_path_conflict,omitempty"`
 	ConfigPath       string                    `json:"config_path"`
 	RealOp           string                    `json:"real_op"`
 	RealOpVersion    string                    `json:"real_op_version"`
@@ -305,11 +309,23 @@ func runStatus(client *cache.Client, sock string, args []string) int {
 	verMismatch := running && stats.DaemonVersion != "" && stats.DaemonVersion != version
 
 	if asJSON {
+		sshCfgMode := sshagent.SSHConfigMode(cache.EffectiveSSHConfigPathForSocket(sock))
+		var sshClient *sshagent.SSHClientInfo
+		opConflict := ""
+		if !fast {
+			ci := sshagent.DetectSSHClient()
+			sshClient = &ci
+			opConflict = detectOpPathConflict()
+		}
 		out := statusJSON{
 			Version:          version,
 			VersionMismatch:  verMismatch,
 			Running:          running,
 			Socket:           sock,
+			SSHConfigManaged: sshCfgMode != "",
+			SSHConfigMode:    sshCfgMode,
+			SSHClient:        sshClient,
+			OpPathConflict:   opConflict,
 			ConfigPath:       config.Path(),
 			RealOp:           realBin,
 			RealOpVersion:    realVer,
@@ -338,6 +354,8 @@ func runStatus(client *cache.Client, sock string, args []string) int {
 			out.SSHAgentSocket = stats.SSHAgentSocket
 			out.SSHAgentActive = stats.SSHAgentActive
 			out.SSHAgentKeys = stats.SSHAgentKeys
+			out.SSHConfigManaged = stats.SSHConfigManaged
+			out.SSHConfigMode = stats.SSHConfigMode
 			out.Config = stats.Config
 			if stats.Snapshot != nil {
 				out.Snapshot = stats.Snapshot
@@ -563,7 +581,17 @@ func runPreauthWorker(client *cache.Client, args []string) int {
 		Scope:   scopeLabel,
 	})
 
-	opEnv := append(os.Environ(), "OP_CACHE_ACTIVE=1")
+	// Strip OP_VAULT from child op env when --vault was not explicitly passed so a stray
+	// shell OP_VAULT never silently narrows a full-account preauth snapshot.
+	baseEnv := os.Environ()
+	opEnv := make([]string, 0, len(baseEnv)+1)
+	for _, kv := range baseEnv {
+		if strings.TrimSpace(*vaultFilter) == "" && strings.HasPrefix(kv, "OP_VAULT=") {
+			continue
+		}
+		opEnv = append(opEnv, kv)
+	}
+	opEnv = append(opEnv, "OP_CACHE_ACTIVE=1")
 
 	// Helper: run official `op` with bounded timeout inheriting our controlling PTY
 	// while capturing clean stdout directly into an isolated RAM buffer.
@@ -630,7 +658,7 @@ func runPreauthWorker(client *cache.Client, args []string) int {
 	}
 
 	var summaries []vaultindex.ItemMeta
-	vaultListIncomplete := false
+	var incompleteVaults []vaultindex.IncompleteScope
 
 	itemsRaw, errText, err := runRealOp(60*time.Second, listArgs...)
 	if err != nil {
@@ -688,9 +716,12 @@ func runPreauthWorker(client *cache.Client, args []string) int {
 
 			seen := make(map[string]struct{})
 			succeededVaults := 0
-			for _, vr := range results {
+			for vIdx, vr := range results {
 				if !vr.ok {
-					vaultListIncomplete = true
+					incompleteVaults = append(incompleteVaults, vaultindex.IncompleteScope{
+						VaultID:   vaults[vIdx].ID,
+						VaultName: vaults[vIdx].Name,
+					})
 					continue
 				}
 				succeededVaults++
@@ -1013,22 +1044,24 @@ func runPreauthWorker(client *cache.Client, args []string) int {
 	}
 
 	payload := &vaultindex.SnapshotPayload{
-		Scope:         strings.ToLower(strings.TrimSpace(*scope)),
-		ScopeLabel:    scopeLabel,
-		CallerHint:    callerHint,
-		Categories:    categories,
-		VaultFilter:   vfTrimmed,
-		TagsFilter:    tagsFilter,
-		AccountScope:  accountScope,
-		TTLSeconds:    ttlSecs,
-		KeepOnLock:    *keepOnLock,
-		Incomplete:    vaultListIncomplete || failedCount.Load() > 0,
-		VaultsRaw:     append([]byte(nil), bytes.TrimSpace(vaultsRaw)...),
-		WhoamiRaw:     append([]byte(nil), whoamiRaw...),
-		AccountsRaw:   append([]byte(nil), accountsRaw...),
-		ItemSummaries: summaries,
-		ItemFullJSONs: fullMap,
-		ReuseIDs:      reuseIDs,
+		Scope:            strings.ToLower(strings.TrimSpace(*scope)),
+		ScopeLabel:       scopeLabel,
+		CallerHint:       callerHint,
+		Categories:       categories,
+		VaultFilter:      vfTrimmed,
+		TagsFilter:       tagsFilter,
+		AccountScope:     accountScope,
+		TTLSeconds:       ttlSecs,
+		KeepOnLock:       *keepOnLock,
+		Incomplete:       len(incompleteVaults) > 0,
+		IncompleteVaults: incompleteVaults,
+		FailedCount:      int(failedCount.Load()),
+		VaultsRaw:        append([]byte(nil), bytes.TrimSpace(vaultsRaw)...),
+		WhoamiRaw:        append([]byte(nil), whoamiRaw...),
+		AccountsRaw:      append([]byte(nil), accountsRaw...),
+		ItemSummaries:    summaries,
+		ItemFullJSONs:    fullMap,
+		ReuseIDs:         reuseIDs,
 	}
 
 	summary, err := client.PutSnapshot(payload)
@@ -1554,6 +1587,8 @@ func runConfig(client *cache.Client, args []string) int {
 		fmt.Printf("preauth_scope:    %s\n", cfg.PreauthScope)
 		fmt.Printf("preauth_ttl:      %s (%ds)\n", time.Duration(cfg.PreauthTTLSeconds)*time.Second, cfg.PreauthTTLSeconds)
 		fmt.Printf("preauth_keep_lock:%v\n", cfg.PreauthKeepOnLock)
+		fmt.Printf("ssh_agent_enabled:%v\n", cfg.SSHAgentEnabled)
+		fmt.Printf("ssh_agent_mode:   %s\n", cfg.SSHAgentMode)
 		fmt.Printf("known_op_version: %s\n", cfg.KnownOpVersion)
 		fmt.Printf("warmup_items:     %d\n", len(cfg.WarmupItems))
 		return 0
@@ -1618,6 +1653,7 @@ func runConfig(client *cache.Client, args []string) int {
 		preauthTTLStr := fs.String("preauth-ttl", "", "default preauth duration (e.g. 4h, 8h, 12h)")
 		preauthKeepStr := fs.String("preauth-keep-on-lock", "", "default preauth keep-on-lock (true/false)")
 		sshAgentStr := fs.String("ssh-agent", "", "enable or disable integrated SSH Agent cache proxy (true/false)")
+		sshAgentModeStr := fs.String("ssh-agent-mode", "", "SSH routing mode: match (OpenSSH Match exec) or direct (Host *, compatible with tssh)")
 
 		if err := fs.Parse(args[1:]); err != nil {
 			return 2
@@ -1626,6 +1662,7 @@ func runConfig(client *cache.Client, args []string) int {
 		cfg := config.Load()
 		justDisabled := false
 		sshAgentToggled := false
+		sshAgentModeChanged := false
 		sshAgentWant := cfg.SSHAgentEnabled
 		if *enabledStr != "" {
 			v, err := strconv.ParseBool(*enabledStr)
@@ -1700,6 +1737,15 @@ func runConfig(client *cache.Client, args []string) int {
 			}
 			cfg.PreauthKeepOnLock = v
 		}
+		if *sshAgentModeStr != "" {
+			m := strings.ToLower(strings.TrimSpace(*sshAgentModeStr))
+			if m != sshagent.ModeMatch && m != sshagent.ModeDirect {
+				fmt.Fprintf(os.Stderr, "invalid --ssh-agent-mode %q (use match or direct)\n", *sshAgentModeStr)
+				return 2
+			}
+			cfg.SSHAgentMode = m
+			sshAgentModeChanged = true
+		}
 		if *sshAgentStr != "" {
 			v, err := strconv.ParseBool(*sshAgentStr)
 			if err != nil {
@@ -1710,9 +1756,10 @@ func runConfig(client *cache.Client, args []string) int {
 			sshAgentToggled = true
 			sshAgentWant = v
 			if v && strings.TrimSpace(cfg.SSHAgentUpstream) == "" {
-				if cfgPath := cache.EffectiveSSHConfigPath(); cfgPath != "" {
-					if detected, err := sshagent.EnableSSHConfig(cfgPath, sshagent.ProxySocketPath(cache.SocketPath())); err == nil && detected != "" {
-						cfg.SSHAgentUpstream = detected
+				sockPath := cache.SocketPath()
+				if cfgPath := cache.EffectiveSSHConfigPathForSocket(sockPath); cfgPath != "" {
+					if peeked := sshagent.PeekUpstreamFromSSHConfig(cfgPath, sshagent.ProxySocketPath(sockPath)); peeked != "" {
+						cfg.SSHAgentUpstream = peeked
 					}
 				}
 				if strings.TrimSpace(cfg.SSHAgentUpstream) == "" {
@@ -1728,7 +1775,7 @@ func runConfig(client *cache.Client, args []string) int {
 		if justDisabled {
 			_, _ = client.ClearWithReason("暂停缓存自动清空")
 		}
-		if sshAgentToggled && sshAgentWant {
+		if (sshAgentToggled && sshAgentWant) || (sshAgentModeChanged && cfg.SSHAgentEnabled) {
 			if err := client.EnsureRunning(); err != nil {
 				cache.RestoreSSHAgentDefaults(cache.SocketPath(), cfg)
 				fmt.Fprintf(os.Stderr, "failed to start daemon for ssh-agent: %v\n", err)
@@ -1754,17 +1801,17 @@ func runDoctor(client *cache.Client, sock string) int {
 	fmt.Printf("1password-cli-cache doctor (v%s)\n", version)
 	fmt.Println("----------------------------------------")
 
-	opInPath, err := exec.LookPath("op")
-	if err != nil {
-		fmt.Printf("[FAIL] 'op' not found in PATH: %v\n", err)
+	opCandidates := allOpInPATH()
+	if len(opCandidates) == 0 {
+		fmt.Printf("[FAIL] 'op' not found in PATH\n")
 	} else {
-		self, _ := os.Executable()
-		selfReal := realop.ResolvedPath(self)
-		opReal := realop.ResolvedPath(opInPath)
-		if selfReal != "" && opReal == selfReal {
-			fmt.Printf("[OK]   PATH resolves 'op' -> %s (wrapper active)\n", opInPath)
+		firstOp := opCandidates[0]
+		if realop.IsCacheWrapper(firstOp) {
+			fmt.Printf("[OK]   PATH resolves 'op' -> %s (wrapper active)\n", firstOp)
 		} else {
-			fmt.Printf("[WARN] PATH resolves 'op' -> %s (NOT wrapper! Ensure ~/.local/bin precedes /opt/homebrew/bin)\n", opInPath)
+			fmt.Printf("[WARN] PATH resolves 'op' -> %s (NOT cache wrapper!)\n", firstOp)
+			fmt.Printf("       PATH order for 'op': %s\n", strings.Join(opCandidates, " -> "))
+			fmt.Printf("       Fix: run '1password-cli-cache shim install --shell' and restart your shell (or 'exec $SHELL')\n")
 		}
 	}
 
@@ -1805,37 +1852,135 @@ func runDoctor(client *cache.Client, sock string) int {
 
 	cfg := config.Load()
 	proxySock := sshagent.ProxySocketPath(sock)
-	sshCfgPath := cache.EffectiveSSHConfigPath()
-	if cfg.SSHAgentEnabled {
-		managed := sshagent.IsSSHConfigManaged(sshCfgPath)
-		if stats, err := client.Status(); err == nil && stats.SSHAgentActive {
-			fmt.Printf("[OK]   SSH Agent proxy active (%d cached key(s), socket: %s, ssh_config managed=%v)\n",
-				stats.SSHAgentKeys, proxySock, managed)
+	sshCfgPath := cache.EffectiveSSHConfigPathForSocket(sock)
+	sshClient := sshagent.DetectSSHClient()
+	if sshClient.Path != "" {
+		if sshClient.Kind == "openssh" {
+			fmt.Printf("[OK]   PATH resolves 'ssh' -> %s (OpenSSH)\n", sshClient.Path)
+		} else if cfg.SSHAgentEnabled && cfg.SSHAgentMode == sshagent.ModeDirect {
+			fmt.Printf("[OK]   PATH resolves 'ssh' -> %s (resolved: %s, client: %s; compatible with direct Host * mode)\n",
+				sshClient.Path, sshClient.ResolvedPath, sshClient.Kind)
+		} else if cfg.SSHAgentEnabled {
+			fmt.Printf("[WARN] PATH resolves 'ssh' -> %s (resolved: %s, client: %s) — NOT OpenSSH!\n",
+				sshClient.Path, sshClient.ResolvedPath, sshClient.Kind)
+			fmt.Printf("       Non-OpenSSH clients (e.g. tssh) skip 'Match exec' in ~/.ssh/config and bypass the SSH cache!\n")
+			fmt.Printf("       Fix A (for ssh/tssh/git/AI agents): 1password-cli-cache ssh-agent enable --mode=direct\n")
+			fmt.Printf("       Fix B (for git only):               git config --global core.sshCommand /usr/bin/ssh\n")
 		} else {
-			fmt.Printf("[WARN] SSH Agent enabled in config but proxy not active (socket: %s, ssh_config managed=%v)\n",
-				proxySock, managed)
+			fmt.Printf("[INFO] PATH resolves 'ssh' -> %s (resolved: %s, client: %s; use --mode=direct if enabling SSH cache)\n",
+				sshClient.Path, sshClient.ResolvedPath, sshClient.Kind)
 		}
-		if out, err := exec.Command("ssh", "-G", "github.com").Output(); err == nil {
-			for _, line := range strings.Split(string(out), "\n") {
-				if strings.HasPrefix(strings.ToLower(strings.TrimSpace(line)), "identityagent ") {
-					fmt.Printf("[INFO] Live 'ssh -G github.com' -> %s\n", strings.TrimSpace(line))
-					break
-				}
+	}
+	if sshClient.GitSSHCommand != "" {
+		fmt.Printf("[INFO] git core.sshCommand -> %s\n", sshClient.GitSSHCommand)
+	} else if sshClient.Kind != "" && sshClient.Kind != "openssh" {
+		fmt.Printf("[INFO] git core.sshCommand is unset (git uses PATH 'ssh' -> %s)\n", sshClient.Path)
+	}
+
+	if cfg.SSHAgentEnabled {
+		cfgMode := sshagent.SSHConfigMode(sshCfgPath)
+		managed := cfgMode != ""
+		if stats, err := client.Status(); err == nil && stats.SSHAgentActive {
+			if managed {
+				fmt.Printf("[OK]   SSH Agent proxy active (%d cached key(s), mode=%s, socket: %s, ssh_config managed=%v)\n",
+					stats.SSHAgentKeys, cfg.SSHAgentMode, proxySock, managed)
+			} else {
+				fmt.Printf("[WARN] SSH Agent proxy active (%d cached key(s)), but ~/.ssh/config rule is missing (managed=false)!\n",
+					stats.SSHAgentKeys)
+				fmt.Printf("       Fix: run '1password-cli-cache ssh-agent enable --mode=%s'\n", cfg.SSHAgentMode)
 			}
+		} else {
+			fmt.Printf("[WARN] SSH Agent enabled in config (mode=%s) but proxy not active (socket: %s, ssh_config managed=%v)\n",
+				cfg.SSHAgentMode, proxySock, managed)
+		}
+		if idAgent := sshagent.ProbeOpenSSHIdentityAgent("github.com"); idAgent != "" {
+			fmt.Printf("[INFO] Live '/usr/bin/ssh -G github.com' -> identityagent %s\n", idAgent)
 		}
 	} else {
 		fmt.Printf("[INFO] SSH Agent proxy disabled (enable via App Settings or '1password-cli-cache ssh-agent enable')\n")
 	}
 
 	fmt.Println("[NOTE] Passthrough commands (not cached): op run, op inject, op document get, op plugin run, --otp")
-	fmt.Println("[NOTE] GUI apps or non-login shells that skip ~/.zshrc may bypass ~/.local/bin/op unless PATH is exported in ~/.zshenv")
+	fmt.Println("[NOTE] Shell PATH shim covers ~/.zshenv, ~/.zprofile, and ~/.zshrc (re-run '1password-cli-cache shim install --shell' if a later tool changed PATH)")
 	return 0
 }
 
 const (
-	shimShellMarker   = "# Added by 1password-cli-cache"
-	shimShellPathLine = `export PATH="$HOME/.local/bin:$PATH"`
+	shimShellMarker        = "# Added by 1password-cli-cache"
+	shimShellPathLine      = `export PATH="$HOME/.local/share/1password-cli-cache/bin:$PATH"`
+	legacyShimShellPathLn  = `export PATH="$HOME/.local/bin:$PATH"`
 )
+
+func dedicatedShimDir(home string) string {
+	return filepath.Join(home, ".local", "share", "1password-cli-cache", "bin")
+}
+
+func legacyShimDir(home string) string {
+	return filepath.Join(home, ".local", "bin")
+}
+
+func allOpInPATH() []string {
+	var out []string
+	seen := make(map[string]struct{})
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		if dir == "" {
+			continue
+		}
+		cand := filepath.Join(dir, "op")
+		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
+			if _, dup := seen[cand]; !dup {
+				seen[cand] = struct{}{}
+				out = append(out, cand)
+			}
+		}
+	}
+	return out
+}
+
+func detectOpPathConflict() string {
+	cands := allOpInPATH()
+	if len(cands) == 0 {
+		return ""
+	}
+	if !realop.IsCacheWrapper(cands[0]) {
+		return cands[0]
+	}
+	return ""
+}
+
+func installSymlinkAt(shimPath, target string) error {
+	if err := os.MkdirAll(filepath.Dir(shimPath), 0o755); err != nil {
+		return err
+	}
+	if fi, err := os.Lstat(shimPath); err == nil {
+		if fi.Mode()&os.ModeSymlink == 0 {
+			return fmt.Errorf("refusing to overwrite non-symlink file at %s", shimPath)
+		}
+		_ = os.Remove(shimPath)
+	}
+	return os.Symlink(target, shimPath)
+}
+
+func removeSymlinkIfOurs(shimPath string) (bool, error) {
+	fi, err := os.Lstat(shimPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if fi.Mode()&os.ModeSymlink == 0 {
+		return false, fmt.Errorf("refusing to remove non-symlink %s", shimPath)
+	}
+	dest, _ := os.Readlink(shimPath)
+	if !strings.Contains(filepath.Base(dest), "1password-cli-cache") {
+		return false, fmt.Errorf("refusing to remove %s (points to %s, not 1password-cli-cache)", shimPath, dest)
+	}
+	if err := os.Remove(shimPath); err != nil {
+		return false, err
+	}
+	return true, nil
+}
 
 func runShim(client *cache.Client, sock string, args []string) int {
 	sub := "status"
@@ -1855,28 +2000,26 @@ func runShim(client *cache.Client, sock string, args []string) int {
 		fmt.Fprintf(os.Stderr, "cannot resolve home directory: %v\n", err)
 		return 1
 	}
-	shimDir := filepath.Join(home, ".local", "bin")
-	shimPath := filepath.Join(shimDir, "op")
+	primaryShimDir := dedicatedShimDir(home)
+	primaryShimPath := filepath.Join(primaryShimDir, "op")
+	compatShimPath := filepath.Join(legacyShimDir(home), "op")
 
 	switch sub {
 	case "install":
 		target := resolveStableSelfPath(home)
-		if err := os.MkdirAll(shimDir, 0o755); err != nil {
-			fmt.Fprintf(os.Stderr, "failed to create %s: %v\n", shimDir, err)
+		if err := installSymlinkAt(primaryShimPath, target); err != nil {
+			fmt.Fprintf(os.Stderr, "failed to install shim %s: %v\n", primaryShimPath, err)
 			return 1
 		}
-		if fi, err := os.Lstat(shimPath); err == nil {
-			if fi.Mode()&os.ModeSymlink == 0 {
-				fmt.Fprintf(os.Stderr, "refusing to overwrite non-symlink file at %s\n", shimPath)
-				return 1
-			}
-			_ = os.Remove(shimPath)
+		fmt.Printf("Installed dedicated op shim: %s -> %s\n", primaryShimPath, target)
+
+		// Maintain ~/.local/bin/op symlink for backward compatibility (and keep both pointing
+		// to the exact same stable binary so dual make+brew installs never diverge).
+		if err := installSymlinkAt(compatShimPath, target); err != nil {
+			fmt.Fprintf(os.Stderr, "[WARN] could not update compat shim %s: %v\n", compatShimPath, err)
+		} else {
+			fmt.Printf("Updated compat op shim:     %s -> %s\n", compatShimPath, target)
 		}
-		if err := os.Symlink(target, shimPath); err != nil {
-			fmt.Fprintf(os.Stderr, "failed to create symlink %s -> %s: %v\n", shimPath, target, err)
-			return 1
-		}
-		fmt.Printf("Installed transparent op shim: %s -> %s\n", shimPath, target)
 
 		// If daemon is already running an older version, restart cleanly so version matches.
 		if st, err := client.Status(); err == nil && st.DaemonVersion != version {
@@ -1886,23 +2029,24 @@ func runShim(client *cache.Client, sock string, args []string) int {
 		}
 
 		if withShell {
-			rcPath := defaultShellRCPath(home)
-			added, rerr := ensureShellPath(rcPath)
-			if rerr != nil {
-				fmt.Fprintf(os.Stderr, "[WARN] could not update %s: %v\n", rcPath, rerr)
-			} else if added {
-				fmt.Printf("[OK]   Added ~/.local/bin to PATH in %s\n", rcPath)
-			} else {
-				fmt.Printf("[OK]   ~/.local/bin already configured in %s\n", rcPath)
+			for _, rcPath := range shellRCPathsForInstall(home) {
+				updated, rerr := ensureShellPath(rcPath)
+				if rerr != nil {
+					fmt.Fprintf(os.Stderr, "[WARN] could not update %s: %v\n", rcPath, rerr)
+				} else if updated {
+					fmt.Printf("[OK]   Configured shim PATH at end of %s\n", rcPath)
+				} else {
+					fmt.Printf("[OK]   Shim PATH already at end of %s\n", rcPath)
+				}
 			}
 			return 0
 		}
 
 		// Verify PATH precedence.
 		resolvedOp, _ := exec.LookPath("op")
-		if resolvedOp != shimPath {
-			fmt.Printf("\n[NOTE] Your PATH currently resolves 'op' to %q instead of %s.\n", resolvedOp, shimPath)
-			fmt.Println("Add ~/.local/bin before Homebrew in your shell profile (~/.zshrc), or re-run with --shell:")
+		if !realop.IsCacheWrapper(resolvedOp) {
+			fmt.Printf("\n[NOTE] Your PATH currently resolves 'op' to %q instead of %s.\n", resolvedOp, primaryShimPath)
+			fmt.Println("Run the command below to place the dedicated shim directory at the front of PATH:")
 			fmt.Println(`  1password-cli-cache shim install --shell`)
 		} else {
 			fmt.Println("[OK]   PATH resolves 'op' to the cache shim.")
@@ -1912,46 +2056,43 @@ func runShim(client *cache.Client, sock string, args []string) int {
 	case "uninstall":
 		_ = client.Shutdown()
 		if withShell {
-			rcPath := defaultShellRCPath(home)
-			if removed, rerr := removeShellPath(rcPath); rerr == nil && removed {
-				fmt.Printf("Removed 1password-cli-cache PATH entry from %s.\n", rcPath)
+			for _, rcPath := range shellRCPathsForUninstall(home) {
+				if removed, rerr := removeShellPath(rcPath); rerr == nil && removed {
+					fmt.Printf("Removed 1password-cli-cache PATH entry from %s.\n", rcPath)
+				}
 			}
 		}
-		fi, err := os.Lstat(shimPath)
-		if err != nil {
-			if os.IsNotExist(err) {
-				fmt.Printf("No shim found at %s.\n", shimPath)
-				return 0
+		removedAny := false
+		for _, p := range []string{primaryShimPath, compatShimPath} {
+			removed, rerr := removeSymlinkIfOurs(p)
+			if rerr != nil {
+				fmt.Fprintf(os.Stderr, "[WARN] %v\n", rerr)
+			} else if removed {
+				removedAny = true
+				fmt.Printf("Removed op shim %s.\n", p)
 			}
-			fmt.Fprintf(os.Stderr, "lstat %s: %v\n", shimPath, err)
-			return 1
 		}
-		if fi.Mode()&os.ModeSymlink == 0 {
-			fmt.Fprintf(os.Stderr, "refusing to remove non-symlink %s\n", shimPath)
-			return 1
+		_ = os.Remove(primaryShimDir)
+		_ = os.Remove(filepath.Dir(primaryShimDir))
+		if !removedAny {
+			fmt.Printf("No op shim found at %s or %s.\n", primaryShimPath, compatShimPath)
 		}
-		dest, _ := os.Readlink(shimPath)
-		if !strings.Contains(filepath.Base(dest), "1password-cli-cache") {
-			fmt.Fprintf(os.Stderr, "refusing to remove %s (points to %s, not 1password-cli-cache)\n", shimPath, dest)
-			return 1
-		}
-		if err := os.Remove(shimPath); err != nil {
-			fmt.Fprintf(os.Stderr, "remove %s: %v\n", shimPath, err)
-			return 1
-		}
-		fmt.Printf("Removed op shim %s and stopped daemon.\n", shimPath)
 		return 0
 
 	case "status":
-		if dest, err := os.Readlink(shimPath); err == nil {
-			fmt.Printf("Shim:    %s -> %s\n", shimPath, dest)
+		if dest, err := os.Readlink(primaryShimPath); err == nil {
+			fmt.Printf("Dedicated shim: %s -> %s\n", primaryShimPath, dest)
 		} else {
-			fmt.Printf("Shim:    not installed (%s)\n", shimPath)
+			fmt.Printf("Dedicated shim: not installed (%s)\n", primaryShimPath)
 		}
-		if resolvedOp, err := exec.LookPath("op"); err == nil {
-			fmt.Printf("PATH op: %s\n", resolvedOp)
+		if dest, err := os.Readlink(compatShimPath); err == nil {
+			fmt.Printf("Compat shim:    %s -> %s\n", compatShimPath, dest)
+		}
+		cands := allOpInPATH()
+		if len(cands) > 0 {
+			fmt.Printf("PATH op order:  %s\n", strings.Join(cands, " -> "))
 		} else {
-			fmt.Println("PATH op: not found")
+			fmt.Println("PATH op order:  not found")
 		}
 		return 0
 
@@ -1961,64 +2102,93 @@ func runShim(client *cache.Client, sock string, args []string) int {
 	}
 }
 
-func defaultShellRCPath(home string) string {
+func shellRCPathsForInstall(home string) []string {
 	sh := filepath.Base(strings.TrimSpace(os.Getenv("SHELL")))
-	switch sh {
-	case "bash":
-		return filepath.Join(home, ".bash_profile")
-	default:
-		return filepath.Join(home, ".zshrc")
+	// Always configure zsh startup files (~/.zshenv for non-interactive scripts/AI agents,
+	// ~/.zprofile for non-interactive login shells after /etc/zprofile path_helper, and
+	// ~/.zshrc for interactive shells after brew shellenv) because macOS default shell is zsh.
+	paths := []string{
+		filepath.Join(home, ".zshenv"),
+		filepath.Join(home, ".zprofile"),
+		filepath.Join(home, ".zshrc"),
+	}
+	if sh == "bash" {
+		paths = append(paths,
+			filepath.Join(home, ".bash_profile"),
+			filepath.Join(home, ".bashrc"),
+		)
+	} else {
+		for _, bp := range []string{filepath.Join(home, ".bash_profile"), filepath.Join(home, ".bashrc")} {
+			if _, err := os.Stat(bp); err == nil {
+				paths = append(paths, bp)
+			}
+		}
+	}
+	return paths
+}
+
+func shellRCPathsForUninstall(home string) []string {
+	return []string{
+		filepath.Join(home, ".zshenv"),
+		filepath.Join(home, ".zprofile"),
+		filepath.Join(home, ".zshrc"),
+		filepath.Join(home, ".bash_profile"),
+		filepath.Join(home, ".bashrc"),
 	}
 }
 
-// ensureShellPath idempotently appends the marked ~/.local/bin PATH block to rcPath
-// only when rcPath does not already reference `.local/bin`.
+// ensureShellPath idempotently places the marked dedicated-shim PATH block at the very END of
+// rcPath (migrating any legacy ~/.local/bin marked block and repositioning earlier blocks so
+// the dedicated op-only shim directory always beats later `brew shellenv` / `path_helper` calls).
+// Uses os.WriteFile directly so it remains compatible with Homebrew 7.0 Seatbelt sandboxes.
 func ensureShellPath(rcPath string) (bool, error) {
 	raw, err := os.ReadFile(rcPath)
 	if err != nil && !os.IsNotExist(err) {
 		return false, err
 	}
-	content := string(raw)
-	if strings.Contains(content, shimShellMarker) || strings.Contains(content, ".local/bin") {
-		return false, nil
-	}
+	orig := string(raw)
+	stripped, _ := stripShellPathBlocks(orig)
+
 	var b strings.Builder
-	b.WriteString(content)
-	if len(content) > 0 && !strings.HasSuffix(content, "\n") {
+	b.WriteString(stripped)
+	if len(stripped) > 0 && !strings.HasSuffix(stripped, "\n") {
 		b.WriteByte('\n')
 	}
-	if len(content) > 0 {
+	if len(stripped) > 0 {
 		b.WriteByte('\n')
 	}
 	b.WriteString(shimShellMarker + "\n")
 	b.WriteString(shimShellPathLine + "\n")
+	desired := b.String()
+	if desired == orig {
+		return false, nil
+	}
+
 	mode := os.FileMode(0o644)
 	if fi, serr := os.Stat(rcPath); serr == nil {
 		mode = fi.Mode().Perm()
 	}
-	if err := os.WriteFile(rcPath, []byte(b.String()), mode); err != nil {
+	if err := os.WriteFile(rcPath, []byte(desired), mode); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
-// removeShellPath removes only the marked block previously written by ensureShellPath.
-func removeShellPath(rcPath string) (bool, error) {
-	raw, err := os.ReadFile(rcPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return false, nil
-		}
-		return false, err
+func stripShellPathBlocks(content string) (string, bool) {
+	if !strings.Contains(content, shimShellMarker) {
+		return content, false
 	}
-	lines := strings.Split(string(raw), "\n")
+	lines := strings.Split(content, "\n")
 	out := make([]string, 0, len(lines))
 	removed := false
 	for i := 0; i < len(lines); i++ {
 		if strings.TrimSpace(lines[i]) == shimShellMarker {
 			removed = true
-			if i+1 < len(lines) && strings.TrimSpace(lines[i+1]) == shimShellPathLine {
-				i++
+			if i+1 < len(lines) {
+				nextTrim := strings.TrimSpace(lines[i+1])
+				if nextTrim == shimShellPathLine || nextTrim == legacyShimShellPathLn {
+					i++
+				}
 			}
 			// Drop one preceding blank separator line if we added one.
 			if len(out) > 0 && strings.TrimSpace(out[len(out)-1]) == "" {
@@ -2028,6 +2198,19 @@ func removeShellPath(rcPath string) (bool, error) {
 		}
 		out = append(out, lines[i])
 	}
+	return strings.Join(out, "\n"), removed
+}
+
+// removeShellPath removes only the marked block(s) previously written by ensureShellPath.
+func removeShellPath(rcPath string) (bool, error) {
+	raw, err := os.ReadFile(rcPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	cleaned, removed := stripShellPathBlocks(string(raw))
 	if !removed {
 		return false, nil
 	}
@@ -2035,7 +2218,7 @@ func removeShellPath(rcPath string) (bool, error) {
 	if fi, serr := os.Stat(rcPath); serr == nil {
 		mode = fi.Mode().Perm()
 	}
-	return true, os.WriteFile(rcPath, []byte(strings.Join(out, "\n")), mode)
+	return true, os.WriteFile(rcPath, []byte(cleaned), mode)
 }
 
 // resolveStableSelfPath prefers a stable Homebrew/local launcher path over a versioned
@@ -2073,9 +2256,38 @@ func runSSHAgentCmd(client *cache.Client, sock string, args []string) int {
 	}
 	switch sub {
 	case "enable":
-		return runConfig(client, []string{"set", "--ssh-agent=true"})
+		setArgs := []string{"set", "--ssh-agent=true"}
+		modeArg := ""
+		for i := 1; i < len(args); i++ {
+			a := strings.TrimSpace(args[i])
+			if strings.HasPrefix(a, "--mode=") {
+				modeArg = strings.TrimPrefix(a, "--mode=")
+			} else if a == "--mode" && i+1 < len(args) {
+				i++
+				modeArg = strings.TrimSpace(args[i])
+			}
+		}
+		if modeArg != "" {
+			setArgs = append(setArgs, "--ssh-agent-mode="+modeArg)
+		}
+		code := runConfig(client, setArgs)
+		if code == 0 {
+			cfg := config.Load()
+			if cfg.SSHAgentMode == sshagent.ModeMatch {
+				if ci := sshagent.DetectSSHClient(); ci.Kind != "" && ci.Kind != "openssh" {
+					fmt.Fprintf(os.Stderr, "[WARN] Detected non-OpenSSH client at %s (%s). It skips 'Match exec' — run '1password-cli-cache ssh-agent enable --mode=direct' for compatibility.\n", ci.Path, ci.Kind)
+				}
+			}
+		}
+		return code
 	case "disable":
 		return runConfig(client, []string{"set", "--ssh-agent=false"})
+	case "mode":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "usage: 1password-cli-cache ssh-agent mode <match|direct>")
+			return 2
+		}
+		return runConfig(client, []string{"set", "--ssh-agent-mode=" + strings.TrimSpace(args[1])})
 	case "restore":
 		cfg := config.Load()
 		ifStopped := false
@@ -2105,15 +2317,22 @@ func runSSHAgentCmd(client *cache.Client, sock string, args []string) int {
 		if err == nil && stats != nil {
 			keys = stats.SSHAgentKeys
 		}
+		sshCfgPath := cache.EffectiveSSHConfigPathForSocket(sock)
+		cfgMode := sshagent.SSHConfigMode(sshCfgPath)
+		ci := sshagent.DetectSSHClient()
 		fmt.Printf("Enabled:     %v\n", cfg.SSHAgentEnabled)
+		fmt.Printf("Mode:        %s\n", cfg.SSHAgentMode)
 		fmt.Printf("Active:      %v\n", active)
 		fmt.Printf("Cached Keys: %d\n", keys)
 		fmt.Printf("Proxy Sock:  %s\n", proxySock)
 		fmt.Printf("Upstream:    %s\n", upstream)
-		fmt.Printf("SSH Config:  managed=%v (%s)\n", sshagent.IsSSHConfigManaged(cache.EffectiveSSHConfigPath()), cache.EffectiveSSHConfigPath())
+		fmt.Printf("SSH Config:  managed=%v mode=%q (%s)\n", cfgMode != "", cfgMode, sshCfgPath)
+		if ci.Path != "" {
+			fmt.Printf("PATH ssh:    %s (kind=%s)\n", ci.Path, ci.Kind)
+		}
 		return 0
 	default:
-		fmt.Fprintln(os.Stderr, "usage: 1password-cli-cache ssh-agent [enable|disable|restore|status]")
+		fmt.Fprintln(os.Stderr, "usage: 1password-cli-cache ssh-agent [enable [--mode=match|direct]|disable|mode <match|direct>|restore|status]")
 		return 2
 	}
 }

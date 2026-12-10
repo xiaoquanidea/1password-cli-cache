@@ -2,13 +2,16 @@ package vaultindex
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/csv"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 )
@@ -137,24 +140,35 @@ type SnapshotItemView struct {
 	Tags      []string `json:"tags,omitempty"`
 }
 
+// IncompleteScope records a non-sensitive vault/category slice whose list metadata is
+// incomplete (e.g. a vault failed Step-2 listing, or an item was surgically evicted via
+// delete-index). Empty VaultID or Category acts as a wildcard for that dimension.
+type IncompleteScope struct {
+	VaultID   string `json:"vault_id,omitempty"`
+	VaultName string `json:"vault_name,omitempty"`
+	Category  string `json:"category,omitempty"`
+}
+
 // SnapshotPayload is transmitted from `preauth` CLI to the daemon over the 0600 Unix socket.
 type SnapshotPayload struct {
-	Scope         string            `json:"scope"`
-	ScopeLabel    string            `json:"scope_label"`
-	CallerHint    string            `json:"caller_hint,omitempty"`
-	Categories    []string          `json:"categories"`
-	VaultFilter   string            `json:"vault_filter,omitempty"`
-	TagsFilter    []string          `json:"tags_filter,omitempty"`
-	AccountScope  string            `json:"account_scope,omitempty"`
-	TTLSeconds    int64             `json:"ttl_seconds"`
-	KeepOnLock    bool              `json:"keep_on_lock"`
-	Incomplete    bool              `json:"incomplete,omitempty"`
-	VaultsRaw     json.RawMessage   `json:"vaults_raw"`
-	WhoamiRaw     json.RawMessage   `json:"whoami_raw,omitempty"`
-	AccountsRaw   json.RawMessage   `json:"accounts_raw,omitempty"`
-	ItemSummaries []ItemMeta        `json:"item_summaries"`
-	ItemFullJSONs map[string][]byte `json:"item_full_jsons"`
-	ReuseIDs      []string          `json:"reuse_ids,omitempty"`
+	Scope            string            `json:"scope"`
+	ScopeLabel       string            `json:"scope_label"`
+	CallerHint       string            `json:"caller_hint,omitempty"`
+	Categories       []string          `json:"categories"`
+	VaultFilter      string            `json:"vault_filter,omitempty"`
+	TagsFilter       []string          `json:"tags_filter,omitempty"`
+	AccountScope     string            `json:"account_scope,omitempty"`
+	TTLSeconds       int64             `json:"ttl_seconds"`
+	KeepOnLock       bool              `json:"keep_on_lock"`
+	Incomplete       bool              `json:"incomplete,omitempty"`
+	IncompleteVaults []IncompleteScope `json:"incomplete_vaults,omitempty"`
+	FailedCount      int               `json:"failed_count,omitempty"`
+	VaultsRaw        json.RawMessage   `json:"vaults_raw"`
+	WhoamiRaw        json.RawMessage   `json:"whoami_raw,omitempty"`
+	AccountsRaw      json.RawMessage   `json:"accounts_raw,omitempty"`
+	ItemSummaries    []ItemMeta        `json:"item_summaries"`
+	ItemFullJSONs    map[string][]byte `json:"item_full_jsons"`
+	ReuseIDs         []string          `json:"reuse_ids,omitempty"`
 }
 
 // SnapshotSummary is strictly non-sensitive status metadata returned to CLI/App UI.
@@ -166,6 +180,7 @@ type SnapshotSummary struct {
 	VaultFilter      string             `json:"vault_filter,omitempty"`
 	TagsFilter       []string           `json:"tags_filter,omitempty"`
 	ItemCount        int                `json:"item_count"`
+	ListItemCount    int                `json:"list_item_count,omitempty"`
 	VaultCount       int                `json:"vault_count"`
 	TotalBytes       int64              `json:"total_bytes"`
 	CreatedAt        string             `json:"created_at,omitempty"`
@@ -173,6 +188,10 @@ type SnapshotSummary struct {
 	TTLSeconds       int64              `json:"ttl_seconds,omitempty"`
 	RemainingSeconds int64              `json:"remaining_seconds,omitempty"`
 	KeepOnLock       bool               `json:"keep_on_lock"`
+	Incomplete       bool               `json:"incomplete,omitempty"`
+	FailedCount      int                `json:"failed_count,omitempty"`
+	BudgetTruncated  bool               `json:"budget_truncated,omitempty"`
+	IncompleteVaults []string           `json:"incomplete_vaults,omitempty"`
 	NewItemsDetected int                `json:"new_items_detected,omitempty"`
 	Items            []SnapshotItemView `json:"items,omitempty"`
 }
@@ -355,36 +374,105 @@ func normalizeCategory(s string) string {
 }
 
 // AccountScopeKey computes a non-sensitive scope string isolating snapshots across accounts/configs.
+// CLI flags take precedence over matching env vars, and secret token/session values are SHA-256 hashed
+// so raw tokens never appear in SnapshotMeta or status outputs.
 func AccountScopeKey(args []string, env []string) string {
-	var parts []string
-	// Extract --account / --config / --session from args
+	var cliAccount, cliConfig, cliSession string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
 			break
 		}
-		for _, flag := range []string{"--account", "--config", "--session"} {
-			if a == flag && i+1 < len(args) {
-				parts = append(parts, flag+"="+args[i+1])
+		for _, fl := range []string{"--account", "--config", "--session"} {
+			var v string
+			found := false
+			if a == fl && i+1 < len(args) {
+				v = args[i+1]
 				i++
-			} else if strings.HasPrefix(a, flag+"=") {
-				parts = append(parts, a)
+				found = true
+			} else if strings.HasPrefix(a, fl+"=") {
+				v = strings.TrimPrefix(a, fl+"=")
+				found = true
+			}
+			if found {
+				v = strings.TrimSpace(v)
+				switch fl {
+				case "--account":
+					cliAccount = v
+				case "--config":
+					cliConfig = v
+				case "--session":
+					cliSession = v
+				}
 			}
 		}
 	}
-	// Extract relevant OP_* account/session env vars
+
+	var envAccount, envConfig string
+	var parts []string
 	for _, kv := range env {
 		k, v, ok := strings.Cut(kv, "=")
-		if !ok || v == "" {
+		if !ok || strings.TrimSpace(v) == "" {
 			continue
 		}
-		if k == "OP_ACCOUNT" || k == "OP_CONFIG_DIR" || k == "OP_SERVICE_ACCOUNT_TOKEN" ||
-			k == "OP_CONNECT_HOST" || k == "OP_CONNECT_TOKEN" || strings.HasPrefix(k, "OP_SESSION_") {
-			parts = append(parts, k+"="+v)
+		v = strings.TrimSpace(v)
+		switch {
+		case k == "OP_ACCOUNT":
+			envAccount = v
+		case k == "OP_CONFIG_DIR":
+			envConfig = v
+		case k == "OP_CONNECT_HOST":
+			parts = append(parts, "connect_host="+v)
+		case k == "OP_SERVICE_ACCOUNT_TOKEN" || k == "OP_CONNECT_TOKEN" || strings.HasPrefix(k, "OP_SESSION_"):
+			parts = append(parts, k+"=sha256:"+shortSHA256(v))
 		}
 	}
+
+	acct := cliAccount
+	if acct == "" {
+		acct = envAccount
+	}
+	if acct != "" {
+		parts = append(parts, "account="+acct)
+	}
+	cfgDir := cliConfig
+	if cfgDir == "" {
+		cfgDir = envConfig
+	}
+	if cfgDir != "" {
+		parts = append(parts, "config="+cfgDir)
+	}
+	if cliSession != "" {
+		parts = append(parts, "session=sha256:"+shortSHA256(cliSession))
+	}
+
 	sort.Strings(parts)
 	return strings.Join(parts, "\x00")
+}
+
+func shortSHA256(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:16])
+}
+
+func splitAccountScope(scope string) (accountVal string, restKey string) {
+	if scope == "" {
+		return "", ""
+	}
+	var rest []string
+	for _, p := range strings.Split(scope, "\x00") {
+		if strings.HasPrefix(p, "account=") {
+			accountVal = strings.TrimPrefix(p, "account=")
+		} else if strings.HasPrefix(p, "--account=") {
+			accountVal = strings.TrimPrefix(p, "--account=")
+		} else if strings.HasPrefix(p, "OP_ACCOUNT=") {
+			accountVal = strings.TrimPrefix(p, "OP_ACCOUNT=")
+		} else if p != "" {
+			rest = append(rest, p)
+		}
+	}
+	sort.Strings(rest)
+	return accountVal, strings.Join(rest, "\x00")
 }
 
 // DecryptItemFunc decrypts a single item's full JSON on demand from the daemon's encrypted map.
@@ -396,6 +484,7 @@ type ResolveResult struct {
 	Output     []byte
 	Summary    string
 	TargetHint string
+	MissReason string // non-sensitive reason code when Matched == false
 }
 
 // QueryInput captures everything needed to try resolving an `op` command from a Snapshot.
@@ -403,20 +492,125 @@ type QueryInput struct {
 	Args          []string
 	AccountScope  string
 	DefaultFormat string // from OP_FORMAT env var when --format flag is not explicitly passed
+	DefaultVault  string // from OP_VAULT env var when --vault flag is not explicitly passed
 }
 
 // IndexState holds the non-sensitive metadata and scope rules of an active snapshot.
 type IndexState struct {
-	AccountScope string
-	Categories   []string // normalized included categories
-	VaultFilter  string   // non-empty if snapshot was restricted to one vault
-	TagsFilter   []string // non-empty if snapshot was restricted to specific tags
-	Incomplete   bool     // true if any items failed, were truncated by budget, or were removed via delete-index
-	Vaults       []Vault
-	VaultsRaw    json.RawMessage
-	WhoamiRaw    json.RawMessage
-	AccountsRaw  json.RawMessage
-	Items        []ItemMeta
+	AccountScope  string
+	Categories    []string          // normalized included categories
+	VaultFilter   string            // non-empty if snapshot was restricted to one vault
+	TagsFilter    []string          // non-empty if snapshot was restricted to specific tags
+	Incomplete    bool              // legacy global incomplete flag (when MissingScopes is empty)
+	MissingScopes []IncompleteScope // granular missing vault/category slices for op item list
+	Vaults        []Vault
+	VaultsRaw     json.RawMessage
+	WhoamiRaw     json.RawMessage
+	AccountsRaw   json.RawMessage
+	Items         []ItemMeta // items whose full JSON is sealed in cipherItems
+	ListItems     []ItemMeta // complete Step-2 non-sensitive summaries (used for op item list & ambiguity checks)
+}
+
+func (idx *IndexState) listSource() []ItemMeta {
+	if len(idx.ListItems) > 0 {
+		return idx.ListItems
+	}
+	return idx.Items
+}
+
+func (idx *IndexState) accountScopeMatches(inScope string) bool {
+	if inScope == idx.AccountScope {
+		return true
+	}
+	idxAcct, idxRest := splitAccountScope(idx.AccountScope)
+	inAcct, inRest := splitAccountScope(inScope)
+	// Hard isolation axes (config dir, service account, connect, sessions) MUST match exactly.
+	if idxRest != inRest {
+		return false
+	}
+	// Snapshot captured with default account ("") while query passes explicit --account / OP_ACCOUNT:
+	// allow ONLY if the requested account uniquely identifies the exact Whoami account of this snapshot.
+	if idxAcct == "" && inAcct != "" {
+		return idx.whoamiMatchesAccount(inAcct)
+	}
+	// Snapshot captured with explicit account while query omits account:
+	// allow ONLY if there is a single signed-in account and it matches Whoami.
+	if idxAcct != "" && inAcct == "" {
+		return idx.hasSingleAccount() && idx.whoamiMatchesAccount(idxAcct)
+	}
+	// Both specify an account identifier (e.g. email vs shorthand vs UUID): allow if both match Whoami.
+	if idxAcct != "" && inAcct != "" {
+		return idx.whoamiMatchesAccount(idxAcct) && idx.whoamiMatchesAccount(inAcct)
+	}
+	return false
+}
+
+func (idx *IndexState) whoamiMatchesAccount(selector string) bool {
+	sel := strings.TrimSpace(selector)
+	if sel == "" || len(bytes.TrimSpace(idx.WhoamiRaw)) == 0 {
+		return false
+	}
+	var w struct {
+		URL         string `json:"url"`
+		Email       string `json:"email"`
+		UserUUID    string `json:"user_uuid"`
+		AccountUUID string `json:"account_uuid"`
+	}
+	if err := json.Unmarshal(idx.WhoamiRaw, &w); err != nil {
+		return false
+	}
+	if (w.AccountUUID != "" && strings.EqualFold(sel, w.AccountUUID)) ||
+		(w.UserUUID != "" && strings.EqualFold(sel, w.UserUUID)) {
+		return true
+	}
+	if w.URL != "" {
+		if strings.EqualFold(sel, w.URL) {
+			return true
+		}
+		if u, err := url.Parse(w.URL); err == nil && u.Host != "" && strings.EqualFold(sel, u.Host) {
+			return true
+		}
+	}
+	// Look up shorthand & verify email uniqueness from AccountsRaw, strictly bound to w.AccountUUID.
+	if len(bytes.TrimSpace(idx.AccountsRaw)) > 0 {
+		var accs []struct {
+			URL         string `json:"url"`
+			Email       string `json:"email"`
+			UserUUID    string `json:"user_uuid"`
+			AccountUUID string `json:"account_uuid"`
+			Shorthand   string `json:"shorthand"`
+		}
+		if err := json.Unmarshal(idx.AccountsRaw, &accs); err == nil {
+			emailMatches := 0
+			for _, a := range accs {
+				if w.Email != "" && strings.EqualFold(a.Email, w.Email) {
+					emailMatches++
+				}
+				if w.AccountUUID != "" && strings.EqualFold(a.AccountUUID, w.AccountUUID) {
+					if a.Shorthand != "" && strings.EqualFold(sel, a.Shorthand) {
+						return true
+					}
+					if a.URL != "" && strings.EqualFold(sel, a.URL) {
+						return true
+					}
+				}
+			}
+			if w.Email != "" && emailMatches == 1 && strings.EqualFold(sel, w.Email) {
+				return true
+			}
+		}
+	} else if w.Email != "" && strings.EqualFold(sel, w.Email) {
+		return true
+	}
+	return false
+}
+
+func (idx *IndexState) hasSingleAccount() bool {
+	if len(bytes.TrimSpace(idx.AccountsRaw)) == 0 {
+		return false
+	}
+	var accs []json.RawMessage
+	return json.Unmarshal(idx.AccountsRaw, &accs) == nil && len(accs) == 1
 }
 
 // Resolve attempts to answer `op whoami`, `op account list`, `op vault list`,
@@ -426,18 +620,21 @@ type IndexState struct {
 // so the caller seamlessly falls back to official `op`.
 func (idx *IndexState) Resolve(in QueryInput, decrypt DecryptItemFunc) ResolveResult {
 	if idx == nil || len(in.Args) == 0 {
-		return ResolveResult{}
+		return ResolveResult{MissReason: "no_snapshot"}
 	}
-	if in.AccountScope != idx.AccountScope {
-		return ResolveResult{}
+	if !idx.accountScopeMatches(in.AccountScope) {
+		return ResolveResult{MissReason: "account_scope_mismatch"}
 	}
 
 	parsed, ok := parseReadCommand(in.Args)
 	if !ok {
-		return ResolveResult{}
+		return ResolveResult{MissReason: "unsupported_command_or_flag"}
 	}
 	if parsed.format == "" && in.DefaultFormat != "" {
 		parsed.format = strings.ToLower(strings.TrimSpace(in.DefaultFormat))
+	}
+	if !parsed.hasVaultFlag && in.DefaultVault != "" && (parsed.cmdKey == "item list" || parsed.cmdKey == "item get") {
+		parsed.vault = strings.TrimSpace(in.DefaultVault)
 	}
 
 	switch parsed.cmdKey {
@@ -454,7 +651,7 @@ func (idx *IndexState) Resolve(in QueryInput, decrypt DecryptItemFunc) ResolveRe
 	case "read":
 		return idx.resolveRead(parsed, decrypt)
 	default:
-		return ResolveResult{}
+		return ResolveResult{MissReason: "unsupported_command_or_flag"}
 	}
 }
 
@@ -462,6 +659,7 @@ type parsedCmd struct {
 	cmdKey         string
 	format         string // "", "json", "human-readable"
 	vault          string
+	hasVaultFlag   bool
 	categories     []string
 	tags           []string
 	fields         []string
@@ -472,6 +670,17 @@ type parsedCmd struct {
 	noNewline      bool
 	hasUnsupported bool
 	targets        []string
+}
+
+func parseBoolFlag(val string, hasEq bool) (bool, bool) {
+	if !hasEq {
+		return true, true
+	}
+	b, err := strconv.ParseBool(strings.TrimSpace(val))
+	if err != nil {
+		return false, false
+	}
+	return b, true
 }
 
 func parseReadCommand(args []string) (parsedCmd, bool) {
@@ -520,17 +729,27 @@ func parseReadCommand(args []string) (parsedCmd, bool) {
 					return p, false
 				}
 				i = next
-				p.vault = strings.TrimSpace(v)
+				v = strings.TrimSpace(v)
+				if p.hasVaultFlag && !strings.EqualFold(p.vault, v) {
+					p.hasUnsupported = true
+				}
+				p.vault = v
+				p.hasVaultFlag = true
 			case "--categories":
 				v, next, ok := takeVal(args, i, val, hasEq)
 				if !ok {
 					return p, false
 				}
 				i = next
+				addedCat := false
 				for _, c := range strings.Split(v, ",") {
 					if c = strings.TrimSpace(c); c != "" {
 						p.categories = append(p.categories, c)
+						addedCat = true
 					}
+				}
+				if !addedCat {
+					p.hasUnsupported = true
 				}
 			case "--tags":
 				v, next, ok := takeVal(args, i, val, hasEq)
@@ -538,10 +757,15 @@ func parseReadCommand(args []string) (parsedCmd, bool) {
 					return p, false
 				}
 				i = next
+				addedTag := false
 				for _, t := range strings.Split(v, ",") {
 					if t = strings.TrimSpace(t); t != "" {
 						p.tags = append(p.tags, t)
+						addedTag = true
 					}
+				}
+				if !addedTag {
+					p.hasUnsupported = true
 				}
 			case "--fields":
 				v, next, ok := takeVal(args, i, val, hasEq)
@@ -555,15 +779,40 @@ func parseReadCommand(args []string) (parsedCmd, bool) {
 					}
 				}
 			case "--favorite":
-				p.favorite = true
+				b, ok := parseBoolFlag(val, hasEq)
+				if !ok {
+					p.hasUnsupported = true
+				} else {
+					p.favorite = b
+				}
 			case "--include-archive":
-				p.includeArchive = true
+				b, ok := parseBoolFlag(val, hasEq)
+				if !ok {
+					p.hasUnsupported = true
+				} else {
+					p.includeArchive = b
+				}
 			case "--long":
-				p.longList = true
+				b, ok := parseBoolFlag(val, hasEq)
+				if !ok {
+					p.hasUnsupported = true
+				} else {
+					p.longList = b
+				}
 			case "--reveal":
-				p.reveal = true
+				b, ok := parseBoolFlag(val, hasEq)
+				if !ok {
+					p.hasUnsupported = true
+				} else {
+					p.reveal = b
+				}
 			case "-n", "--no-newline":
-				p.noNewline = true
+				b, ok := parseBoolFlag(val, hasEq)
+				if !ok {
+					p.hasUnsupported = true
+				} else {
+					p.noNewline = b
+				}
 			case "-f", "--force", "--cache", "--no-color":
 				// Safe no-op flags for snapshot resolution
 			case "--account", "--config", "--session":
@@ -762,31 +1011,73 @@ func (idx *IndexState) resolveVaultGet(p parsedCmd) ResolveResult {
 	return ResolveResult{Matched: true, Output: out, Summary: "op vault get", TargetHint: target}
 }
 
+func (idx *IndexState) matchingVaultCount(vaultRef string) int {
+	n := 0
+	for _, v := range idx.Vaults {
+		if v.ID == vaultRef || strings.EqualFold(v.Name, vaultRef) {
+			n++
+		}
+	}
+	return n
+}
+
+func (idx *IndexState) missingScopeIntersects(ms IncompleteScope, p parsedCmd) bool {
+	vaultIntersects := (ms.VaultID == "" && ms.VaultName == "") || p.vault == "" ||
+		(ms.VaultID != "" && (ms.VaultID == p.vault || idx.sameVaultRef(ms.VaultID, p.vault))) ||
+		(ms.VaultName != "" && (strings.EqualFold(ms.VaultName, p.vault) || idx.sameVaultRef(ms.VaultName, p.vault)))
+	if !vaultIntersects {
+		return false
+	}
+	catIntersects := ms.Category == "" || len(p.categories) == 0 || matchesAnyCategory(ms.Category, p.categories)
+	return catIntersects
+}
+
 func (idx *IndexState) resolveItemList(p parsedCmd) ResolveResult {
-	if idx.Incomplete || p.includeArchive || p.longList {
-		return ResolveResult{}
+	if p.includeArchive {
+		return ResolveResult{MissReason: "include_archive"}
+	}
+	if p.longList {
+		return ResolveResult{MissReason: "long_list"}
 	}
 	// If snapshot was narrowed to a specific vault or tag set, only serve matching subsets.
 	if idx.VaultFilter != "" {
 		if p.vault == "" || !idx.sameVaultRef(p.vault, idx.VaultFilter) {
-			return ResolveResult{}
+			return ResolveResult{MissReason: "vault_filter_mismatch"}
 		}
 	}
 	if len(idx.TagsFilter) > 0 {
 		if len(p.tags) == 0 || !tagsSubset(p.tags, idx.TagsFilter) {
-			return ResolveResult{}
+			return ResolveResult{MissReason: "tags_filter_mismatch"}
 		}
 	}
-	// If user explicitly asks for an excluded category (e.g. --categories "Credit Card"),
+	// If user explicitly asks for an excluded or uncovered category (e.g. --categories "Credit Card"),
 	// fall back to real op rather than returning an empty list!
 	for _, c := range p.categories {
 		if !idx.hasCategory(c) {
-			return ResolveResult{}
+			return ResolveResult{MissReason: "excluded_or_uncovered_category"}
 		}
 	}
+	// If user filters by a vault unknown (or ambiguous) in our Vaults metadata, fall back to real op.
+	if p.vault != "" && len(idx.Vaults) > 0 && idx.matchingVaultCount(p.vault) != 1 {
+		return ResolveResult{MissReason: "unknown_vault"}
+	}
+	// Check granular missing scopes (Step-2 vault failures or surgically evicted items via delete-index).
+	for _, ms := range idx.MissingScopes {
+		if idx.missingScopeIntersects(ms, p) {
+			if ms.Category == "" {
+				return ResolveResult{MissReason: "incomplete_vault"}
+			}
+			return ResolveResult{MissReason: "incomplete_category"}
+		}
+	}
+	// Backward compatibility: if legacy global Incomplete flag is set without granular scopes.
+	if idx.Incomplete && len(idx.MissingScopes) == 0 {
+		return ResolveResult{MissReason: "incomplete_snapshot"}
+	}
 
-	filtered := make([]ItemMeta, 0, len(idx.Items))
-	for _, it := range idx.Items {
+	source := idx.listSource()
+	filtered := make([]ItemMeta, 0, len(source))
+	for _, it := range source {
 		if p.vault != "" && !matchesVault(it, p.vault) {
 			continue
 		}
@@ -802,6 +1093,7 @@ func (idx *IndexState) resolveItemList(p parsedCmd) ResolveResult {
 		filtered = append(filtered, it)
 	}
 
+	hint := fmt.Sprintf("[内存索引] 共 %d 项", len(filtered))
 	if p.format == "json" {
 		rawArr := make([]json.RawMessage, 0, len(filtered))
 		for _, it := range filtered {
@@ -809,10 +1101,10 @@ func (idx *IndexState) resolveItemList(p parsedCmd) ResolveResult {
 		}
 		b, err := json.Marshal(rawArr)
 		if err != nil {
-			return ResolveResult{}
+			return ResolveResult{MissReason: "marshal_error"}
 		}
 		b = append(b, '\n')
-		return ResolveResult{Matched: true, Output: b, Summary: "op item list", TargetHint: "[内存索引]"}
+		return ResolveResult{Matched: true, Output: b, Summary: "op item list", TargetHint: hint}
 	}
 	if p.format == "" || p.format == "human-readable" {
 		var buf bytes.Buffer
@@ -822,9 +1114,9 @@ func (idx *IndexState) resolveItemList(p parsedCmd) ResolveResult {
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", it.ID, it.Title, it.VaultName, it.Category)
 		}
 		_ = tw.Flush()
-		return ResolveResult{Matched: true, Output: buf.Bytes(), Summary: "op item list", TargetHint: "[内存索引]"}
+		return ResolveResult{Matched: true, Output: buf.Bytes(), Summary: "op item list", TargetHint: hint}
 	}
-	return ResolveResult{}
+	return ResolveResult{MissReason: "unsupported_format"}
 }
 
 func (idx *IndexState) resolveItemGet(p parsedCmd, decrypt DecryptItemFunc) ResolveResult {
@@ -839,8 +1131,10 @@ func (idx *IndexState) resolveItemGet(p parsedCmd, decrypt DecryptItemFunc) Reso
 		return ResolveResult{}
 	}
 
+	// Resolve title/ID against complete Step-2 listSource first so a duplicate item that
+	// failed Step-3 cannot silently disappear and cause us to return the wrong item.
 	var matches []ItemMeta
-	for _, it := range idx.Items {
+	for _, it := range idx.listSource() {
 		if p.vault != "" && !matchesVault(it, p.vault) {
 			continue
 		}
@@ -848,14 +1142,16 @@ func (idx *IndexState) resolveItemGet(p parsedCmd, decrypt DecryptItemFunc) Reso
 			matches = append(matches, it)
 		}
 	}
-	if len(matches) != 1 {
-		// 0 matches (e.g. excluded Bank Account or newly created item) or ambiguous name -> fall back to real op.
-		return ResolveResult{}
+	if len(matches) == 0 {
+		return ResolveResult{MissReason: "item_not_found"}
+	}
+	if len(matches) > 1 {
+		return ResolveResult{MissReason: "ambiguous_item"}
 	}
 
 	plain, err := decrypt(matches[0].ID)
 	if err != nil || len(plain) == 0 {
-		return ResolveResult{}
+		return ResolveResult{MissReason: "item_not_in_snapshot"}
 	}
 	defer zeroSlice(plain)
 
@@ -1017,7 +1313,7 @@ func (idx *IndexState) resolveRead(p parsedCmd, decrypt DecryptItemFunc) Resolve
 	}
 
 	var matches []ItemMeta
-	for _, it := range idx.Items {
+	for _, it := range idx.listSource() {
 		if !matchesVault(it, vaultRef) {
 			continue
 		}
@@ -1025,13 +1321,16 @@ func (idx *IndexState) resolveRead(p parsedCmd, decrypt DecryptItemFunc) Resolve
 			matches = append(matches, it)
 		}
 	}
-	if len(matches) != 1 {
-		return ResolveResult{}
+	if len(matches) == 0 {
+		return ResolveResult{MissReason: "item_not_found"}
+	}
+	if len(matches) > 1 {
+		return ResolveResult{MissReason: "ambiguous_item"}
 	}
 
 	plain, err := decrypt(matches[0].ID)
 	if err != nil || len(plain) == 0 {
-		return ResolveResult{}
+		return ResolveResult{MissReason: "item_not_in_snapshot"}
 	}
 	defer zeroSlice(plain)
 

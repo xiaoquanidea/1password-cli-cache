@@ -43,8 +43,8 @@ Eliminate repetitive Touch ID prompts when terminals, scripts, `ssh`/`git`, and 
 Every push to `main` automatically builds Universal macOS binaries (both CLI & App), publishes a GitHub Release, and updates the Homebrew Cask in this repository.
 
 ```bash
-# One-command install & auto-setup (CLI + macOS App + ~/.local/bin/op shim + PATH + Gatekeeper)
-brew tap xiaoquanidea/1password-cli-cache https://github.com/xiaoquanidea/1password-cli-cache && (brew trust xiaoquanidea/1password-cli-cache 2>/dev/null || true) && brew install --cask 1password-cli-cache
+# One-command install & auto-setup (trusts ONLY this cask; installs CLI + macOS App + dedicated op shim + PATH + Gatekeeper)
+brew tap xiaoquanidea/1password-cli-cache https://github.com/xiaoquanidea/1password-cli-cache && (brew trust --cask xiaoquanidea/1password-cli-cache/1password-cli-cache 2>/dev/null || true) && brew install --cask xiaoquanidea/1password-cli-cache/1password-cli-cache
 ```
 
 Open a new terminal (or run `exec $SHELL`), then launch the App:
@@ -55,6 +55,8 @@ open -a "1Password CLI Cache"
 ```
 
 > **Optional — Zero-Popup SSH / Git Agent**: Disabled by default so `~/.ssh/config` is never touched without your opt-in. Enable it in **Settings → Prompt-Free SSH / Git Agent** (or run `1password-cli-cache ssh-agent enable`), then click **Pre-Authorize** once. Requires 1Password Desktop's built-in SSH Agent to be enabled.
+> - **Default (`match`)**: Uses OpenSSH `Match exec` for 0ms automatic fallback on stop/crash (requires OpenSSH).
+> - **Compatible (`direct`)**: If your `PATH` `ssh` is a non-OpenSSH client such as [`trzsz-ssh` (`tssh`)](https://github.com/trzsz/trzsz-ssh) that skips `Match exec`, switch to **Direct (tssh)** in App Settings or run `1password-cli-cache ssh-agent enable --mode=direct`.
 
 ### Upgrade & Uninstall
 
@@ -68,11 +70,13 @@ brew uninstall --cask 1password-cli-cache
 
 ## Highlights
 
-- **100% Transparent to Terminals, Scripts & AI Agents**: Installs a lightweight shim at `~/.local/bin/op` ahead of `/opt/homebrew/bin/op` in `PATH`. All existing tools keep calling `op` with zero configuration changes.
+- **100% Transparent to Terminals, Scripts & AI Agents**: Installs a dedicated `op`-only shim at `~/.local/share/1password-cli-cache/bin/op` (prepended at the end of `~/.zshenv`, `~/.zprofile`, and `~/.zshrc` so interactive terminals, non-interactive `zsh -c`, `zsh -lc`, and AI agents all hit the cache with zero side effects on other binaries).
 - **Integrated In-Memory SSH Agent Cache Proxy (Zero-Popup `ssh` / `git`)**:
   - Signs Ed25519, RSA, and ECDSA SSH requests directly from encrypted RAM using your pre-authorized 1Password SSH keys (zero private keys ever touch disk, zero extra Go dependencies).
-  - Uses native OpenSSH `Match exec` dynamic routing in `~/.ssh/config` **without touching your original 1Password `IdentityAgent` line**—if the App is not running, quits, crashes, or is `kill -9`'d, SSH seamlessly falls back to 1Password's default agent. Turning off the toggle or uninstalling removes the block losslessly.
-- **One-Click Pre-Authorization & Smart Incremental Sync (Unattended Mode)**: Authenticate with Touch ID **once** before stepping away from your Mac. Fetches your chosen scope (`work` / `dev` / `all`) via concurrent batched streaming (`op item get -`) into an encrypted in-memory index—with TTLs up to **7 days** (`4h` / `8h` / `12h` / `24h` / `3d` / `7d`), automatic zero-leak incremental renewal (~1s when re-clicked), automatic skipping of financial/identity items, and live OTP stripping.
+  - Supports two lossless `~/.ssh/config` routing modes **without touching your original 1Password `IdentityAgent` line**:
+    - **`match` (default, OpenSSH)**: Native OpenSSH `Match exec`—automatically falls back to 1Password whenever the App is stopped, quits, or crashes.
+    - **`direct` (opt-in, `tssh` / non-OpenSSH)**: Plain `Host *` rule compatible with clients like `trzsz-ssh` (`tssh`) that skip `Match exec`; clean stop restores `~/.ssh/config` and installs a failover symlink to 1Password.
+- **One-Click Pre-Authorization & Smart Incremental Sync (Unattended Mode)**: Authenticate with Touch ID **once** before stepping away from your Mac. Fetches your chosen scope (`work` / `dev` / `all`) via concurrent batched streaming (`op item get -`) into an encrypted in-memory index—resolving `op read`, `op item get`, `op item list` (including `--categories`, `--vault`, `--tags`, `--favorite`, `OP_VAULT`), `op vault list`, `op account list`, and `op whoami` directly from RAM with TTLs up to **7 days** (`4h` / `8h` / `12h` / `24h` / `3d` / `7d`), automatic zero-leak incremental renewal (~1s when re-clicked), automatic skipping of financial/identity items, and live OTP stripping.
 - **Native macOS Tahoe Liquid Glass Dashboard & Menu Bar App (Bilingual EN / 中文 · Light & Dark Themes)**:
   - Automatically follows macOS system language and appearance, or lets you manually switch **Auto / 中文 / English** and **Auto / Light / Dark** anytime in **Settings → General**.
   - Live KPI overview, interactive 12-hour Swift Charts hit/miss trend (hover/click any hour to drill down), `⌘1`–`⌘5` tab shortcuts, and click-to-inspect detail sheets.
@@ -103,7 +107,7 @@ Like `ssh-agent` or `sudo` timestamp caching, any **non-sandboxed local process 
 1password-cli-cache delete <entry-id>          # Evict a single on-demand cached entry
 1password-cli-cache clear                      # Shred RAM keys and wipe all cached secrets immediately
 1password-cli-cache shim install|uninstall|status
-1password-cli-cache ssh-agent [enable|disable|restore|status]  # Manage SSH Agent cache proxy & ~/.ssh/config
+1password-cli-cache ssh-agent [enable [--mode=match|direct]|disable|mode <match|direct>|restore|status]  # Manage SSH Agent cache proxy & ~/.ssh/config
 1password-cli-cache doctor                     # Diagnose PATH, official op, daemon, SSH Agent, and App status
 1password-cli-cache config show|set|reset|ack-op-version
 1password-cli-cache start|stop|restart         # Manage background daemon
@@ -126,11 +130,13 @@ Like `ssh-agent` or `sudo` timestamp caching, any **non-sandboxed local process 
 
 ## Build from Source
 
-Requires macOS 13+, Go 1.25+, and Xcode Command Line Tools.
+- **CLI & test suite (`make install`, `make verify-all`)**: Requires macOS 13+, Go 1.25+, and Xcode Command Line Tools.
+- **macOS SwiftUI App (`make build-app`, `make install-all`)**: Requires **full Xcode** (the macOS 27+ SDK / Swift 6.4+ requires `libSwiftUIMacros.dylib`, which is not included in standalone Command Line Tools). Users without full Xcode can install the prebuilt Universal App + CLI via Homebrew Cask above, or run `make install` for CLI-only.
 
 ```bash
 make verify-all      # Run Go -race tests, isolated E2E suite, and Swift contract tests
-make install-all     # Install ~/.local/bin/1password-cli-cache, ~/.local/bin/op, and /Applications/1Password CLI Cache.app
+make install         # Install CLI & shims only (works with Command Line Tools)
+make install-all     # Install CLI + /Applications/1Password CLI Cache.app (requires full Xcode)
 open -a "1Password CLI Cache"
 ```
 

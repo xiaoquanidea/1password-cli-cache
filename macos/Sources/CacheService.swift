@@ -97,6 +97,8 @@ struct SnapshotSummary: Codable, Equatable {
     let ttlSeconds: Int64
     let remainingSeconds: Int64
     let keepOnLock: Bool
+    let incomplete: Bool
+    let failedCount: Int
     let newItemsDetected: Int
     let items: [SnapshotItemView]
 
@@ -115,6 +117,8 @@ struct SnapshotSummary: Codable, Equatable {
         case ttlSeconds = "ttl_seconds"
         case remainingSeconds = "remaining_seconds"
         case keepOnLock = "keep_on_lock"
+        case incomplete
+        case failedCount = "failed_count"
         case newItemsDetected = "new_items_detected"
         case items
     }
@@ -135,8 +139,35 @@ struct SnapshotSummary: Codable, Equatable {
         self.ttlSeconds = try c.decodeIfPresent(Int64.self, forKey: .ttlSeconds) ?? 0
         self.remainingSeconds = try c.decodeIfPresent(Int64.self, forKey: .remainingSeconds) ?? 0
         self.keepOnLock = try c.decodeIfPresent(Bool.self, forKey: .keepOnLock) ?? false
+        self.incomplete = try c.decodeIfPresent(Bool.self, forKey: .incomplete) ?? false
+        self.failedCount = try c.decodeIfPresent(Int.self, forKey: .failedCount) ?? 0
         self.newItemsDetected = try c.decodeIfPresent(Int.self, forKey: .newItemsDetected) ?? 0
         self.items = try c.decodeIfPresent([SnapshotItemView].self, forKey: .items) ?? []
+    }
+}
+
+struct SSHClientInfo: Codable, Equatable {
+    let path: String
+    let resolvedPath: String
+    let kind: String
+    let version: String
+    let gitSSHCommand: String
+
+    enum CodingKeys: String, CodingKey {
+        case path
+        case resolvedPath = "resolved_path"
+        case kind
+        case version
+        case gitSSHCommand = "git_ssh_command"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.path = try c.decodeIfPresent(String.self, forKey: .path) ?? ""
+        self.resolvedPath = try c.decodeIfPresent(String.self, forKey: .resolvedPath) ?? ""
+        self.kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? ""
+        self.version = try c.decodeIfPresent(String.self, forKey: .version) ?? ""
+        self.gitSSHCommand = try c.decodeIfPresent(String.self, forKey: .gitSSHCommand) ?? ""
     }
 }
 
@@ -153,6 +184,7 @@ struct CacheConfig: Codable, Equatable {
     var preauthTTLSeconds: Int64
     var preauthKeepOnLock: Bool
     var sshAgentEnabled: Bool
+    var sshAgentMode: String
     var knownOpVersion: String
 
     enum CodingKeys: String, CodingKey {
@@ -168,6 +200,7 @@ struct CacheConfig: Codable, Equatable {
         case preauthTTLSeconds = "preauth_ttl_seconds"
         case preauthKeepOnLock = "preauth_keep_on_lock"
         case sshAgentEnabled = "ssh_agent_enabled"
+        case sshAgentMode = "ssh_agent_mode"
         case knownOpVersion = "known_op_version"
     }
 
@@ -184,6 +217,7 @@ struct CacheConfig: Codable, Equatable {
         preauthTTLSeconds: 28800,
         preauthKeepOnLock: true,
         sshAgentEnabled: false,
+        sshAgentMode: "match",
         knownOpVersion: ""
     )
 
@@ -200,6 +234,7 @@ struct CacheConfig: Codable, Equatable {
         preauthTTLSeconds: Int64,
         preauthKeepOnLock: Bool,
         sshAgentEnabled: Bool = false,
+        sshAgentMode: String = "match",
         knownOpVersion: String
     ) {
         self.enabled = enabled
@@ -214,6 +249,7 @@ struct CacheConfig: Codable, Equatable {
         self.preauthTTLSeconds = preauthTTLSeconds
         self.preauthKeepOnLock = preauthKeepOnLock
         self.sshAgentEnabled = sshAgentEnabled
+        self.sshAgentMode = sshAgentMode
         self.knownOpVersion = knownOpVersion
     }
 
@@ -232,6 +268,8 @@ struct CacheConfig: Codable, Equatable {
         self.preauthTTLSeconds = try c.decodeIfPresent(Int64.self, forKey: .preauthTTLSeconds) ?? d.preauthTTLSeconds
         self.preauthKeepOnLock = try c.decodeIfPresent(Bool.self, forKey: .preauthKeepOnLock) ?? d.preauthKeepOnLock
         self.sshAgentEnabled = try c.decodeIfPresent(Bool.self, forKey: .sshAgentEnabled) ?? d.sshAgentEnabled
+        let rawMode = (try c.decodeIfPresent(String.self, forKey: .sshAgentMode) ?? d.sshAgentMode).trimmingCharacters(in: .whitespacesAndNewlines)
+        self.sshAgentMode = rawMode == "direct" ? "direct" : "match"
         self.knownOpVersion = try c.decodeIfPresent(String.self, forKey: .knownOpVersion) ?? d.knownOpVersion
     }
 }
@@ -331,6 +369,10 @@ struct StatusPayload: Codable, Equatable {
     let sshAgentSocket: String
     let sshAgentActive: Bool
     let sshAgentKeys: Int
+    let sshConfigManaged: Bool
+    let sshConfigMode: String
+    var sshClient: SSHClientInfo?
+    var opPathConflict: String
     let configPath: String
     let realOp: String
     var realOpVersion: String
@@ -362,6 +404,10 @@ struct StatusPayload: Codable, Equatable {
         case sshAgentSocket = "ssh_agent_socket"
         case sshAgentActive = "ssh_agent_active"
         case sshAgentKeys = "ssh_agent_keys"
+        case sshConfigManaged = "ssh_config_managed"
+        case sshConfigMode = "ssh_config_mode"
+        case sshClient = "ssh_client"
+        case opPathConflict = "op_path_conflict"
         case configPath = "config_path"
         case realOp = "real_op"
         case realOpVersion = "real_op_version"
@@ -395,6 +441,10 @@ struct StatusPayload: Codable, Equatable {
         self.sshAgentSocket = try c.decodeIfPresent(String.self, forKey: .sshAgentSocket) ?? ""
         self.sshAgentActive = try c.decodeIfPresent(Bool.self, forKey: .sshAgentActive) ?? false
         self.sshAgentKeys = try c.decodeIfPresent(Int.self, forKey: .sshAgentKeys) ?? 0
+        self.sshConfigManaged = try c.decodeIfPresent(Bool.self, forKey: .sshConfigManaged) ?? false
+        self.sshConfigMode = try c.decodeIfPresent(String.self, forKey: .sshConfigMode) ?? ""
+        self.sshClient = try c.decodeIfPresent(SSHClientInfo.self, forKey: .sshClient)
+        self.opPathConflict = try c.decodeIfPresent(String.self, forKey: .opPathConflict) ?? ""
         self.configPath = try c.decodeIfPresent(String.self, forKey: .configPath) ?? ""
         self.realOp = try c.decodeIfPresent(String.self, forKey: .realOp) ?? ""
         self.realOpVersion = try c.decodeIfPresent(String.self, forKey: .realOpVersion) ?? ""
@@ -493,6 +543,11 @@ final class CacheService: ObservableObject {
     private var deletingIDs: Set<String> = []
     private var lastFullOpCheck: Date = .distantPast
     private var detectedRealOpVersion: String?
+    private var detectedSSHClient: SSHClientInfo?
+    private var detectedOpPathConflict: String = ""
+    private var daemonExitSource: DispatchSourceProcess?
+    private var watchedDaemonPID: pid_t = 0
+    private var intentionalDaemonStop: Bool = false
     private var lastSyncClearTime: Date = .distantPast
     private var wasPreauthRunning: Bool = false
     private var wasDaemonRunning: Bool = false
@@ -573,6 +628,9 @@ final class CacheService: ObservableObject {
             // If SSH Agent proxy is enabled, ensure the background daemon is running on app launch.
             if self.config.sshAgentEnabled && self.status?.running != true {
                 await self.startDaemon()
+            } else if !self.config.sshAgentEnabled && self.status?.sshConfigManaged == true {
+                _ = await self.runCLI(["ssh-agent", "restore", "--if-stopped"], timeoutSeconds: 3.0)
+                await self.refresh()
             }
             while !Task.isCancelled {
                 let ns: UInt64 = self.isPreauthRunning ? 1_000_000_000 : 10_000_000_000
@@ -588,6 +646,7 @@ final class CacheService: ObservableObject {
 
     deinit {
         autoRefreshTask?.cancel()
+        daemonExitSource?.cancel()
         for obs in observers {
             DistributedNotificationCenter.default().removeObserver(obs)
         }
@@ -611,14 +670,14 @@ final class CacheService: ObservableObject {
     var cliBinaryPath: String {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let candidates = [
-            "\(home)/.local/bin/1password-cli-cache",
             "/opt/homebrew/bin/1password-cli-cache",
             "/usr/local/bin/1password-cli-cache",
+            "\(home)/.local/bin/1password-cli-cache",
         ]
         for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
             return path
         }
-        return "\(home)/.local/bin/1password-cli-cache"
+        return "/opt/homebrew/bin/1password-cli-cache"
     }
 
     var defaultSocketPath: String {
@@ -679,10 +738,22 @@ final class CacheService: ObservableObject {
                 if !decoded.realOpVersion.isEmpty {
                     self.detectedRealOpVersion = decoded.realOpVersion
                 }
-            } else if let detected = self.detectedRealOpVersion, !detected.isEmpty {
-                // Preserve real op version & upgrade warning across `--fast` polls.
-                decoded.realOpVersion = detected
-                decoded.opVersionChanged = !decoded.knownOpVersion.isEmpty && detected != decoded.knownOpVersion
+                if let sc = decoded.sshClient {
+                    self.detectedSSHClient = sc
+                }
+                self.detectedOpPathConflict = decoded.opPathConflict
+            } else {
+                if let detected = self.detectedRealOpVersion, !detected.isEmpty {
+                    // Preserve real op version & upgrade warning across `--fast` polls.
+                    decoded.realOpVersion = detected
+                    decoded.opVersionChanged = !decoded.knownOpVersion.isEmpty && detected != decoded.knownOpVersion
+                }
+                if decoded.sshClient == nil {
+                    decoded.sshClient = self.detectedSSHClient
+                }
+                if decoded.opPathConflict.isEmpty && !self.detectedOpPathConflict.isEmpty {
+                    decoded.opPathConflict = self.detectedOpPathConflict
+                }
             }
 
             let nowRunning = decoded.preauthProgress?.running == true
@@ -711,14 +782,19 @@ final class CacheService: ObservableObject {
             self.launchAtLogin = SMAppService.mainApp.status == .enabled
             self.lastRefreshCompletedAt = Date()
             syncExpiryNotification(decoded.snapshot)
+            if decoded.running && decoded.pid > 0 {
+                updateDaemonExitWatcher(pid: pid_t(decoded.pid))
+            } else {
+                cancelDaemonExitWatcher()
+            }
             if daemonCrashed && decoded.config.sshAgentEnabled {
                 // Daemon died unexpectedly: restore default 1Password SSH config & failover socket
                 // only if no replacement daemon has already acquired daemon.lock.
                 Task { _ = await self.runCLI(["ssh-agent", "restore", "--if-stopped"], timeoutSeconds: 3.0) }
-            } else if decoded.running && decoded.config.sshAgentEnabled && !decoded.sshAgentActive &&
+            } else if decoded.running && decoded.config.sshAgentEnabled && (!decoded.sshAgentActive || !decoded.sshConfigManaged) &&
                         Date().timeIntervalSince(lastSSHHealAttemptAt) >= 30.0 {
-                // Self-heal: if SSH Agent proxy is enabled and daemon is running but proxy isn't active,
-                // ask daemon to resync its SSH Agent listener & ~/.ssh/config Match exec block.
+                // Self-heal: if SSH Agent proxy is enabled and daemon is running but proxy isn't active
+                // or ~/.ssh/config lost its managed rule externally, ask daemon to resync.
                 lastSSHHealAttemptAt = Date()
                 Task { _ = await self.runCLI(["config", "set", "--ssh-agent=true"], timeoutSeconds: 3.0) }
             }
@@ -739,6 +815,7 @@ final class CacheService: ObservableObject {
         preauthTTL: String? = nil,
         preauthKeepOnLock: Bool? = nil,
         sshAgentEnabled: Bool? = nil,
+        sshAgentMode: String? = nil,
         notice: String? = nil
     ) async -> Bool {
         // Optimistically update local config immediately so switches/pickers never bounce or flash.
@@ -753,6 +830,7 @@ final class CacheService: ObservableObject {
         if let preauthTTL, let secs = Self.parseDurationSeconds(preauthTTL) { nextConfig.preauthTTLSeconds = secs }
         if let preauthKeepOnLock { nextConfig.preauthKeepOnLock = preauthKeepOnLock }
         if let sshAgentEnabled { nextConfig.sshAgentEnabled = sshAgentEnabled }
+        if let sshAgentMode { nextConfig.sshAgentMode = sshAgentMode }
         self.config = nextConfig
 
         // Invalidate any in-flight background status poll so stale state cannot overwrite optimistic UI.
@@ -771,6 +849,7 @@ final class CacheService: ObservableObject {
         if let preauthTTL { args.append("--preauth-ttl=\(preauthTTL)") }
         if let preauthKeepOnLock { args.append("--preauth-keep-on-lock=\(preauthKeepOnLock ? "true" : "false")") }
         if let sshAgentEnabled { args.append("--ssh-agent=\(sshAgentEnabled ? "true" : "false")") }
+        if let sshAgentMode { args.append("--ssh-agent-mode=\(sshAgentMode)") }
 
         let previousTask = lastConfigTask
         let resultBox = LockedCommandResultBox()
@@ -913,6 +992,9 @@ final class CacheService: ObservableObject {
         guard !isBusy else { return }
         beginBusy()
         defer { endBusy() }
+        intentionalDaemonStop = true
+        defer { intentionalDaemonStop = false }
+        cancelDaemonExitWatcher()
         cancelExpiryNotification()
         let res = await runCLI(["stop"])
         await refresh()
@@ -923,10 +1005,86 @@ final class CacheService: ObservableObject {
         guard !isBusy else { return }
         beginBusy()
         defer { endBusy() }
+        intentionalDaemonStop = true
+        defer { intentionalDaemonStop = false }
+        cancelDaemonExitWatcher()
         cancelExpiryNotification()
         let res = await runCLI(["restart"])
         await refresh()
         showFeedback(res.exitCode == 0 ? t("后台服务已重启", "Background service restarted") : t("重启失败：\(res.stderr)", "Restart failed: \(res.stderr)"), isError: res.exitCode != 0)
+    }
+
+    func fixOpPathShim() async {
+        guard !isBusy else { return }
+        beginBusy()
+        defer { endBusy() }
+        let res = await runCLI(["shim", "install", "--shell"])
+        await refresh(checkOpVersion: true)
+        if res.exitCode == 0 {
+            showFeedback(
+                t("已将专用 op 缓存目录写入终端配置，重开终端后生效", "Updated shell PATH with dedicated op shim; open a new terminal to apply"),
+                isError: false
+            )
+        } else {
+            showFeedback(t("修复 PATH 失败：\(res.stderr)", "Failed to update PATH: \(res.stderr)"), isError: true)
+        }
+    }
+
+    func repairSSHConfigRouting() async {
+        guard !isBusy else { return }
+        beginBusy()
+        defer { endBusy() }
+        let res = await runCLI(["config", "set", "--ssh-agent=true"])
+        await refresh()
+        if res.exitCode == 0 {
+            showFeedback(t("已恢复 ~/.ssh/config 代理规则", "Restored ~/.ssh/config routing rule"), isError: false)
+        } else {
+            showFeedback(t("恢复失败：\(res.stderr)", "Repair failed: \(res.stderr)"), isError: true)
+        }
+    }
+
+    private func updateDaemonExitWatcher(pid: pid_t) {
+        guard pid > 0 else {
+            cancelDaemonExitWatcher()
+            return
+        }
+        if watchedDaemonPID == pid && daemonExitSource != nil {
+            return
+        }
+        cancelDaemonExitWatcher()
+        watchedDaemonPID = pid
+        let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: DispatchQueue.global(qos: .userInitiated))
+        source.setEventHandler { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let wasTracked = (self.watchedDaemonPID == pid)
+                self.cancelDaemonExitWatcher()
+                guard wasTracked, !self.didCleanTerminate, !self.intentionalDaemonStop else { return }
+                if self.config.sshAgentEnabled {
+                    _ = await self.runCLI(["ssh-agent", "restore", "--if-stopped"], timeoutSeconds: 3.0)
+                }
+                await self.refresh()
+            }
+        }
+        daemonExitSource = source
+        source.resume()
+        // If daemon exited in the narrow window before kqueue armed, trigger recovery immediately.
+        if Darwin.kill(pid, 0) != 0 && errno == ESRCH {
+            cancelDaemonExitWatcher()
+            if !didCleanTerminate && !intentionalDaemonStop && config.sshAgentEnabled {
+                Task { [weak self] in
+                    guard let self else { return }
+                    _ = await self.runCLI(["ssh-agent", "restore", "--if-stopped"], timeoutSeconds: 3.0)
+                    await self.refresh()
+                }
+            }
+        }
+    }
+
+    private func cancelDaemonExitWatcher() {
+        daemonExitSource?.cancel()
+        daemonExitSource = nil
+        watchedDaemonPID = 0
     }
 
     // MARK: - One-Click Pre-Authorization
@@ -1017,6 +1175,7 @@ final class CacheService: ObservableObject {
     private func performCleanStopAndRestore() {
         guard !didCleanTerminate else { return }
         didCleanTerminate = true
+        cancelDaemonExitWatcher()
         cancelExpiryNotification()
         // `stop` cleanly shuts down the daemon, waits for exit, restores ~/.ssh/config,
         // and installs the failover symlink with zero race against UnixListener.Close().

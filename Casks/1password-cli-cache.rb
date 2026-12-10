@@ -16,9 +16,15 @@ cask "1password-cli-cache" do
     run "/usr/bin/xattr",
         args:         ["-dr", "com.apple.quarantine", "{{appdir}}/1Password CLI Cache.app", "{{staged_path}}"],
         must_succeed: false
-    mkdir_p "~/.local/bin"
-    symlink "bin/1password-cli-cache", "~/.local/bin/op",
+    mkdir_p ".local/bin", base: :home
+    mkdir_p ".local/share/1password-cli-cache/bin", base: :home
+    symlink "bin/1password-cli-cache", ".local/share/1password-cli-cache/bin/op",
             source_base: :homebrew_prefix,
+            target_base: :home,
+            overwrite:   true
+    symlink "bin/1password-cli-cache", ".local/bin/op",
+            source_base: :homebrew_prefix,
+            target_base: :home,
             overwrite:   true
     run "bin/1password-cli-cache",
         base:           :homebrew_prefix,
@@ -26,10 +32,11 @@ cask "1password-cli-cache" do
         must_succeed:   false,
         writable_paths: [
           "~/.local",
+          "~/.zshenv",
+          "~/.zprofile",
           "~/.zshrc",
           "~/.bashrc",
           "~/.bash_profile",
-          "~/.config/fish",
           "~/.config/1password-cli-cache",
           "~/Library/Caches/op-cache",
         ]
@@ -51,15 +58,16 @@ cask "1password-cli-cache" do
           base:           :homebrew_prefix,
           args:           ["shim", "uninstall", "--shell"],
           must_succeed:   false,
-          writable_paths: ["~/.local", "~/.zshrc", "~/.bashrc", "~/.bash_profile", "~/.config/fish"]
+          writable_paths: ["~/.local", "~/.zshenv", "~/.zprofile", "~/.zshrc", "~/.bashrc", "~/.bash_profile"]
     end
-    remove "~/.local/bin/op", symlink_target_contains: "1password-cli-cache"
+    remove ".local/share/1password-cli-cache/bin/op", base: :home, symlink_target_contains: "1password-cli-cache"
+    remove ".local/bin/op", base: :home, symlink_target_contains: "1password-cli-cache"
   end
 
   uninstall quit: "com.xiaoquanidea.1password-cli-cache"
 
   caveats <<~EOS
-    The transparent `~/.local/bin/op` shim and shell PATH have been configured automatically.
+    The dedicated `~/.local/share/1password-cli-cache/bin/op` shim and shell PATH have been configured automatically.
     Open a new terminal (or run `exec $SHELL`), then launch the App:
       open -a "1Password CLI Cache"
 

@@ -21,6 +21,7 @@ const (
 	DefaultMaxTotalBytes          = 64 * 1024 * 1024 // 64 MiB
 	DefaultPreauthScope           = "work"
 	DefaultPreauthTTLSeconds      = 8 * 3600 // 8h full workday
+	DefaultSSHAgentMode           = "match"  // "match" (OpenSSH Match exec) or "direct" (Host * compatible with tssh)
 
 	MinTTLSeconds             = 60
 	MaxTTLSeconds             = 24 * 3600
@@ -59,6 +60,7 @@ type Config struct {
 	PreauthTTLSeconds      int64        `json:"preauth_ttl_seconds"`
 	PreauthKeepOnLock      bool         `json:"preauth_keep_on_lock"`
 	SSHAgentEnabled        bool         `json:"ssh_agent_enabled"`
+	SSHAgentMode           string       `json:"ssh_agent_mode,omitempty"`
 	SSHAgentUpstream       string       `json:"ssh_agent_upstream,omitempty"`
 	KnownOpVersion         string       `json:"known_op_version,omitempty"`
 	WarmupItems            []WarmupItem `json:"warmup_items,omitempty"`
@@ -79,6 +81,7 @@ func Default() Config {
 		PreauthTTLSeconds:      DefaultPreauthTTLSeconds,
 		PreauthKeepOnLock:      true,
 		SSHAgentEnabled:        false,
+		SSHAgentMode:           DefaultSSHAgentMode,
 		WarmupItems:            []WarmupItem{},
 	}
 }
@@ -160,6 +163,11 @@ func (c Config) Validate() error {
 	if c.PreauthTTLSeconds < MinTTLSeconds || c.PreauthTTLSeconds > MaxPreauthTTLSeconds {
 		return fmt.Errorf("preauth_ttl_seconds must be between %d and %d", MinTTLSeconds, MaxPreauthTTLSeconds)
 	}
+	switch strings.ToLower(strings.TrimSpace(c.SSHAgentMode)) {
+	case "", "match", "direct":
+	default:
+		return fmt.Errorf("ssh_agent_mode must be match or direct (got %q)", c.SSHAgentMode)
+	}
 	return nil
 }
 
@@ -205,6 +213,12 @@ func (c Config) Clamp() Config {
 		c.PreauthTTLSeconds = DefaultPreauthTTLSeconds
 	} else if c.PreauthTTLSeconds > MaxPreauthTTLSeconds {
 		c.PreauthTTLSeconds = MaxPreauthTTLSeconds
+	}
+	switch strings.ToLower(strings.TrimSpace(c.SSHAgentMode)) {
+	case "direct":
+		c.SSHAgentMode = "direct"
+	default:
+		c.SSHAgentMode = DefaultSSHAgentMode
 	}
 	return c
 }

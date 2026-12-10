@@ -43,8 +43,8 @@
 本仓库已配置 GitHub Actions：每次推送代码到 `main` 分支都会自动跑全量测试、编译 macOS Universal 安装包（同时包含 CLI 与 App）、发布 GitHub Release 并自动更新仓库内的 Homebrew Cask，安装、配置、升级与卸载均可一键自动完成。
 
 ```bash
-# 一键安装并自动完成全部配置（安装 CLI + macOS App + ~/.local/bin/op 软链接 + 写入 PATH + 解除自签名隔离）
-brew tap xiaoquanidea/1password-cli-cache https://github.com/xiaoquanidea/1password-cli-cache && (brew trust xiaoquanidea/1password-cli-cache 2>/dev/null || true) && brew install --cask 1password-cli-cache
+# 一键安装并自动完成全部配置（仅信任这单个 cask；安装 CLI + macOS App + 专用 op shim + PATH + 解除自签名隔离）
+brew tap xiaoquanidea/1password-cli-cache https://github.com/xiaoquanidea/1password-cli-cache && (brew trust --cask xiaoquanidea/1password-cli-cache/1password-cli-cache 2>/dev/null || true) && brew install --cask xiaoquanidea/1password-cli-cache/1password-cli-cache
 ```
 
 重开一个终端（或执行 `exec $SHELL`）后打开 App：
@@ -54,7 +54,9 @@ open -a "1Password CLI Cache"
 1password-cli-cache doctor
 ```
 
-> **可选 · 开启 SSH / Git 免弹窗代理**：默认关闭（未授权前不改动 `~/.ssh/config`）。在 App 的 **「设置 → 免弹窗代理 SSH / Git 密钥」** 打开开关（或运行 `1password-cli-cache ssh-agent enable`），再点一次 **「一键提前授权」** 即可对 `ssh` / `git` 生效（需先开启 1Password Desktop 自带的 SSH Agent）。
+> **可选 · 开启 SSH / Git 免弹窗代理**：默认关闭（未授权前不改动 `~/.ssh/config`）。在 App 的 **「设置 → 免弹窗代理 SSH / Git 密钥」** 打开开关（或运行 `1password-cli-cache ssh-agent enable`），再点一次 **「一键提前授权」** 即可生效（需先开启 1Password Desktop 自带的 SSH Agent）。
+> - **默认模式（`match`）**：使用 OpenSSH `Match exec` 动态路由，停止或崩溃 0ms 自动回退 1Password（仅限 OpenSSH）。
+> - **兼容模式（`direct`）**：如果 `PATH` 里的 `ssh` 是 [`trzsz-ssh` (`tssh`)](https://github.com/trzsz/trzsz-ssh) 等不支持 `Match exec` 的客户端，请在 App 设置里切为 **「兼容 (tssh)」**，或运行 `1password-cli-cache ssh-agent enable --mode=direct`。
 
 ### 更新与卸载
 
@@ -68,11 +70,13 @@ brew uninstall --cask 1password-cli-cache
 
 ## 核心特性
 
-- **对所有终端、脚本与 AI 工具 100% 透明**：在 `~/.local/bin/op` 建立软链接（`PATH` 优先级高于 `/opt/homebrew/bin/op`），无需修改任何现有脚本或 Agent 提示词。
+- **对所有终端、脚本与 AI 工具 100% 透明**：在专用目录 `~/.local/share/1password-cli-cache/bin/op` 建立软链接（仅含 `op` 零副作用，并写入 `~/.zshenv`、`~/.zprofile` 与 `~/.zshrc` 末尾，确保交互终端、`zsh -c`、`zsh -lc` 与 AI Agent 均优先命中缓存）。
 - **内置纯内存 SSH Agent 缓存代理（`ssh` / `git` 免弹指纹）**：
   - 直接复用内存加密缓存中的 1Password SSH Key（支持 Ed25519 / RSA / ECDSA，私钥绝不落盘、签名后立即内存清零、零第三方 Go 依赖）。
-  - 通过 OpenSSH 原生 `Match exec` 在 `~/.ssh/config` 中动态路由，**完全不动你原本的 1Password `IdentityAgent` 配置**：仅在应用运行时走缓存代理，应用未启动、正常退出、崩溃或 `kill -9` 时均自动回退到 1Password 默认代理；关闭开关或卸载时整段无损还原 `~/.ssh/config`。
-- **一键提前授权 & 智能增量续期（离开电脑安心挂机）**：离开电脑前只需按 **1 次指纹**，通过多并发分批流式管道（`op item get -`）将所选范围（`work` / `dev` / `all`）加密装入内存索引；最长支持 **7 天**有效期（`4h` / `8h` / `12h` / `24h` / `3天` / `7天`），已生效时再点自动仅同步新增/变更条目并续期（约 1 秒完成）；自动跳过银行卡、信用卡、证件等高危资产并剥离实时 OTP。
+  - 提供两种无损 `~/.ssh/config` 路由模式，**完全不动你原本的 1Password `IdentityAgent` 配置**：
+    - **`match`（默认，OpenSSH 动态）**：使用 OpenSSH 原生 `Match exec`，应用未启动、退出或崩溃时 0ms 自动回退 1Password。
+    - **`direct`（可选，兼容 `tssh`）**：使用标准 `Host *`，兼容 `trzsz-ssh` (`tssh`) 等不支持 `Match exec` 的客户端；停服务时自动还原配置并挂 failover 软链接回退 1Password。
+- **一键提前授权 & 智能增量续期（离开电脑安心挂机）**：离开电脑前只需按 **1 次指纹**，通过多并发分批流式管道（`op item get -`）将所选范围（`work` / `dev` / `all`）加密装入内存索引——直接从内存响应 `op read`、`op item get`、`op item list`（含 `--categories` / `--vault` / `--tags` / `--favorite` / `OP_VAULT`）、`op vault list`、`op account list` 与 `op whoami`；最长支持 **7 天**有效期（`4h` / `8h` / `12h` / `24h` / `3天` / `7天`），已生效时再点自动仅同步新增/变更条目并续期（约 1 秒完成）；自动跳过银行卡、信用卡、证件等高危资产并剥离实时 OTP。
 - **原生 macOS Tahoe 液态玻璃主窗口 + 菜单栏 App（中英双语 · 浅色/深色主题）**：
   - 自动跟随 macOS 系统语言与外观主题，也可在 **「设置 → 通用」** 中随时手动切换 **跟随系统 / 中文 / English** 与 **跟随系统 / 浅色 / 深色**。
   - 实时运行概览、可交互的 12 小时原生 Swift Charts 趋势图（悬停/点击下钻时段明细）、`⌘1`–`⌘5` 快捷键与弹窗详情页。
@@ -102,7 +106,7 @@ brew uninstall --cask 1password-cli-cache
 1password-cli-cache delete <entry-id>          # 移出单条按需缓存
 1password-cli-cache clear                      # 立即碎纸清空全部缓存并轮换内存密钥
 1password-cli-cache shim install|uninstall|status  # 安装/卸载透明 ~/.local/bin/op 软链接
-1password-cli-cache ssh-agent [enable|disable|restore|status]  # 管理内置 SSH Agent 缓存代理与 ~/.ssh/config
+1password-cli-cache ssh-agent [enable [--mode=match|direct]|disable|mode <match|direct>|restore|status]  # 管理内置 SSH Agent 缓存代理与 ~/.ssh/config
 1password-cli-cache doctor                     # 一键自检 PATH、官方 op、守护进程、SSH 代理与 App 状态
 1password-cli-cache config show|set|reset|ack-op-version
 1password-cli-cache start|stop|restart         # 管理后台守护进程
@@ -125,11 +129,13 @@ brew uninstall --cask 1password-cli-cache
 
 ## 从源码编译安装
 
-需要 macOS 13+、Go 1.25+ 与 Xcode Command Line Tools。
+- **仅编译 CLI 与运行测试（`make install`、`make verify-all`）**：需要 macOS 13+、Go 1.25+ 与 Xcode Command Line Tools。
+- **从源码编译 macOS SwiftUI App（`make build-app`、`make install-all`）**：需要安装**完整版 Xcode**（macOS 27+ SDK / Swift 6.4+ 依赖 `libSwiftUIMacros.dylib` 宏插件，Command Line Tools 未包含）。没有安装完整 Xcode 的用户可直接用上方 Homebrew Cask 安装预编译 Universal 安装包，或仅执行 `make install` 安装 CLI。
 
 ```bash
 make verify-all      # 运行 Go -race 测试、隔离 E2E 套件与 Swift 契约解码测试
-make install-all     # 安装 ~/.local/bin/1password-cli-cache、~/.local/bin/op 与 /Applications/1Password CLI Cache.app
+make install         # 仅编译安装 CLI 与透明 shim（CLT 即可）
+make install-all     # 同时编译安装 CLI 与 /Applications/1Password CLI Cache.app（需要完整 Xcode）
 open -a "1Password CLI Cache"
 ```
 

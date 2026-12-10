@@ -432,10 +432,14 @@ struct DashboardView: View {
         let snap = service.status?.snapshot
         let isExpiring = snap?.active == true && (snap?.remainingSeconds ?? 0) > 0 && (snap?.remainingSeconds ?? 0) <= 900
         let hasNewItems = snap?.active == true && (snap?.newItemsDetected ?? 0) > 0
+        let sshRuleMissing = service.config.sshAgentEnabled && service.status?.running == true && service.status?.sshConfigManaged == false
+        let opConflict = !(service.status?.opPathConflict ?? "").isEmpty
         let hasNotice = service.status?.preauthProgress?.running == true
             || isExpiring
             || hasNewItems
             || service.status?.opVersionChanged == true
+            || sshRuleMissing
+            || opConflict
 
         if hasNotice {
             VStack(spacing: 8) {
@@ -445,6 +449,12 @@ struct DashboardView: View {
                     expiringSoonStrip(snap)
                 } else if let snap, hasNewItems {
                     newItemsDetectedStrip(snap)
+                }
+                if sshRuleMissing {
+                    sshConfigMissingStrip
+                }
+                if let conflict = service.status?.opPathConflict, !conflict.isEmpty {
+                    opPathConflictStrip(conflict)
                 }
                 if let st = service.status, st.opVersionChanged {
                     opUpgradeStrip(from: st.knownOpVersion, to: st.realOpVersion)
@@ -1980,8 +1990,8 @@ struct DashboardView: View {
                                 title: service.t("免弹窗代理 SSH / Git 密钥", "Prompt-Free SSH / Git Agent"),
                                 subtitle: sshAgentRowSubtitle,
                                 hint: service.t(
-                                    "开启后，在 ~/.ssh/config 原 1Password 配置上方加入一条动态条件：仅当本应用运行中时，ssh / git 才走本应用的内存缓存签名（复用提前授权里的 SSH 密钥免弹指纹）。\n\n应用未启动、退出或闪退时会自动回退到 1Password 默认代理；关闭此开关会彻底还原 ~/.ssh/config。",
-                                    "Adds a dynamic OpenSSH Match exec rule above your existing 1Password config so ssh/git uses cached SSH keys ONLY while this App & daemon are running.\n\nAutomatically falls back to 1Password's default SSH agent when stopped, and losslessly restores ~/.ssh/config when disabled."
+                                    "开启后，在 ~/.ssh/config 原 1Password 配置上方插入缓存代理规则（复用提前授权里的 SSH 密钥免弹指纹）。\n\n• 默认 OpenSSH 动态模式（Match exec）：应用未启动、退出或闪退时 0ms 自动回退到 1Password。\n• 兼容模式（Host *）：额外支持 tssh（trzsz-ssh）等不支持 Match exec 的客户端。\n\n关闭此开关会彻底还原 ~/.ssh/config。",
+                                    "Routes ssh/git through encrypted RAM-cached SSH keys above your original 1Password config.\n\n• OpenSSH (Match exec, default): 0ms fallback to 1Password on stop or crash.\n• Direct (Host *): Compatible with tssh (trzsz-ssh) and other non-OpenSSH clients.\n\nDisabling losslessly restores ~/.ssh/config."
                                 )
                             ) {
                                 Toggle("", isOn: Binding(
@@ -1999,6 +2009,76 @@ struct DashboardView: View {
                                 ))
                                 .labelsHidden()
                                 .toggleStyle(.switch)
+                            }
+
+                            if service.config.sshAgentEnabled {
+                                insetDivider
+
+                                settingsRow(
+                                    title: service.t("SSH 路由模式", "SSH Routing Mode"),
+                                    subtitle: service.config.sshAgentMode == "direct"
+                                        ? (service.launchAtLogin
+                                            ? service.t("使用 Host * 规则，兼容 tssh 等非 OpenSSH 客户端；停止时自动软链回退", "Uses Host * for tssh & non-OpenSSH clients; failover symlink on stop")
+                                            : service.t("使用 Host * 规则兼容 tssh；建议开启上方「开机自动启动」防止断电重启后失联", "Uses Host * for tssh; enabling Launch at Login is recommended for reboot recovery"))
+                                        : service.t("使用 OpenSSH Match exec 动态条件，应用未运行时自动回退 1Password", "Uses OpenSSH Match exec; auto-falls back to 1Password whenever App is stopped"),
+                                    hint: service.t(
+                                        "• OpenSSH 动态（推荐）：只对标准 OpenSSH 生效，崩溃或强制退出也能零延迟回退 1Password。\n• 兼容模式（tssh）：写入 Host * 直接指向代理 Socket，兼容 trzsz-ssh（tssh）等第三方 SSH 客户端；正常退出时还原配置并挂 failover 软链，若硬断电重启未开自启可运行 1password-cli-cache ssh-agent restore 恢复。",
+                                        "• OpenSSH (Recommended): Uses Match exec for instant fallback even on hard crash, but requires OpenSSH.\n• Direct (tssh): Writes Host * for trzsz-ssh (tssh) & other clients; restores config + failover symlink on stop. After a hard power loss, launch the App or run '1password-cli-cache ssh-agent restore'."
+                                    )
+                                ) {
+                                    TahoeSegmentedControl(
+                                        selection: Binding(
+                                            get: { service.config.sshAgentMode },
+                                            set: { newMode in
+                                                Task {
+                                                    await service.updateConfig(
+                                                        sshAgentMode: newMode,
+                                                        notice: newMode == "direct"
+                                                            ? service.t("已切换为兼容模式（Host * · 支持 tssh）", "Switched to Direct mode (Host * · tssh compatible)")
+                                                            : service.t("已切换为 OpenSSH 动态模式（Match exec）", "Switched to OpenSSH Match exec mode")
+                                                    )
+                                                }
+                                            }
+                                        ),
+                                        options: [
+                                            ("match", service.t("OpenSSH 动态", "OpenSSH")),
+                                            ("direct", service.t("兼容 (tssh)", "Direct (tssh)")),
+                                        ]
+                                    )
+                                    .frame(width: 240)
+                                }
+
+                                if let sc = service.status?.sshClient, !sc.kind.isEmpty && sc.kind != "openssh" && service.config.sshAgentMode != "direct" {
+                                    insetDivider
+
+                                    HStack(spacing: 10) {
+                                        Image(systemName: "exclamationmark.triangle.fill")
+                                            .font(.system(size: 12.5))
+                                            .foregroundStyle(.orange)
+                                        Text(service.t(
+                                            "检测到当前 PATH 的 ssh 为 \(sc.kind)（\(sc.path)），会跳过 Match exec 绕过缓存",
+                                            "Detected non-OpenSSH client (\(sc.kind) at \(sc.path)) — skips Match exec and bypasses cache"
+                                        ))
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(.primary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        Spacer(minLength: 8)
+                                        Button(service.t("切换兼容模式", "Use Direct Mode")) {
+                                            Task {
+                                                await service.updateConfig(
+                                                    sshAgentMode: "direct",
+                                                    notice: service.t("已切换为兼容模式（Host * · 支持 tssh）", "Switched to Direct mode (Host * · tssh compatible)")
+                                                )
+                                            }
+                                        }
+                                        .modifier(TahoeRegularButtonModifier())
+                                        .controlSize(.small)
+                                        .fixedSize()
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
+                                    .background(Color.orange.opacity(colorScheme == .dark ? 0.14 : 0.08))
+                                }
                             }
                         }
                     }
@@ -2335,6 +2415,48 @@ struct DashboardView: View {
         .modifier(TahoeGlassPillSurface(cornerRadius: 16, tint: isError ? .red : nil))
         .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.35 : 0.12), radius: 14, x: 0, y: 6)
         .help(msg)
+    }
+
+    private var sshConfigMissingStrip: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.orange)
+            Text(service.t(
+                "~/.ssh/config 中的 SSH 代理路由规则缺失（可能被其他工具覆盖），ssh / git 当前将绕过缓存",
+                "SSH routing rule missing from ~/.ssh/config — ssh/git is currently bypassing cache"
+            ))
+            .font(.system(size: 12))
+            Spacer()
+            Button(service.t("一键修复", "Repair")) { Task { await service.repairSSHConfigRouting() } }
+                .modifier(TahoeRegularButtonModifier())
+                .controlSize(.regular)
+                .disabled(service.isBusy)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .modifier(TahoeGlassPillSurface(cornerRadius: 14, tint: .orange))
+    }
+
+    private func opPathConflictStrip(_ conflictPath: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.orange)
+            Text(service.t(
+                "终端 PATH 当前优先命中 \(conflictPath)（绕过了缓存代理）",
+                "Shell PATH currently resolves 'op' to \(conflictPath) (bypassing cache)"
+            ))
+            .font(.system(size: 12))
+            Spacer()
+            Button(service.t("修复 PATH", "Fix PATH")) { Task { await service.fixOpPathShim() } }
+                .modifier(TahoeRegularButtonModifier())
+                .controlSize(.regular)
+                .disabled(service.isBusy)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .modifier(TahoeGlassPillSurface(cornerRadius: 14, tint: .orange))
     }
 
     private func opUpgradeStrip(from oldVer: String, to newVer: String) -> some View {

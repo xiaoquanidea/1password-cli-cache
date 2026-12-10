@@ -14,6 +14,14 @@ const (
 	origLinePrefix  = "# op-cache-orig: "
 	blockStartMark  = "# >>> 1password-cli-cache ssh-agent >>>"
 	blockEndMark    = "# <<< 1password-cli-cache ssh-agent <<<"
+
+	// ModeMatch uses OpenSSH `Match exec` so SSH automatically falls back to 1Password
+	// whenever the App/daemon is not running, crashed, or killed.
+	ModeMatch = "match"
+	// ModeDirect uses a plain `Host *` IdentityAgent block compatible with non-OpenSSH
+	// clients such as trzsz-ssh (tssh) that do not evaluate `Match exec`. Clean daemon
+	// stop atomically replaces agent.sock with a failover symlink to upstream 1Password.
+	ModeDirect = "direct"
 )
 
 // DefaultUpstreamSocket returns 1Password's official macOS SSH Agent socket path.
@@ -133,7 +141,10 @@ func peekUpstreamFromContent(content, proxySock string) string {
 		if trim == "" || strings.HasPrefix(trim, "#") {
 			continue
 		}
-		fields := strings.Fields(trim)
+		fields := fieldsWithoutComment(trim)
+		if len(fields) == 0 {
+			continue
+		}
 		if len(fields) >= 2 && strings.EqualFold(fields[0], "Host") {
 			inWildcardOrGlobal = len(fields) == 2 && fields[1] == "*"
 			continue
@@ -177,6 +188,21 @@ func buildMatchExecBlock(proxySock string) []string {
 	return []string{
 		blockStartMark,
 		fmt.Sprintf(`Match exec "%s"`, matchCmd),
+		fmt.Sprintf("  IdentityAgent %s", quotedProxy),
+		blockEndMark,
+	}
+}
+
+func buildDirectBlock(proxySock string) []string {
+	proxyDisplay := ContractHome(proxySock)
+	quotedProxy := fmt.Sprintf("%q", proxyDisplay)
+	// Plain `Host *` block placed before the user's `Host *` (first-match-wins in OpenSSH,
+	// trzsz-ssh / tssh, and Go ssh_config parsers) without modifying the user's original
+	// 1Password IdentityAgent line. On daemon stop, agent.sock becomes a failover symlink
+	// directly to 1Password's upstream socket; disabling or uninstalling removes this block.
+	return []string{
+		blockStartMark,
+		"Host *",
 		fmt.Sprintf("  IdentityAgent %s", quotedProxy),
 		blockEndMark,
 	}
@@ -226,29 +252,40 @@ func stripManagedContent(content string) (string, bool) {
 
 // EnableSSHConfig inserts a conditional `Match exec` block into ~/.ssh/config right before
 // the user's `Host *` (or global IdentityAgent) without modifying or commenting out their
-// original 1Password IdentityAgent line. When the App is running, OpenSSH picks our cache
-// proxy; when the App is stopped, crashed, or killed, OpenSSH falls back to the untouched
-// default 1Password IdentityAgent. Calling RestoreSSHConfig removes the block losslessly.
+// original 1Password IdentityAgent line.
 func EnableSSHConfig(sshConfigPath, proxySock string) (detectedUpstream string, err error) {
+	return EnableSSHConfigWithMode(sshConfigPath, proxySock, ModeMatch)
+}
+
+// EnableSSHConfigWithMode inserts either a conditional `Match exec` block (ModeMatch, default)
+// or a plain `Host *` block (ModeDirect, compatible with tssh and other non-OpenSSH clients)
+// right before the user's `Host *` (or global IdentityAgent). Calling RestoreSSHConfig removes
+// either block losslessly.
+func EnableSSHConfigWithMode(sshConfigPath, proxySock, mode string) (detectedUpstream string, err error) {
 	if sshConfigPath == "" || proxySock == "" {
 		return "", nil
 	}
 
 	var content string
-	mode := os.FileMode(0o600)
+	modePerm := os.FileMode(0o600)
 	if info, statErr := os.Stat(sshConfigPath); statErr == nil {
-		mode = info.Mode().Perm()
+		modePerm = info.Mode().Perm()
 		if raw, rerr := os.ReadFile(sshConfigPath); rerr == nil {
 			content = string(raw)
 		}
 	}
 
 	// Normalize by stripping any existing managed block (or legacy inline markers) first so
-	// repeated calls are idempotent and always keep the user's original config untouched.
+	// repeated calls or mode switches are idempotent and keep the user's original config untouched.
 	clean, _ := stripManagedContent(content)
 	detectedUpstream = peekUpstreamFromContent(clean, proxySock)
 
-	block := buildMatchExecBlock(proxySock)
+	var block []string
+	if strings.EqualFold(strings.TrimSpace(mode), ModeDirect) {
+		block = buildDirectBlock(proxySock)
+	} else {
+		block = buildMatchExecBlock(proxySock)
+	}
 
 	var out string
 	if clean == "" {
@@ -256,13 +293,17 @@ func EnableSSHConfig(sshConfigPath, proxySock string) (detectedUpstream string, 
 	} else {
 		lines := strings.Split(clean, "\n")
 		insertIdx := -1
+		insertBeforeGlobal := false
 		inGlobal := true
 		for i, line := range lines {
 			trim := strings.TrimSpace(line)
 			if trim == "" || strings.HasPrefix(trim, "#") {
 				continue
 			}
-			fields := strings.Fields(trim)
+			fields := fieldsWithoutComment(trim)
+			if len(fields) == 0 {
+				continue
+			}
 			if len(fields) >= 2 && strings.EqualFold(fields[0], "Host") {
 				inGlobal = false
 				if len(fields) == 2 && fields[1] == "*" {
@@ -277,8 +318,21 @@ func EnableSSHConfig(sshConfigPath, proxySock string) (detectedUpstream string, 
 			}
 			if inGlobal && strings.EqualFold(fields[0], "IdentityAgent") {
 				insertIdx = i
+				insertBeforeGlobal = true
 				break
 			}
+		}
+
+		// When inserting above a bare top-level global IdentityAgent (no preceding Host *),
+		// emit a closing `Host *` inside the managed block before blockEndMark so:
+		//   - in ModeMatch: subsequent global directives are NOT swallowed into Match exec
+		//   - in ModeDirect: non-OpenSSH parsers don't merge both IdentityAgent lines into one Host * block
+		if insertBeforeGlobal && len(block) >= 2 {
+			closed := make([]string, 0, len(block)+1)
+			closed = append(closed, block[:len(block)-1]...)
+			closed = append(closed, "Host *")
+			closed = append(closed, block[len(block)-1])
+			block = closed
 		}
 
 		updated := make([]string, 0, len(lines)+len(block))
@@ -304,7 +358,7 @@ func EnableSSHConfig(sshConfigPath, proxySock string) (detectedUpstream string, 
 	if out == content {
 		return detectedUpstream, nil
 	}
-	if err := writeFileAtomic(sshConfigPath, []byte(out), mode); err != nil {
+	if err := writeFileAtomic(sshConfigPath, []byte(out), modePerm); err != nil {
 		return detectedUpstream, err
 	}
 	return detectedUpstream, nil
@@ -333,15 +387,39 @@ func RestoreSSHConfig(sshConfigPath string) error {
 
 // IsSSHConfigManaged reports whether ~/.ssh/config currently contains a 1password-cli-cache SSH Agent rule.
 func IsSSHConfigManaged(sshConfigPath string) bool {
+	return SSHConfigMode(sshConfigPath) != ""
+}
+
+// SSHConfigMode reports the active managed routing mode in ~/.ssh/config ("match", "direct", or "").
+func SSHConfigMode(sshConfigPath string) string {
 	if sshConfigPath == "" {
-		return false
+		return ""
 	}
 	raw, err := os.ReadFile(sshConfigPath)
 	if err != nil {
-		return false
+		return ""
 	}
 	s := string(raw)
-	return strings.Contains(s, blockStartMark) || strings.Contains(s, managedMarker)
+	if start := strings.Index(s, blockStartMark); start >= 0 {
+		sub := s[start:]
+		if end := strings.Index(sub, blockEndMark); end >= 0 {
+			sub = sub[:end]
+		}
+		for _, line := range strings.Split(sub, "\n") {
+			trim := strings.TrimSpace(line)
+			if strings.HasPrefix(trim, "Match ") || strings.HasPrefix(trim, "match ") {
+				return ModeMatch
+			}
+			if strings.HasPrefix(trim, "Host ") || strings.HasPrefix(trim, "host ") {
+				return ModeDirect
+			}
+		}
+		return ModeMatch
+	}
+	if strings.Contains(s, managedMarker) {
+		return ModeDirect
+	}
+	return ""
 }
 
 func parseIdentityAgentValue(trimmedLine string) string {
@@ -363,6 +441,19 @@ func parseIdentityAgentValue(trimmedLine string) string {
 		return ""
 	}
 	return fields[0]
+}
+
+func fieldsWithoutComment(trimmedLine string) []string {
+	inQuote := false
+	for i := 0; i < len(trimmedLine); i++ {
+		if trimmedLine[i] == '"' {
+			inQuote = !inQuote
+		} else if trimmedLine[i] == '#' && !inQuote {
+			trimmedLine = trimmedLine[:i]
+			break
+		}
+	}
+	return strings.Fields(trimmedLine)
 }
 
 func leadingWhitespace(s string) string {

@@ -28,6 +28,7 @@ func TestDefaultLoadSaveRoundtrip(t *testing.T) {
 		PreauthScope:           "dev",
 		PreauthTTLSeconds:      28800,
 		PreauthKeepOnLock:      true,
+		SSHAgentMode:           "direct",
 		KnownOpVersion:         "2.43.0",
 		WarmupItems: []WarmupItem{
 			{ID: "w-1", Label: "Vaults", Args: []string{"vault", "list"}, Enabled: true},
@@ -104,5 +105,23 @@ func TestUserHomeDirBypassesHomebrewSandbox(t *testing.T) {
 	}
 	if got == "" || got == "/opt/homebrew/var/homebrew/sandbox/cask-abc123/home" {
 		t.Fatalf("expected real user home dir instead of sandbox temp home, got %q", got)
+	}
+}
+
+func TestSSHAgentModeValidation(t *testing.T) {
+	c := Default()
+	if c.SSHAgentMode != DefaultSSHAgentMode {
+		t.Fatalf("expected default ssh_agent_mode=%q, got %q", DefaultSSHAgentMode, c.SSHAgentMode)
+	}
+	c.SSHAgentMode = "direct"
+	if err := c.Validate(); err != nil {
+		t.Fatalf("expected direct mode to be valid: %v", err)
+	}
+	c.SSHAgentMode = "bogus"
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected bogus ssh_agent_mode to fail validation")
+	}
+	if clamped := c.Clamp(); clamped.SSHAgentMode != DefaultSSHAgentMode {
+		t.Fatalf("expected bogus mode to clamp to %q, got %q", DefaultSSHAgentMode, clamped.SSHAgentMode)
 	}
 }

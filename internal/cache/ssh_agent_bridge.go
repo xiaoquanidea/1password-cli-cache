@@ -12,19 +12,31 @@ import (
 	"github.com/xiaoquanidea/1password-cli-cache/internal/sshagent"
 )
 
-// EffectiveSSHConfigPath returns the ~/.ssh/config path to manage, or "" during isolated tests.
+// EffectiveSSHConfigPath returns the ~/.ssh/config path to manage for the active socket,
+// or "" during isolated tests.
 func EffectiveSSHConfigPath() string {
+	return EffectiveSSHConfigPathForSocket(SocketPath())
+}
+
+// EffectiveSSHConfigPathForSocket returns the ~/.ssh/config path to manage for a specific
+// daemon socket path. Any non-default socket (e.g. unit tests calling NewDaemon(tmpSock)
+// without OP_CACHE_SOCK) returns "" unless OP_CACHE_SSH_CONFIG is explicitly set, ensuring
+// isolated tests can NEVER clobber the user's real ~/.ssh/config.
+func EffectiveSSHConfigPathForSocket(daemonSockPath string) string {
 	if custom := strings.TrimSpace(os.Getenv("OP_CACHE_SSH_CONFIG")); custom != "" {
 		if strings.EqualFold(custom, "none") {
 			return ""
 		}
 		return custom
 	}
-	// Never mutate the real user's ~/.ssh/config when running with a non-default isolated test socket.
-	// Note: sanitizedDaemonEnv always exports OP_CACHE_SOCK=DefaultSocketPath() in production,
-	// so only treat OP_CACHE_SOCK as isolated when it differs from DefaultSocketPath().
+	defaultSock := filepath.Clean(DefaultSocketPath())
 	if customSock := strings.TrimSpace(os.Getenv("OP_CACHE_SOCK")); customSock != "" {
-		if filepath.Clean(customSock) != filepath.Clean(DefaultSocketPath()) {
+		if filepath.Clean(customSock) != defaultSock {
+			return ""
+		}
+	}
+	if strings.TrimSpace(daemonSockPath) != "" {
+		if filepath.Clean(daemonSockPath) != defaultSock {
 			return ""
 		}
 	}
@@ -50,7 +62,7 @@ func EffectiveSSHUpstream(cfg config.Config, proxySock ...string) string {
 // RestoreSSHAgentDefaults restores ~/.ssh/config back to the original 1Password IdentityAgent
 // and replaces proxy agent.sock with a failover symlink pointing directly to upstream.
 func RestoreSSHAgentDefaults(daemonSockPath string, cfg config.Config) {
-	if cfgPath := EffectiveSSHConfigPath(); cfgPath != "" {
+	if cfgPath := EffectiveSSHConfigPathForSocket(daemonSockPath); cfgPath != "" {
 		_ = sshagent.RestoreSSHConfig(cfgPath)
 	}
 	proxySock := sshagent.ProxySocketPath(daemonSockPath)
@@ -88,10 +100,11 @@ func (d *Daemon) syncSSHAgent(allowStart bool) {
 	defer d.sshSyncMu.Unlock()
 
 	proxySock := sshagent.ProxySocketPath(d.sockPath)
-	sshCfgPath := EffectiveSSHConfigPath()
+	sshCfgPath := EffectiveSSHConfigPathForSocket(d.sockPath)
 
 	d.mu.Lock()
 	want := allowStart && !d.stopping && d.cfg.SSHAgentEnabled
+	routingMode := d.cfg.SSHAgentMode
 	upstream := EffectiveSSHUpstream(d.cfg, proxySock)
 	hasConfiguredUpstream := strings.TrimSpace(d.cfg.SSHAgentUpstream) != ""
 	curSrv := d.sshServer
@@ -105,6 +118,10 @@ func (d *Daemon) syncSSHAgent(allowStart bool) {
 				d.sshServer = nil
 			}
 			d.mu.Unlock()
+		} else if proxySock != "" && upstream != "" {
+			if _, err := os.Lstat(proxySock); err == nil {
+				_ = sshagent.InstallFailoverSymlink(proxySock, upstream)
+			}
 		}
 		if sshCfgPath != "" {
 			_ = sshagent.RestoreSSHConfig(sshCfgPath)
@@ -141,7 +158,7 @@ func (d *Daemon) syncSSHAgent(allowStart bool) {
 	}
 
 	if sshCfgPath != "" {
-		if detected, err := sshagent.EnableSSHConfig(sshCfgPath, proxySock); err == nil && detected != "" {
+		if detected, err := sshagent.EnableSSHConfigWithMode(sshCfgPath, proxySock, routingMode); err == nil && detected != "" {
 			d.mu.Lock()
 			if d.cfg.SSHAgentUpstream == "" {
 				d.cfg.SSHAgentUpstream = detected

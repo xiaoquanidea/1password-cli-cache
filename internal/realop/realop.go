@@ -20,7 +20,7 @@ func Find() (string, error) {
 		if !isExecutableFile(explicit) {
 			return "", errors.New("OP_REAL_BIN does not point to an executable file: " + explicit)
 		}
-		if selfReal != "" && evalPath(explicit) == selfReal {
+		if isSelfOrCacheWrapper(explicit, selfReal) {
 			return "", errors.New("OP_REAL_BIN points to 1password-cli-cache itself (would recurse): " + explicit)
 		}
 		return explicit, nil
@@ -35,14 +35,14 @@ func Find() (string, error) {
 		if !isExecutableFile(candidate) {
 			continue
 		}
-		if selfReal != "" && evalPath(candidate) == selfReal {
+		if isSelfOrCacheWrapper(candidate, selfReal) {
 			continue
 		}
 		return candidate, nil
 	}
 
 	for _, fallback := range []string{"/opt/homebrew/bin/op", "/usr/local/bin/op"} {
-		if isExecutableFile(fallback) && (selfReal == "" || evalPath(fallback) != selfReal) {
+		if isExecutableFile(fallback) && !isSelfOrCacheWrapper(fallback, selfReal) {
 			return fallback, nil
 		}
 	}
@@ -53,6 +53,29 @@ func Find() (string, error) {
 // ResolvedPath returns the symlink-resolved path of bin (e.g. including Homebrew Caskroom version).
 func ResolvedPath(bin string) string {
 	return evalPath(bin)
+}
+
+// IsCacheWrapper reports whether candidate points to any 1password-cli-cache binary or symlink.
+func IsCacheWrapper(candidate string) bool {
+	selfPath, _ := os.Executable()
+	return isSelfOrCacheWrapper(candidate, evalPath(selfPath))
+}
+
+func isSelfOrCacheWrapper(candidate, selfReal string) bool {
+	resolved := evalPath(candidate)
+	if selfReal != "" && resolved == selfReal {
+		return true
+	}
+	base := strings.ToLower(filepath.Base(resolved))
+	if strings.Contains(base, "1password-cli-cache") {
+		return true
+	}
+	if linkTarget, err := os.Readlink(candidate); err == nil {
+		if strings.Contains(strings.ToLower(filepath.Base(linkTarget)), "1password-cli-cache") {
+			return true
+		}
+	}
+	return false
 }
 
 func evalPath(p string) string {

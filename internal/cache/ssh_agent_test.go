@@ -246,4 +246,12 @@ func TestEffectiveSSHConfigPathDetection(t *testing.T) {
 	if got := EffectiveSSHConfigPath(); got != "" {
 		t.Fatalf("OP_CACHE_SSH_CONFIG=none should return empty: got %q", got)
 	}
+
+	// Non-default daemon sockPath passed directly (e.g. NewDaemon(tmpSock) in unit tests)
+	// MUST return "" even when OP_CACHE_SOCK and OP_CACHE_SSH_CONFIG are unset.
+	t.Setenv("OP_CACHE_SSH_CONFIG", "")
+	t.Setenv("OP_CACHE_SOCK", "")
+	if got := EffectiveSSHConfigPathForSocket("/tmp/unit-test-daemon/d.sock"); got != "" {
+		t.Fatalf("non-default daemon sockPath must not touch real ssh config: got %q", got)
+	}
 }

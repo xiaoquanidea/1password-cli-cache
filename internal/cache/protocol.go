@@ -13,7 +13,7 @@ import (
 	"github.com/xiaoquanidea/1password-cli-cache/internal/vaultindex"
 )
 
-var DaemonVersion = "0.9.6"
+var DaemonVersion = "0.9.7"
 
 const (
 	ProtocolVersion = 4
@@ -113,18 +113,21 @@ type Request struct {
 	Args          []string                    `json:"args,omitempty"`
 	AccountScope  string                      `json:"account_scope,omitempty"`
 	DefaultFormat string                      `json:"default_format,omitempty"`
+	DefaultVault  string                      `json:"default_vault,omitempty"`
 	Snapshot      *vaultindex.SnapshotPayload `json:"snapshot,omitempty"`
 	Progress      *PreauthProgress            `json:"progress,omitempty"`
 	Preauth       *PreauthRequest             `json:"preauth,omitempty"`
 }
 
 type Response struct {
-	Status   string                      `json:"status"`
-	Error    string                      `json:"error,omitempty"`
-	Token    string                      `json:"token,omitempty"`
-	Data     []byte                      `json:"data,omitempty"`
-	Cleared  int                         `json:"cleared,omitempty"`
-	Deleted  bool                        `json:"deleted,omitempty"`
+	Status       string                      `json:"status"`
+	Error        string                      `json:"error,omitempty"`
+	Token        string                      `json:"token,omitempty"`
+	Data         []byte                      `json:"data,omitempty"`
+	HitSource    string                      `json:"hit_source,omitempty"`  // "snapshot" or "ondemand"
+	MissReason   string                      `json:"miss_reason,omitempty"` // non-sensitive reason snapshot did not match
+	Cleared      int                         `json:"cleared,omitempty"`
+	Deleted      bool                        `json:"deleted,omitempty"`
 	Stats        *DaemonStats                `json:"stats,omitempty"`
 	Snapshot     *vaultindex.SnapshotSummary `json:"snapshot,omitempty"`
 	SnapshotMeta *vaultindex.SnapshotMeta    `json:"snapshot_meta,omitempty"`
@@ -151,6 +154,7 @@ type ActivityEvent struct {
 	TargetHint string `json:"target_hint,omitempty"`
 	Outcome    string `json:"outcome"` // "hit", "miss", "clear", "delete"
 	SizeBytes  int    `json:"size_bytes,omitempty"`
+	MissReason string `json:"miss_reason,omitempty"`
 }
 
 // HourlyBucket aggregates hits and misses per local hour for the dashboard chart.
@@ -178,6 +182,8 @@ type DaemonStats struct {
 	SSHAgentSocket    string                      `json:"ssh_agent_socket,omitempty"`
 	SSHAgentActive    bool                        `json:"ssh_agent_active,omitempty"`
 	SSHAgentKeys      int                         `json:"ssh_agent_keys,omitempty"`
+	SSHConfigManaged  bool                        `json:"ssh_config_managed,omitempty"`
+	SSHConfigMode     string                      `json:"ssh_config_mode,omitempty"`
 	Config            config.Config               `json:"config"`
 	Snapshot          *vaultindex.SnapshotSummary `json:"snapshot,omitempty"`
 	PreauthProgress   *PreauthProgress            `json:"preauth_progress,omitempty"`
