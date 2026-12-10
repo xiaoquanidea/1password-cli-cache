@@ -77,6 +77,7 @@ jobs:
             dist/amd64/1password-cli-cache \
             -output dist/bundle/1password-cli-cache
           chmod 0755 dist/bundle/1password-cli-cache
+          codesign --force --sign - dist/bundle/1password-cli-cache
           lipo -info dist/bundle/1password-cli-cache
 
       - name: Build Universal macOS App (arm64 + x86_64) and unified Homebrew Cask bundle
@@ -173,7 +174,7 @@ jobs:
 
             postflight do
               system_command "/usr/bin/xattr",
-                             args:         ["-dr", "com.apple.quarantine", "#{appdir}/1Password CLI Cache.app"],
+                             args:         ["-dr", "com.apple.quarantine", "#{appdir}/1Password CLI Cache.app", "#{staged_path}"],
                              must_succeed: false
               system_command "#{HOMEBREW_PREFIX}/bin/1password-cli-cache",
                              args:         ["shim", "install", "--shell"],

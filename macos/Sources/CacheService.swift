@@ -454,6 +454,7 @@ final class CacheService: ObservableObject {
     var keepDaemonOnTerminate: Bool = false
     private var didCleanTerminate: Bool = false
     private var lastSSHHealAttemptAt: Date = .distantPast
+    private var cliBlockedUntil: Date = .distantPast
 
     private static var hasNotificationBundle: Bool {
         Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
@@ -561,6 +562,10 @@ final class CacheService: ObservableObject {
     }
 
     func refresh(checkOpVersion: Bool = false) async {
+        // Avoid spamming Gatekeeper prompts every 2 seconds if macOS blocked the CLI binary.
+        if !checkOpVersion && Date() < cliBlockedUntil {
+            return
+        }
         refreshSeq &+= 1
         let mySeq = refreshSeq
 
@@ -571,9 +576,13 @@ final class CacheService: ObservableObject {
         guard mySeq == refreshSeq else { return }
 
         guard res.exitCode == 0, let data = res.stdout.data(using: .utf8) else {
+            if res.exitCode == 137 {
+                cliBlockedUntil = Date().addingTimeInterval(60)
+            }
             showFeedback("读取状态失败：\(res.stderr.isEmpty ? "请确认已安装 CLI" : res.stderr)", isError: true)
             return
         }
+        cliBlockedUntil = .distantPast
         do {
             var decoded = try JSONDecoder().decode(StatusPayload.self, from: data)
             if shouldCheckOp {
@@ -1239,10 +1248,17 @@ final class CacheService: ObservableObject {
                 process.waitUntilExit()
                 timeoutItem.cancel()
 
+                let killedBySystem = (process.terminationReason == .uncaughtSignal && process.terminationStatus == SIGKILL)
+                let exitCode: Int32 = killedBySystem ? 137 : process.terminationStatus
+                var stderrText = String(data: errBox.get(), encoding: .utf8) ?? ""
+                if killedBySystem && stderrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    stderrText = "CLI 被 macOS 拦截（quarantine），请在终端执行：xattr -dr com.apple.quarantine \"$(brew --prefix)/Caskroom/1password-cli-cache\""
+                }
+
                 continuation.resume(returning: CommandResult(
-                    exitCode: process.terminationStatus,
+                    exitCode: exitCode,
                     stdout: String(data: outBox.get(), encoding: .utf8) ?? "",
-                    stderr: String(data: errBox.get(), encoding: .utf8) ?? ""
+                    stderr: stderrText
                 ))
             }
         }
