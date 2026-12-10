@@ -63,6 +63,7 @@ type statusJSON struct {
 	OpVersionChanged bool                      `json:"op_version_changed"`
 	Config           config.Config               `json:"config"`
 	Snapshot         *vaultindex.SnapshotSummary `json:"snapshot,omitempty"`
+	Catalog          *cache.CatalogInfo          `json:"catalog,omitempty"`
 	PreauthProgress  *cache.PreauthProgress      `json:"preauth_progress,omitempty"`
 	Items            []cache.CachedItemSummary   `json:"items"`
 	Hourly           []cache.HourlyBucket      `json:"hourly"`
@@ -207,6 +208,12 @@ func runCLI(args []string) int {
 
 	case "_preauth-worker":
 		return runPreauthWorker(client, args[1:])
+
+	case "catalog":
+		return runCatalog(client, args[1:])
+
+	case "_catalog-worker":
+		return runCatalogWorker()
 
 	case "warmup":
 		return runWarmup(client, args[1:])
@@ -376,6 +383,9 @@ func runStatus(client *cache.Client, sock string, args []string) int {
 			if stats.Snapshot != nil {
 				out.Snapshot = stats.Snapshot
 			}
+			if stats.Catalog != nil {
+				out.Catalog = stats.Catalog
+			}
 			if stats.PreauthProgress != nil {
 				out.PreauthProgress = stats.PreauthProgress
 			}
@@ -440,6 +450,185 @@ func runStatus(client *cache.Client, sock string, args []string) int {
 	if opChanged {
 		fmt.Printf("Notice:      official op changed (%s -> %s); run '1password-cli-cache config ack-op-version' to dismiss\n", knownVer, realVer)
 	}
+	return 0
+}
+
+func runCatalog(client *cache.Client, args []string) int {
+	refresh := false
+	local := false
+	for _, a := range args {
+		switch a {
+		case "--refresh", "-refresh":
+			refresh = true
+		case "--local", "-local":
+			local = true
+		}
+	}
+
+	if !local {
+		if err := client.EnsureRunning(); err != nil {
+			fmt.Fprintf(os.Stderr, "启动后台守护进程失败：%v\n", err)
+			return 1
+		}
+		cat, err := client.FetchCatalog(refresh)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err.Error())
+			return 1
+		}
+		if cat.Vaults == nil {
+			cat.Vaults = []string{}
+		}
+		if cat.Tags == nil {
+			cat.Tags = []string{}
+		}
+		enc := json.NewEncoder(os.Stdout)
+		_ = enc.Encode(cat)
+		return 0
+	}
+
+	self, err := os.Executable()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "cannot determine self binary: %v\n", err)
+		return 1
+	}
+	if resolved, rerr := filepath.EvalSymlinks(self); rerr == nil {
+		self = resolved
+	}
+
+	env := append(os.Environ(), "OP_CACHE_ACTIVE=1")
+	outBytes, ptyLog, runErr := ptyrun.RunCommandInSharedPTY(self, []string{"_catalog-worker"}, env)
+	if runErr != nil {
+		msg := strings.TrimSpace(strings.ReplaceAll(ptyLog, "\r", ""))
+		if msg != "" {
+			fmt.Fprintln(os.Stderr, msg)
+		} else {
+			fmt.Fprintf(os.Stderr, "读取 1Password 列表失败：%v\n", runErr)
+		}
+		return 1
+	}
+	if len(outBytes) > 0 {
+		_, _ = os.Stdout.Write(outBytes)
+	}
+	return 0
+}
+
+func runCatalogWorker() int {
+	realBin, err := realop.Find()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "找不到官方 op 命令：%v\n", err)
+		return 1
+	}
+
+	// Strip OP_VAULT so catalog always returns the full account's vaults and tags.
+	baseEnv := os.Environ()
+	opEnv := make([]string, 0, len(baseEnv)+1)
+	for _, kv := range baseEnv {
+		if strings.HasPrefix(kv, "OP_VAULT=") {
+			continue
+		}
+		opEnv = append(opEnv, kv)
+	}
+	opEnv = append(opEnv, "OP_CACHE_ACTIVE=1")
+
+	runRealOp := func(timeout time.Duration, opArgs ...string) ([]byte, string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		var outBuf, errBuf bytes.Buffer
+		cmd := exec.CommandContext(ctx, realBin, opArgs...)
+		cmd.Env = opEnv
+		cmd.Stdin = os.Stdin
+		cmd.Stdout = &outBuf
+		cmd.Stderr = &errBuf
+		err := cmd.Run()
+		if ctx.Err() == context.DeadlineExceeded {
+			return outBuf.Bytes(), "等待 1Password 授权或响应超时", ctx.Err()
+		}
+		return outBuf.Bytes(), strings.TrimSpace(errBuf.String()), err
+	}
+
+	vaultsRaw, errText, err := runRealOp(90*time.Second, "vault", "list", "--format", "json")
+	if err != nil {
+		msg := friendlyOpError(errText)
+		if msg == "" {
+			msg = friendlyOpError(err.Error())
+		}
+		if msg == "已取消指纹授权" {
+			fmt.Fprintln(os.Stderr, msg)
+		} else {
+			fmt.Fprintf(os.Stderr, "读取保险库列表失败：%s\n", msg)
+		}
+		return 1
+	}
+
+	vaults, err := vaultindex.ParseVaults(vaultsRaw)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "解析保险库列表失败：%v\n", err)
+		return 1
+	}
+
+	vaultSet := make(map[string]struct{}, len(vaults))
+	tagSet := make(map[string]struct{})
+	for _, v := range vaults {
+		if name := strings.TrimSpace(v.Name); name != "" {
+			vaultSet[name] = struct{}{}
+		}
+	}
+
+	// Fetch non-sensitive item metadata list in the same unlocked PTY to collect all tag names.
+	itemsRaw, _, iErr := runRealOp(45*time.Second, "item", "list", "--format", "json")
+	if iErr == nil {
+		if summaries, perr := vaultindex.ParseItemSummaries(itemsRaw); perr == nil {
+			for _, it := range summaries {
+				if name := strings.TrimSpace(it.VaultName); name != "" {
+					vaultSet[name] = struct{}{}
+				}
+				for _, t := range it.Tags {
+					if t = strings.TrimSpace(t); t != "" {
+						tagSet[t] = struct{}{}
+					}
+				}
+			}
+		}
+	} else if len(vaults) > 0 {
+		// Best-effort per-vault fallback when bulk item list fails on a restricted vault.
+		for _, v := range vaults {
+			rawV, _, vErr := runRealOp(20*time.Second, "item", "list", "--format", "json", "--vault", v.ID)
+			if vErr != nil {
+				continue
+			}
+			if summaries, perr := vaultindex.ParseItemSummaries(rawV); perr == nil {
+				for _, it := range summaries {
+					for _, t := range it.Tags {
+						if t = strings.TrimSpace(t); t != "" {
+							tagSet[t] = struct{}{}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	sortedKeys := func(m map[string]struct{}) []string {
+		out := make([]string, 0, len(m))
+		for k := range m {
+			out = append(out, k)
+		}
+		sort.Slice(out, func(i, j int) bool {
+			li := strings.ToLower(out[i])
+			lj := strings.ToLower(out[j])
+			if li == lj {
+				return out[i] < out[j]
+			}
+			return li < lj
+		})
+		return out
+	}
+
+	cat := cache.CatalogInfo{
+		Vaults: sortedKeys(vaultSet),
+		Tags:   sortedKeys(tagSet),
+	}
+	_ = json.NewEncoder(os.Stdout).Encode(cat)
 	return 0
 }
 
@@ -2796,6 +2985,7 @@ func printUsage() {
 
 Usage:
   1password-cli-cache preauth [--scope=work|dev|all] [--ttl=8h] [--vault=...] [--tags=...] [--keep-on-lock=true]
+  1password-cli-cache catalog [--refresh]       List non-sensitive 1Password vault names & tags as JSON
   1password-cli-cache status [--json] [--fast]  Show status, stats, snapshot, chart buckets, and audit log
   1password-cli-cache warmup [run|list|add|remove|toggle]  Pre-authorize explicit custom commands in one PTY
   1password-cli-cache delete <id>               Delete a single cached entry by ID

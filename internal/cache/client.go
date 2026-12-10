@@ -406,6 +406,20 @@ func (c *Client) ClearWithSource(reason, source string) (int, error) {
 	return resp.Cleared, nil
 }
 
+func (c *Client) FetchCatalog(refresh bool) (*CatalogInfo, error) {
+	resp, err := c.do(Request{Op: "catalog", Refresh: refresh}, 130*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Status != "ok" {
+		return nil, errors.New(resp.Error)
+	}
+	if resp.Catalog == nil {
+		return &CatalogInfo{Vaults: []string{}, Tags: []string{}}, nil
+	}
+	return resp.Catalog, nil
+}
+
 func (c *Client) Delete(id string) (bool, error) {
 	resp, err := c.do(Request{Op: "delete", ID: id}, 2*time.Second)
 	if err != nil {

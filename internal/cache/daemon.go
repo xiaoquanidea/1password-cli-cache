@@ -3,6 +3,7 @@ package cache
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -98,6 +99,8 @@ type Daemon struct {
 	entries         map[string]*cacheEntry
 	inflight        map[string]*inflightCall
 	snapshot        *encryptedSnapshot
+	catalogVaults   []string
+	catalogTags     []string
 	preauthProgress PreauthProgress
 	preauthSeq      uint64
 	preauthGen      uint64
@@ -543,6 +546,9 @@ func (d *Daemon) handleConn(conn net.Conn) {
 		d.writeResp(conn, Response{Status: "ok"})
 	case "start_preauth":
 		resp := d.handleStartPreauth(req.Preauth)
+		d.writeResp(conn, resp)
+	case "catalog":
+		resp := d.handleCatalog(req.Refresh)
 		d.writeResp(conn, resp)
 	case "cancel_preauth":
 		d.handleCancelPreauth()
@@ -1318,6 +1324,7 @@ func (d *Daemon) handlePutSnapshot(payload *vaultindex.SnapshotPayload, caller s
 		budgetTruncated:  budgetTruncated,
 		incompleteVaults: incompleteVaultNames,
 	}
+	d.mergeCatalogFromSnapshotLocked(vaults, listItems)
 
 	d.preauthProgress = PreauthProgress{}
 	d.preauthPID = 0
@@ -1549,6 +1556,8 @@ func (d *Daemon) handleClear(caller, reason, source string) int {
 		delete(d.entries, k)
 	}
 	d.totalBytes = 0
+	d.catalogVaults = nil
+	d.catalogTags = nil
 	d.initKeyLocked()
 	d.initSnapshotKeyLocked()
 	if reason == "" {
@@ -1666,6 +1675,14 @@ func (d *Daemon) handleStatus() *DaemonStats {
 	sshCfgMode := sshagent.SSHConfigMode(EffectiveSSHConfigPathForSocket(d.sockPath))
 	sshCfgManaged := sshCfgMode != ""
 
+	var catalogCopy *CatalogInfo
+	if len(d.catalogVaults) > 0 || len(d.catalogTags) > 0 {
+		catalogCopy = &CatalogInfo{
+			Vaults: append([]string(nil), d.catalogVaults...),
+			Tags:   append([]string(nil), d.catalogTags...),
+		}
+	}
+
 	return &DaemonStats{
 		DaemonVersion:     DaemonVersion,
 		ProtocolVersion:   ProtocolVersion,
@@ -1688,10 +1705,147 @@ func (d *Daemon) handleStatus() *DaemonStats {
 		SSHConfigMode:     sshCfgMode,
 		Config:            d.cfg,
 		Snapshot:          snapSummary,
+		Catalog:           catalogCopy,
 		PreauthProgress:   &progCopy,
 		Items:             items,
 		Hourly:            hourly,
 		RecentEvents:      recent,
+	}
+}
+
+func mergeUniqueSortedStrings(existing, incoming []string) []string {
+	seen := make(map[string]struct{}, len(existing)+len(incoming))
+	out := make([]string, 0, len(existing)+len(incoming))
+	for _, list := range [][]string{existing, incoming} {
+		for _, s := range list {
+			s = strings.TrimSpace(s)
+			if s == "" {
+				continue
+			}
+			if _, dup := seen[s]; !dup {
+				seen[s] = struct{}{}
+				out = append(out, s)
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		li := strings.ToLower(out[i])
+		lj := strings.ToLower(out[j])
+		if li == lj {
+			return out[i] < out[j]
+		}
+		return li < lj
+	})
+	return out
+}
+
+func (d *Daemon) mergeCatalogFromSnapshotLocked(vaults []vaultindex.Vault, items []vaultindex.ItemMeta) {
+	vNames := make([]string, 0, len(vaults))
+	for _, v := range vaults {
+		if name := strings.TrimSpace(v.Name); name != "" {
+			vNames = append(vNames, name)
+		}
+	}
+	tNames := make([]string, 0, 32)
+	for _, it := range items {
+		if name := strings.TrimSpace(it.VaultName); name != "" {
+			vNames = append(vNames, name)
+		}
+		for _, tag := range it.Tags {
+			if t := strings.TrimSpace(tag); t != "" {
+				tNames = append(tNames, t)
+			}
+		}
+	}
+	d.catalogVaults = mergeUniqueSortedStrings(d.catalogVaults, vNames)
+	d.catalogTags = mergeUniqueSortedStrings(d.catalogTags, tNames)
+}
+
+// handleCatalog returns non-sensitive 1Password vault names & tag names.
+// When !refresh and RAM already holds a catalog (from preauth or a previous fetch), it responds
+// in <1ms with zero Touch ID prompts. Otherwise it spawns `self catalog --local` from the
+// daemon (PPID=1, clean env) so 1Password Desktop App's ancestor validation always succeeds.
+func (d *Daemon) handleCatalog(refresh bool) Response {
+	d.mu.Lock()
+	if d.stopping {
+		d.mu.Unlock()
+		return Response{Status: "error", Error: "daemon stopping"}
+	}
+	if !refresh && (len(d.catalogVaults) > 0 || len(d.catalogTags) > 0) {
+		cat := &CatalogInfo{
+			Vaults: append([]string(nil), d.catalogVaults...),
+			Tags:   append([]string(nil), d.catalogTags...),
+		}
+		d.mu.Unlock()
+		return Response{Status: "ok", Catalog: cat}
+	}
+	d.mu.Unlock()
+
+	self, err := os.Executable()
+	if err != nil {
+		return Response{Status: "error", Error: "无法定位 CLI 可执行文件：" + err.Error()}
+	}
+	if resolved, rerr := filepath.EvalSymlinks(self); rerr == nil {
+		self = resolved
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, self, "catalog", "--local")
+	home, _ := config.UserHomeDir()
+	basePath := fmt.Sprintf("%s/.local/share/1password-cli-cache/bin:%s/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", home, home)
+	if curPath := os.Getenv("PATH"); curPath != "" {
+		basePath = basePath + ":" + curPath
+	}
+	cmd.Env = []string{
+		"HOME=" + home,
+		"USER=" + os.Getenv("USER"),
+		"LOGNAME=" + os.Getenv("LOGNAME"),
+		"PATH=" + basePath,
+		"TERM=xterm-256color",
+		"TMPDIR=" + os.TempDir(),
+		"OP_CACHE_SOCK=" + d.sockPath,
+		"OP_CACHE_CONFIG=" + config.Path(),
+	}
+	if realBinEnv := strings.TrimSpace(os.Getenv("OP_REAL_BIN")); realBinEnv != "" {
+		cmd.Env = append(cmd.Env, "OP_REAL_BIN="+realBinEnv)
+	}
+	cmd.Dir = home
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(errBuf.String())
+		if msg == "" {
+			if ctx.Err() == context.DeadlineExceeded {
+				msg = "等待 1Password 授权或响应超时"
+			} else {
+				msg = err.Error()
+			}
+		}
+		return Response{Status: "error", Error: msg}
+	}
+
+	var parsed CatalogInfo
+	if err := json.Unmarshal(bytes.TrimSpace(outBuf.Bytes()), &parsed); err != nil {
+		return Response{Status: "error", Error: "解析 1Password 目录失败：" + err.Error()}
+	}
+	vaults := mergeUniqueSortedStrings(nil, parsed.Vaults)
+	tags := mergeUniqueSortedStrings(nil, parsed.Tags)
+
+	d.mu.Lock()
+	if !d.stopping {
+		d.catalogVaults = vaults
+		d.catalogTags = tags
+	}
+	d.mu.Unlock()
+
+	return Response{
+		Status: "ok",
+		Catalog: &CatalogInfo{
+			Vaults: vaults,
+			Tags:   tags,
+		},
 	}
 }
 

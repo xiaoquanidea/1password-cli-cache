@@ -350,6 +350,22 @@ struct HourlyBucket: Codable, Identifiable, Equatable {
     var id: String { hour }
 }
 
+struct CatalogInfo: Codable, Equatable {
+    let vaults: [String]
+    let tags: [String]
+
+    init(vaults: [String] = [], tags: [String] = []) {
+        self.vaults = vaults
+        self.tags = tags
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.vaults = try c.decodeIfPresent([String].self, forKey: .vaults) ?? []
+        self.tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+    }
+}
+
 struct StatusPayload: Codable, Equatable {
     let version: String
     let daemonVersion: String
@@ -380,6 +396,7 @@ struct StatusPayload: Codable, Equatable {
     var opVersionChanged: Bool
     let config: CacheConfig
     let snapshot: SnapshotSummary?
+    let catalog: CatalogInfo?
     let preauthProgress: PreauthProgress?
     let items: [CachedItemSummary]
     let hourly: [HourlyBucket]
@@ -415,6 +432,7 @@ struct StatusPayload: Codable, Equatable {
         case opVersionChanged = "op_version_changed"
         case config
         case snapshot
+        case catalog
         case preauthProgress = "preauth_progress"
         case items
         case hourly
@@ -452,6 +470,7 @@ struct StatusPayload: Codable, Equatable {
         self.opVersionChanged = try c.decodeIfPresent(Bool.self, forKey: .opVersionChanged) ?? false
         self.config = try c.decodeIfPresent(CacheConfig.self, forKey: .config) ?? .defaultValue
         self.snapshot = try c.decodeIfPresent(SnapshotSummary.self, forKey: .snapshot)
+        self.catalog = try c.decodeIfPresent(CatalogInfo.self, forKey: .catalog)
         self.preauthProgress = try c.decodeIfPresent(PreauthProgress.self, forKey: .preauthProgress)
         self.items = try c.decodeIfPresent([CachedItemSummary].self, forKey: .items) ?? []
         self.hourly = try c.decodeIfPresent([HourlyBucket].self, forKey: .hourly) ?? []
@@ -509,7 +528,54 @@ final class CacheService: ObservableObject {
     @Published var launchAtLogin: Bool = false
     @Published var appearanceMode: AppAppearanceMode = .system
     @Published var languageMode: AppLanguageMode = .system
+    @Published private(set) var fetchedCatalogVaults: [String] = []
+    @Published private(set) var fetchedCatalogTags: [String] = []
+    @Published private(set) var isLoadingCatalog: Bool = false
     var skipAutoRefresh: Bool = false
+
+    var availableVaults: [String] {
+        var set = Set<String>()
+        for v in fetchedCatalogVaults {
+            let t = v.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty { set.insert(t) }
+        }
+        if let cat = status?.catalog {
+            for v in cat.vaults {
+                let t = v.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty { set.insert(t) }
+            }
+        }
+        if let snap = status?.snapshot, snap.active {
+            for item in snap.items {
+                let t = item.vaultName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty { set.insert(t) }
+            }
+        }
+        return set.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    var availableTags: [String] {
+        var set = Set<String>()
+        for tag in fetchedCatalogTags {
+            let t = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty { set.insert(t) }
+        }
+        if let cat = status?.catalog {
+            for tag in cat.tags {
+                let t = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty { set.insert(t) }
+            }
+        }
+        if let snap = status?.snapshot, snap.active {
+            for item in snap.items {
+                for tag in item.tags {
+                    let t = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !t.isEmpty { set.insert(t) }
+                }
+            }
+        }
+        return set.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
 
     private static let appearanceDefaultsKey = "appAppearanceMode"
     private static let languageDefaultsKey = "appLanguageMode"
@@ -968,6 +1034,8 @@ final class CacheService: ObservableObject {
         beginBusy()
         defer { endBusy() }
         cancelExpiryNotification()
+        fetchedCatalogVaults = []
+        fetchedCatalogTags = []
         let res = await runCLI(["clear"])
         await refresh()
         if !silent {
@@ -1085,6 +1153,40 @@ final class CacheService: ObservableObject {
         daemonExitSource?.cancel()
         daemonExitSource = nil
         watchedDaemonPID = 0
+    }
+
+    func loadCatalog(refresh: Bool = true) async {
+        guard !isLoadingCatalog else { return }
+        isLoadingCatalog = true
+        defer { isLoadingCatalog = false }
+
+        var args = ["catalog"]
+        if refresh {
+            args.append("--refresh")
+        }
+        let res = await runCLI(args, timeoutSeconds: 125.0)
+        if res.exitCode == 0, let data = res.stdout.data(using: .utf8),
+           let parsed = try? JSONDecoder().decode(CatalogInfo.self, from: data) {
+            fetchedCatalogVaults = parsed.vaults
+            fetchedCatalogTags = parsed.tags
+            await self.refresh()
+            showFeedback(
+                t(
+                    "已读取 \(parsed.vaults.count) 个保险库 · \(parsed.tags.count) 个标签",
+                    "Loaded \(parsed.vaults.count) vault\(parsed.vaults.count == 1 ? "" : "s") · \(parsed.tags.count) tag\(parsed.tags.count == 1 ? "" : "s")"
+                ),
+                isError: false
+            )
+            return
+        }
+
+        let rawErr = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        if rawErr.contains("已取消") || rawErr.lowercased().contains("cancel") || rawErr.lowercased().contains("dismiss") {
+            showFeedback(t("已取消读取", "Cancelled loading list"), isError: false)
+        } else {
+            let msg = rawErr.isEmpty ? t("读取 1Password 列表失败", "Failed to load 1Password catalog") : localizeDaemonText(rawErr)
+            showFeedback(msg, isError: true)
+        }
     }
 
     // MARK: - One-Click Pre-Authorization

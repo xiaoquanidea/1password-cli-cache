@@ -65,6 +65,11 @@ struct DashboardView: View {
     @State private var preauthVaultFilter: String = ""
     @State private var preauthTagsFilter: String = ""
 
+    // Scroll pagination state for Cached Items page (prevents jank with 500–5,000 items)
+    private let cachePageSize: Int = 50
+    @State private var visibleSnapCount: Int = 50
+    @State private var visibleOnDemandCount: Int = 50
+
     // Advanced parameters disclosure in Settings (collapsed by default)
     @State private var showAdvancedSettings: Bool = false
     @State private var customTTLInput: String = ""
@@ -1298,34 +1303,15 @@ struct DashboardView: View {
                             insetDivider
 
                             FullRowDisclosure(
-                                title: service.t("仅授权指定保险库或标签（可选）", "Filter by Vault or Tags (Optional)"),
+                                title: scopeFilterDisclosureTitle,
                                 titleFont: .system(size: 12.5, weight: .regular),
-                                titleColor: .secondary,
+                                titleColor: hasActiveScopeFilter ? .primary : .secondary,
                                 isExpanded: $showScopeFilters
                             ) {
-                                HStack(spacing: 12) {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(service.t("保险库名称", "Vault Name"))
-                                            .font(.system(size: 11.5))
-                                            .foregroundStyle(.secondary)
-                                        TextField(service.t("留空表示全部保险库", "Leave blank for all vaults"), text: $preauthVaultFilter)
-                                            .textFieldStyle(.roundedBorder)
-                                            .controlSize(.large)
-                                            .font(.system(size: 13))
-                                    }
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(service.t("标签（英文逗号分隔）", "Tags (comma-separated)"))
-                                            .font(.system(size: 11.5))
-                                            .foregroundStyle(.secondary)
-                                        TextField(service.t("例如 dev,ops", "e.g. dev,ops"), text: $preauthTagsFilter)
-                                            .textFieldStyle(.roundedBorder)
-                                            .controlSize(.large)
-                                            .font(.system(size: 13))
-                                    }
-                                }
-                                .padding(.horizontal, 16)
-                                .padding(.bottom, 14)
-                                .padding(.top, 2)
+                                preauthScopeFilterBody
+                                    .padding(.horizontal, 16)
+                                    .padding(.bottom, 14)
+                                    .padding(.top, 2)
                             }
                         }
                     }
@@ -1343,6 +1329,235 @@ struct DashboardView: View {
             .padding(.leading, 4)
             .padding(.trailing, 18)
             .padding(.bottom, 18)
+        }
+    }
+
+    // MARK: - Pre-Auth Vault & Tag Linked Picker Helpers
+
+    private var selectedTagList: [String] {
+        var out: [String] = []
+        var seen = Set<String>()
+        for part in preauthTagsFilter.split(separator: ",") {
+            let t = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty && !seen.contains(t) {
+                seen.insert(t)
+                out.append(t)
+            }
+        }
+        return out
+    }
+
+    private func togglePreauthTag(_ tag: String) {
+        var tags = selectedTagList
+        if let idx = tags.firstIndex(of: tag) {
+            tags.remove(at: idx)
+        } else {
+            tags.append(tag)
+        }
+        preauthTagsFilter = tags.joined(separator: ",")
+    }
+
+    private var hasActiveScopeFilter: Bool {
+        !preauthVaultFilter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !selectedTagList.isEmpty
+    }
+
+    private var scopeFilterDisclosureTitle: String {
+        let base = service.t("仅授权指定保险库或标签（可选）", "Filter by Vault or Tags (Optional)")
+        let v = preauthVaultFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tags = selectedTagList
+        var parts: [String] = []
+        if !v.isEmpty {
+            parts.append(service.t("库：\(v)", "Vault: \(v)"))
+        }
+        if !tags.isEmpty {
+            parts.append(service.t("\(tags.count) 个标签", "\(tags.count) tag\(tags.count == 1 ? "" : "s")"))
+        }
+        if parts.isEmpty {
+            return base
+        }
+        return service.t(
+            "仅授权指定保险库或标签（\(parts.joined(separator: " · "))）",
+            "Filter by Vault or Tags (\(parts.joined(separator: " · ")))"
+        )
+    }
+
+    @ViewBuilder
+    private var preauthScopeFilterBody: some View {
+        let vaults = service.availableVaults
+        let tags = service.availableTags
+        let hasCatalog = !vaults.isEmpty || !tags.isEmpty
+        let trimmedVault = preauthVaultFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeTags = Set(selectedTagList)
+
+        VStack(alignment: .leading, spacing: 12) {
+            // Header strip: catalog status + explicit 1Password refresh button (never auto-pops Touch ID)
+            HStack(alignment: .center, spacing: 10) {
+                if hasCatalog {
+                    Text(service.t(
+                        "已关联 1Password：\(vaults.count) 个保险库 · \(tags.count) 个标签",
+                        "Linked with 1Password: \(vaults.count) vault\(vaults.count == 1 ? "" : "s") · \(tags.count) tag\(tags.count == 1 ? "" : "s")"
+                    ))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                } else {
+                    Text(service.t(
+                        "点右侧按钮读取 1Password 保险库和标签列表，或直接手动输入",
+                        "Load your 1Password vaults & tags to pick directly, or type manually"
+                    ))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 8)
+
+                if hasActiveScopeFilter {
+                    Button(service.t("重置筛选", "Clear Filters")) {
+                        preauthVaultFilter = ""
+                        preauthTagsFilter = ""
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: 11.5))
+                }
+
+                Button {
+                    Task { await service.loadCatalog(refresh: true) }
+                } label: {
+                    if service.isLoadingCatalog {
+                        HStack(spacing: 5) {
+                            ProgressView().controlSize(.small)
+                            Text(service.t("读取中…", "Loading…"))
+                        }
+                        .font(.system(size: 11.5, weight: .medium))
+                    } else {
+                        Label(
+                            hasCatalog
+                                ? service.t("刷新列表", "Refresh List")
+                                : service.t("从 1Password 读取", "Load from 1Password"),
+                            systemImage: "arrow.clockwise"
+                        )
+                        .font(.system(size: 11.5, weight: .medium))
+                    }
+                }
+                .modifier(TahoeRegularButtonModifier())
+                .controlSize(.small)
+                .disabled(service.isLoadingCatalog)
+                .help(service.t(
+                    "读取 1Password 里的保险库名称与标签名称（绝不读取任何密码；未解锁时可能需要按 1 次指纹）",
+                    "Fetches 1Password vault names and tag names only (never reads secrets; may prompt Touch ID once if locked)"
+                ))
+            }
+
+            // Vault selector: native dropdown when catalog is available, text field fallback otherwise
+            VStack(alignment: .leading, spacing: 5) {
+                Text(service.t("保险库", "Vault"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+
+                if !vaults.isEmpty {
+                    HStack(spacing: 8) {
+                        Picker("", selection: $preauthVaultFilter) {
+                            Text(service.t("全部保险库", "All Vaults")).tag("")
+                            Divider()
+                            ForEach(vaults, id: \.self) { v in
+                                Text(v).tag(v)
+                            }
+                            if !trimmedVault.isEmpty && !vaults.contains(trimmedVault) {
+                                Divider()
+                                Text(service.t("自定义：\(trimmedVault)", "Custom: \(trimmedVault)")).tag(preauthVaultFilter)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(maxWidth: 280, alignment: .leading)
+
+                        if !trimmedVault.isEmpty {
+                            Button {
+                                preauthVaultFilter = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help(service.t("恢复为全部保险库", "Reset to all vaults"))
+                        }
+                        Spacer(minLength: 0)
+                    }
+                } else {
+                    TextField(service.t("留空表示全部保险库", "Leave blank for all vaults"), text: $preauthVaultFilter)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.large)
+                        .font(.system(size: 13))
+                }
+            }
+
+            // Tags selector: interactive multi-select chips when tags are known + optional manual text field
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text(service.t("标签（可多选）", "Tags (Multi-Select)"))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                    if !activeTags.isEmpty {
+                        Text(service.t("已选 \(activeTags.count) 个", "\(activeTags.count) selected"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color.accentColor)
+                            .monospacedDigit()
+                    }
+                }
+
+                if !tags.isEmpty {
+                    TagFlowLayout(spacing: 6) {
+                        ForEach(tags, id: \.self) { tag in
+                            let selected = activeTags.contains(tag)
+                            Button {
+                                togglePreauthTag(tag)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    if selected {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 9.5, weight: .bold))
+                                    }
+                                    Text(tag)
+                                        .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(selected ? Color.white : Color.primary)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4.5)
+                                .background(
+                                    Capsule()
+                                        .fill(
+                                            selected
+                                                ? Color.accentColor
+                                                : Color.primary.opacity(colorScheme == .dark ? 0.11 : 0.065)
+                                        )
+                                        .overlay(
+                                            Capsule()
+                                                .strokeBorder(
+                                                    selected
+                                                        ? Color.accentColor.opacity(0.6)
+                                                        : Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08),
+                                                    lineWidth: 0.6
+                                                )
+                                        )
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                TextField(
+                    tags.isEmpty
+                        ? service.t("例如 dev,ops（英文逗号分隔）", "e.g. dev,ops (comma-separated)")
+                        : service.t("也可手动输入或调整（英文逗号分隔）", "Or type/edit tags manually (comma-separated)"),
+                    text: $preauthTagsFilter
+                )
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.regular)
+                .font(.system(size: 12.5))
+            }
         }
     }
 
@@ -1367,6 +1582,11 @@ struct DashboardView: View {
                 || it.summary.lowercased().contains(q)
                 || friendlyCommandName(it.summary).lowercased().contains(q)
         }
+
+        let visibleOnDemand = Array(filteredOnDemand.prefix(visibleOnDemandCount))
+        let hasMoreOnDemand = visibleOnDemand.count < filteredOnDemand.count
+        let visibleSnap = Array(filteredSnap.prefix(visibleSnapCount))
+        let hasMoreSnap = visibleSnap.count < filteredSnap.count
 
         return VStack(alignment: .leading, spacing: 12) {
             if service.totalCachedCount > 0 {
@@ -1428,10 +1648,21 @@ struct DashboardView: View {
 
                                 translucentGlassList {
                                     LazyVStack(spacing: 0) {
-                                        ForEach(Array(filteredOnDemand.enumerated()), id: \.element.id) { idx, item in
+                                        ForEach(visibleOnDemand) { item in
                                             onDemandRow(item)
-                                            if idx < filteredOnDemand.count - 1 {
+                                            if item.id != visibleOnDemand.last?.id || hasMoreOnDemand {
                                                 insetDivider
+                                            }
+                                        }
+                                        if hasMoreOnDemand {
+                                            loadMoreListFooter(
+                                                shown: visibleOnDemand.count,
+                                                total: filteredOnDemand.count
+                                            ) {
+                                                let next = min(visibleOnDemandCount + cachePageSize, filteredOnDemand.count)
+                                                if next != visibleOnDemandCount {
+                                                    visibleOnDemandCount = next
+                                                }
                                             }
                                         }
                                     }
@@ -1457,14 +1688,34 @@ struct DashboardView: View {
                                             .padding(.vertical, 20)
                                     } else {
                                         LazyVStack(spacing: 0) {
-                                            ForEach(Array(filteredSnap.enumerated()), id: \.element.id) { idx, item in
+                                            ForEach(visibleSnap) { item in
                                                 snapshotItemRow(item)
-                                                if idx < filteredSnap.count - 1 {
+                                                if item.id != visibleSnap.last?.id || hasMoreSnap {
                                                     insetDivider
+                                                }
+                                            }
+                                            if hasMoreSnap {
+                                                loadMoreListFooter(
+                                                    shown: visibleSnap.count,
+                                                    total: filteredSnap.count
+                                                ) {
+                                                    let next = min(visibleSnapCount + cachePageSize, filteredSnap.count)
+                                                    if next != visibleSnapCount {
+                                                        visibleSnapCount = next
+                                                    }
                                                 }
                                             }
                                         }
                                     }
+                                }
+
+                                if !hasMoreSnap && filteredSnap.count > cachePageSize {
+                                    Text(service.t("已显示全部 \(filteredSnap.count) 条", "Showing all \(filteredSnap.count) items"))
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.tertiary)
+                                        .monospacedDigit()
+                                        .frame(maxWidth: .infinity, alignment: .center)
+                                        .padding(.top, 2)
                                 }
                             }
                         }
@@ -1475,6 +1726,40 @@ struct DashboardView: View {
         }
         .padding(.leading, 4)
         .padding(.trailing, 18)
+        .onChange(of: cacheSearch) { _ in
+            visibleSnapCount = cachePageSize
+            visibleOnDemandCount = cachePageSize
+        }
+        .onAppear {
+            visibleSnapCount = cachePageSize
+            visibleOnDemandCount = cachePageSize
+        }
+    }
+
+    private func loadMoreListFooter(shown: Int, total: Int, onLoadMore: @escaping () -> Void) -> some View {
+        Button(action: onLoadMore) {
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.small)
+                    .scaleEffect(0.75)
+                Text(service.t(
+                    "已显示 \(shown) / \(total) 条 · 继续下滑或点击加载更多",
+                    "Showing \(shown) of \(total) · Scroll or click to load more"
+                ))
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onAppear {
+            DispatchQueue.main.async {
+                onLoadMore()
+            }
+        }
     }
 
     private func onDemandRow(_ item: CachedItemSummary) -> some View {
@@ -3478,5 +3763,49 @@ struct TahoeSegmentedControl<Value: Hashable>: View {
                         .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.05), lineWidth: 0.6)
                 )
         )
+    }
+}
+
+/// Native macOS 13+ wrapping horizontal flow layout for multi-select tag pills.
+private struct TagFlowLayout: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var usedWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > maxWidth {
+                y += rowHeight + spacing
+                x = 0
+                rowHeight = 0
+            }
+            x += size.width + spacing
+            usedWidth = max(usedWidth, min(x - spacing, maxWidth))
+            rowHeight = max(rowHeight, size.height)
+        }
+        return CGSize(width: proposal.width ?? usedWidth, height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                y += rowHeight + spacing
+                x = bounds.minX
+                rowHeight = 0
+            }
+            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
     }
 }

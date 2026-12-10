@@ -13,7 +13,7 @@ import (
 	"github.com/xiaoquanidea/1password-cli-cache/internal/vaultindex"
 )
 
-var DaemonVersion = "0.9.10"
+var DaemonVersion = "0.9.11"
 
 const (
 	ProtocolVersion = 4
@@ -99,6 +99,13 @@ type PreauthRequest struct {
 	Full        bool   `json:"full,omitempty"`
 }
 
+// CatalogInfo holds strictly non-sensitive 1Password vault names and tag names
+// for UI scope-filtering dropdowns (never secret values or item content).
+type CatalogInfo struct {
+	Vaults []string `json:"vaults"`
+	Tags   []string `json:"tags"`
+}
+
 type Request struct {
 	Op            string                      `json:"op"`
 	ID            string                      `json:"id,omitempty"`
@@ -110,6 +117,7 @@ type Request struct {
 	TargetHint    string                      `json:"target_hint,omitempty"`
 	Reason        string                      `json:"reason,omitempty"`
 	Source        string                      `json:"source,omitempty"` // e.g. "screen_lock"
+	Refresh       bool                        `json:"refresh,omitempty"`
 	Args          []string                    `json:"args,omitempty"`
 	AccountScope  string                      `json:"account_scope,omitempty"`
 	DefaultFormat string                      `json:"default_format,omitempty"`
@@ -131,6 +139,7 @@ type Response struct {
 	Stats        *DaemonStats                `json:"stats,omitempty"`
 	Snapshot     *vaultindex.SnapshotSummary `json:"snapshot,omitempty"`
 	SnapshotMeta *vaultindex.SnapshotMeta    `json:"snapshot_meta,omitempty"`
+	Catalog      *CatalogInfo                `json:"catalog,omitempty"`
 }
 
 // CachedItemSummary exposes strictly non-sensitive metadata for UI/status views.
@@ -186,6 +195,7 @@ type DaemonStats struct {
 	SSHConfigMode     string                      `json:"ssh_config_mode,omitempty"`
 	Config            config.Config               `json:"config"`
 	Snapshot          *vaultindex.SnapshotSummary `json:"snapshot,omitempty"`
+	Catalog           *CatalogInfo                `json:"catalog,omitempty"`
 	PreauthProgress   *PreauthProgress            `json:"preauth_progress,omitempty"`
 	Items             []CachedItemSummary         `json:"items"`
 	Hourly            []HourlyBucket      `json:"hourly"`
