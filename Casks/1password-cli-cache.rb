@@ -1,6 +1,6 @@
 cask "1password-cli-cache" do
-  version "0.9.1"
-  sha256 "81d623113f716ea194010f3788bceb0bb9befba80bc8acb9d0ed2d4f0f83896b"
+  version "0.9.2"
+  sha256 "b5dbdaf8fbf1ed7cc4b39a36f5d07ab0ed9b609b62c66300879c470275337b91"
 
   url "https://github.com/xiaoquanidea/1password-cli-cache/releases/download/v#{version}/1Password-CLI-Cache-#{version}-darwin-universal.zip"
   name "1Password CLI Cache"
@@ -14,7 +14,7 @@ cask "1password-cli-cache" do
 
   postflight do
     system_command "/usr/bin/xattr",
-                   args:         ["-dr", "com.apple.quarantine", "#{appdir}/1Password CLI Cache.app"],
+                   args:         ["-dr", "com.apple.quarantine", "#{appdir}/1Password CLI Cache.app", "#{staged_path}"],
                    must_succeed: false
     system_command "#{HOMEBREW_PREFIX}/bin/1password-cli-cache",
                    args:         ["shim", "install", "--shell"],
