@@ -1154,37 +1154,32 @@ struct DashboardView: View {
 
                     translucentGlassList {
                         VStack(spacing: 0) {
-                            VStack(alignment: .leading, spacing: 10) {
-                                HStack(alignment: .center, spacing: 12) {
-                                    Text("授权范围")
-                                        .font(.system(size: 13))
-                                    Spacer()
-                                    Picker("授权范围", selection: Binding(
-                                        get: { service.config.preauthScope },
-                                        set: { newScope in
-                                            Task { await service.updateConfig(preauthScope: newScope) }
-                                        }
-                                    )) {
-                                        Text("常用工作").tag("work")
-                                        Text("仅开发运维").tag("dev")
-                                        Text("全部非金融").tag("all")
+                            settingsRow(
+                                title: "授权范围",
+                                subtitle: preauthScopeDescription(service.config.preauthScope),
+                                hint: "决定点「一键提前授权」时批量载入哪些类型的条目：\n• 常用工作：登录、API 密钥、数据库、服务器、SSH Key、密码等\n• 仅开发运维：只载入 API、数据库、服务器、SSH Key\n• 全部非金融：除银行卡、信用卡、证件外的全部条目\n\n银行卡、证件和动态验证码（OTP）永远不会进入缓存。"
+                            ) {
+                                Picker("授权范围", selection: Binding(
+                                    get: { service.config.preauthScope },
+                                    set: { newScope in
+                                        Task { await service.updateConfig(preauthScope: newScope) }
                                     }
-                                    .labelsHidden()
-                                    .pickerStyle(.segmented)
-                                    .frame(width: 280)
+                                )) {
+                                    Text("常用工作").tag("work")
+                                    Text("仅开发运维").tag("dev")
+                                    Text("全部非金融").tag("all")
                                 }
-                                Text(preauthScopeDescription(service.config.preauthScope))
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(.secondary)
+                                .labelsHidden()
+                                .pickerStyle(.segmented)
+                                .frame(width: 280)
                             }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 12)
 
                             insetDivider
 
                             settingsRow(
-                                title: "免弹窗有效时长",
-                                subtitle: "超时后会自动清空，需要重新按指纹"
+                                title: "提前授权有效时长",
+                                subtitle: "点「一键提前授权」后，这整批密码一共能用多久，到期自动销毁",
+                                hint: "只管「一键提前授权」批量载入的那整批密码和 SSH 密钥。\n\n例如设为 8 小时：按 1 次指纹载入全部常用密码后，8 小时内免弹窗，到点整批自动清零。\n\n它和设置页里的「临时单条保留时长」分开计算、互不影响。"
                             ) {
                                 Picker("", selection: Binding(
                                     get: { service.config.preauthTTLSeconds },
@@ -1209,7 +1204,8 @@ struct DashboardView: View {
 
                             settingsRow(
                                 title: "锁屏后仍允许后台脚本读取",
-                                subtitle: "离开电脑让 AI 或脚本继续运行时开启；到点会自动清空，关闭后锁屏立即清空"
+                                subtitle: "离开电脑让 AI 或脚本继续运行时开启；到点会自动清空，关闭后锁屏立即清空",
+                                hint: "开启后，Mac 锁屏期间这批提前授权依然有效（适合挂机跑长任务），到点会自动销毁；但平时零散查出来的临时单条缓存，锁屏时依然会立刻清空。\n\n关闭后，锁屏会连同这批提前授权一起立刻清空。"
                             ) {
                                 Toggle("", isOn: Binding(
                                     get: { service.config.preauthKeepOnLock },
@@ -1706,7 +1702,8 @@ struct DashboardView: View {
                         VStack(spacing: 0) {
                             settingsRow(
                                 title: "开启密码缓存",
-                                subtitle: "关闭后会立即清空已缓存密码，之后每次调用都需要重新验证指纹"
+                                subtitle: "关闭后会立即清空已缓存密码，之后每次调用都需要重新验证指纹",
+                                hint: "全局总开关。\n• 开启：优先从纯内存加密缓存返回密码，避免反复弹 Touch ID。\n• 关闭：立即擦除内存中全部缓存并轮换密钥，所有 op 命令直接透传官方 1Password。"
                             ) {
                                 Toggle("", isOn: Binding(
                                     get: { service.config.enabled },
@@ -1727,7 +1724,8 @@ struct DashboardView: View {
 
                             settingsRow(
                                 title: "开机自动启动",
-                                subtitle: "登录 macOS 时自动在菜单栏静默运行"
+                                subtitle: "登录 macOS 时自动在菜单栏静默运行",
+                                hint: "开启后，每次开机登录 macOS 时会自动在顶部菜单栏静默驻留（不会弹出主窗口），确保锁屏自动清空和 SSH 代理随时就绪。"
                             ) {
                                 Toggle("", isOn: Binding(
                                     get: { service.launchAtLogin },
@@ -1743,7 +1741,8 @@ struct DashboardView: View {
                                 title: "后台缓存服务",
                                 subtitle: service.status?.running == true
                                     ? "运行中 · v\(service.status?.daemonVersion ?? "")"
-                                    : "待机中（调用 op 时自动启动）"
+                                    : "待机中（调用 op 时自动启动）",
+                                hint: "管理纯内存 AES-256-GCM 加密守护进程。\n• 重启：重新加载配置并清空旧内存缓存。\n• 停止：立刻销毁内存中的全部密钥，并自动恢复 1Password 默认 SSH 配置。"
                             ) {
                                 HStack(spacing: 8) {
                                     if service.status?.running == true {
@@ -1779,8 +1778,9 @@ struct DashboardView: View {
                     translucentGlassList {
                         VStack(spacing: 0) {
                             settingsRow(
-                                title: "单次读取后的保留时长",
-                                subtitle: "平时用 op 读到某条密码后，在 \(formatShortDuration(service.config.ttlSeconds)) 内再次读取不再弹指纹"
+                                title: "临时单条保留时长",
+                                subtitle: "没点提前授权时，平时脚本临时查到某一条后顺手记住 \(formatShortDuration(service.config.ttlSeconds))",
+                                hint: "管「没点一键提前授权」（或查到不在提前授权范围内条目）时的按需缓存。\n\n例如脚本临时读了一条密码并按了 1 次指纹，接下来在设定时长内再次读取这一条不再弹窗。\n\n它和「提前授权有效时长」分开计算，互不覆盖。"
                             ) {
                                 Picker("", selection: Binding(
                                     get: { service.config.ttlSeconds },
@@ -1804,7 +1804,8 @@ struct DashboardView: View {
 
                             settingsRow(
                                 title: "锁屏或休眠时自动清空密码",
-                                subtitle: "电脑锁屏时立即清除普通缓存；若「提前授权」开启了锁屏后继续生效，则按其倒计时清空"
+                                subtitle: "电脑锁屏时立即清除普通缓存；若「提前授权」开启了锁屏后继续生效，则按其倒计时清空",
+                                hint: "开启后，只要 Mac 锁屏、合盖休眠、进入屏保或切换用户，1 毫秒内就会擦除普通内存缓存和加密密钥。\n\n如果你在「提前授权」里开启了挂机保留，提前授权那批仍按其倒计时过期。"
                             ) {
                                 Toggle("", isOn: Binding(
                                     get: { service.config.clearOnScreenLock },
@@ -1825,7 +1826,8 @@ struct DashboardView: View {
 
                             settingsRow(
                                 title: "免弹窗代理 SSH / Git 密钥",
-                                subtitle: sshAgentRowSubtitle
+                                subtitle: sshAgentRowSubtitle,
+                                hint: "开启后，在 ~/.ssh/config 原 1Password 配置上方加入一条动态条件：仅当本应用运行中时，ssh / git 才走本应用的内存缓存签名（复用提前授权里的 SSH 密钥免弹指纹）。\n\n应用未启动、退出或闪退时会自动回退到 1Password 默认代理；关闭此开关会彻底还原 ~/.ssh/config。"
                             ) {
                                 Toggle("", isOn: Binding(
                                     get: { service.config.sshAgentEnabled },
@@ -1857,7 +1859,8 @@ struct DashboardView: View {
 
                             settingsRow(
                                 title: "自定义保留时长",
-                                subtitle: "支持如 90m、6h 等自定义时长"
+                                subtitle: "支持如 90m、6h 等自定义时长",
+                                hint: "为「临时单条保留时长」设置上方预设之外的自定义时间（如 45m、6h，最长 12h）。"
                             ) {
                                 HStack(spacing: 8) {
                                     TextField("如 6h / 90m", text: $customTTLInput)
@@ -1880,7 +1883,8 @@ struct DashboardView: View {
 
                             settingsRow(
                                 title: "条目列表缓存时长",
-                                subtitle: "列出条目或保险库（如 op item list）时的缓存时间"
+                                subtitle: "列出条目或保险库（如 op item list）时的缓存时间",
+                                hint: "控制 op item list、op vault list 这类目录列举命令的缓存有效期，避免自动化脚本反复查列表时触发弹窗。"
                             ) {
                                 Picker("", selection: Binding(
                                     get: { service.config.listTTLSeconds },
@@ -1902,7 +1906,8 @@ struct DashboardView: View {
 
                             settingsRow(
                                 title: "多任务同时验证的等待上限",
-                                subtitle: "多个脚本同时读取同一条密码并触发指纹时，其余任务最多等待多久"
+                                subtitle: "多个脚本同时读取同一条密码并触发指纹时，其余任务最多等待多久",
+                                hint: "当多个并发脚本同时查同一条未缓存密码时，系统只会弹 1 次指纹；其余任务会排队等待首个任务完成并直接复用结果，此项设置最长等待时间。"
                             ) {
                                 Picker("", selection: Binding(
                                     get: { service.config.inflightTimeoutSeconds },
@@ -1924,7 +1929,8 @@ struct DashboardView: View {
 
                             settingsRow(
                                 title: "最多缓存条目数",
-                                subtitle: "超出数量上限后会自动淘汰最早的普通缓存"
+                                subtitle: "超出数量上限后会自动淘汰最早的普通缓存",
+                                hint: "限制「临时单条缓存」最多保留多少条记录（达到上限后按 LRU 自动淘汰最早的一条）。不影响「一键提前授权」载入的整批条目数量。"
                             ) {
                                 Picker("", selection: Binding(
                                     get: { service.config.maxEntries },
@@ -2207,23 +2213,15 @@ struct DashboardView: View {
     private func settingsRow<Control: View>(
         title: String,
         subtitle: String? = nil,
+        hint: String? = nil,
         @ViewBuilder control: () -> Control
     ) -> some View {
-        HStack(alignment: .center, spacing: 14) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 13))
-                if let subtitle, !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                }
-            }
-            Spacer(minLength: 12)
-            control()
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 11.5)
+        SettingsRowWithHoverHint(
+            title: title,
+            subtitle: subtitle,
+            hint: hint,
+            control: control()
+        )
     }
 
     private func luminousProgressBar(ratio: Double, tint: Color) -> some View {
@@ -2867,5 +2865,124 @@ private struct TahoeSearchField: View {
         .padding(.horizontal, 12)
         .frame(height: 32)
         .modifier(TahoeGlassPillSurface(cornerRadius: 999))
+    }
+}
+
+private struct SettingsRowWithHoverHint<Control: View>: View {
+    let title: String
+    let subtitle: String?
+    let hint: String?
+    let control: Control
+
+    @State private var isHoveringRow = false
+    @State private var isHoveringIcon = false
+    @State private var isHoveringPopover = false
+    @State private var showPopover = false
+    @State private var hoverTask: Task<Void, Never>?
+
+    private func scheduleCloseCheck() {
+        hoverTask?.cancel()
+        hoverTask = Task {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                if !isHoveringIcon && !isHoveringPopover {
+                    showPopover = false
+                }
+            }
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 14) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(title)
+                        .font(.system(size: 13))
+                    if let hint, !hint.isEmpty {
+                        Button {
+                            hoverTask?.cancel()
+                            showPopover.toggle()
+                        } label: {
+                            Image(systemName: "info.circle")
+                                .font(.system(size: 12))
+                                .foregroundStyle(isHoveringIcon || showPopover ? Color.accentColor : Color.secondary.opacity(0.65))
+                                .frame(width: 16, height: 16)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .opacity(isHoveringRow || showPopover ? 1 : 0)
+                        .animation(.easeOut(duration: 0.15), value: isHoveringRow || showPopover)
+                        .onHover { hovering in
+                            isHoveringIcon = hovering
+                            if hovering {
+                                hoverTask?.cancel()
+                                hoverTask = Task {
+                                    try? await Task.sleep(nanoseconds: 130_000_000)
+                                    guard !Task.isCancelled else { return }
+                                    await MainActor.run {
+                                        if isHoveringIcon {
+                                            showPopover = true
+                                        }
+                                    }
+                                }
+                            } else {
+                                scheduleCloseCheck()
+                            }
+                        }
+                        .popover(isPresented: $showPopover, arrowEdge: .top) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(title)
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                Text(hint)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                                    .lineSpacing(2.5)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(12)
+                            .frame(width: 270, alignment: .leading)
+                            .onHover { hovering in
+                                isHoveringPopover = hovering
+                                if hovering {
+                                    hoverTask?.cancel()
+                                } else {
+                                    scheduleCloseCheck()
+                                }
+                            }
+                        }
+                    }
+                }
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 12)
+            if let hint, !hint.isEmpty {
+                control.help(hint)
+            } else {
+                control
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 11.5)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            isHoveringRow = hovering
+            if !hovering {
+                scheduleCloseCheck()
+            }
+        }
+        .onDisappear {
+            hoverTask?.cancel()
+            isHoveringRow = false
+            isHoveringIcon = false
+            isHoveringPopover = false
+            showPopover = false
+        }
     }
 }

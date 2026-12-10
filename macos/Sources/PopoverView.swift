@@ -100,6 +100,7 @@ struct PopoverView: View {
             .labelsHidden()
             .toggleStyle(.switch)
             .controlSize(.small)
+            .help("开启/暂停内存缓存；关闭后会立即清空全部已缓存密码")
         }
         .padding(.horizontal, 2)
     }
@@ -267,7 +268,7 @@ struct PopoverView: View {
     private var quickTTLSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("单次读取保留时长")
+                Text("临时单条保留时长")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -276,6 +277,7 @@ struct PopoverView: View {
                     .foregroundStyle(.tertiary)
             }
             .padding(.horizontal, 2)
+            .help("没点提前授权时，平时脚本临时查到某一条密码后顺手记住多久（与提前授权有效时长分开计算）")
 
             Picker("", selection: Binding(
                 get: { service.config.ttlSeconds },
