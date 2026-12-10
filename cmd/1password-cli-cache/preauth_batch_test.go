@@ -185,3 +185,36 @@ func TestDiffIncrementalPreauth(t *testing.T) {
 		t.Fatalf("scope mismatch should fetch all; reuse=%v fetch=%d", reuse2, len(toFetch2))
 	}
 }
+
+func TestFriendlyOpError(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{
+			in:   "[ERROR] 2026/12/10 20:26:04 authorization prompt dismissed, please try again",
+			want: "已取消指纹授权",
+		},
+		{
+			in:   "[ERROR] 2026/12/10 20:26:04 cannot connect to 1Password app: connection refused",
+			want: "未连接到 1Password 桌面端，请确认 1Password 已打开并开启 CLI 集成",
+		},
+		{
+			in:   "[ERROR] 2026/12/10 20:26:04 account is not signed in",
+			want: "请先在 1Password 桌面端解锁登录",
+		},
+		{
+			in:   "[ERROR] 2026/12/10 20:26:04 context deadline exceeded",
+			want: "等待指纹授权超时，请重试",
+		},
+		{
+			in:   "[ERROR] 2026/12/10 20:26:04 some unknown vault error",
+			want: "some unknown vault error",
+		},
+	}
+	for _, tc := range cases {
+		if got := friendlyOpError(tc.in); got != tc.want {
+			t.Errorf("friendlyOpError(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

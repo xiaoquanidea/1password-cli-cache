@@ -647,7 +647,13 @@ final class CacheService: ObservableObject {
             let nowRunning = decoded.preauthProgress?.running == true
             if wasPreauthRunning && !nowRunning {
                 if let errMsg = decoded.preauthProgress?.lastError, !errMsg.isEmpty {
-                    showFeedback(errMsg, isError: true)
+                    let lower = errMsg.lowercased()
+                    let isCancelled = errMsg.contains("已取消")
+                        || lower.contains("authorization prompt dismissed")
+                        || lower.contains("user canceled")
+                        || lower.contains("user cancelled")
+                    let displayMsg = isCancelled ? "已取消指纹授权" : errMsg
+                    showFeedback(displayMsg, isError: !isCancelled)
                 } else if let snap = decoded.snapshot, snap.active {
                     let lockHint = snap.keepOnLock ? "，锁屏期间保留" : ""
                     showFeedback("预授权就绪：已加密装入 \(snap.itemCount) 条凭据\(lockHint)", isError: false)

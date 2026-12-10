@@ -9,7 +9,7 @@ struct PopoverView: View {
     var body: some View {
         popoverBody
             .padding(13)
-            .frame(width: 304)
+            .frame(width: 316)
             .overlay(alignment: .bottom) {
                 if let msg = service.feedbackMessage {
                     floatingPopoverToast(msg, isError: service.feedbackIsError)
@@ -274,39 +274,44 @@ struct PopoverView: View {
         .frame(height: 4.5)
     }
 
-    // MARK: - Quick TTL Selector
+    // MARK: - Quick Preauth Duration Selector
 
     private var quickTTLSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("临时单条保留时长")
+                Text("提前授权有效时长")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text(formatShortDuration(service.config.ttlSeconds))
+                Text(formatShortDuration(service.config.preauthTTLSeconds))
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(.tertiary)
             }
             .padding(.horizontal, 2)
-            .help("没点提前授权时，平时脚本临时查到某一条密码后顺手记住多久（与提前授权有效时长分开计算）")
+            .help("设置点击「一键提前授权」后的有效时长；修改后从下次授权起生效")
 
             TahoeSegmentedControl(
                 selection: Binding(
-                    get: { service.config.ttlSeconds },
+                    get: { service.config.preauthTTLSeconds },
                     set: { secs in
-                        let label = Self.ttlPresetLabel(for: secs)
-                        Task { await service.updateConfig(ttl: label, notice: "单条缓存已设为 \(label)") }
+                        let label = Self.preauthPresetLabel(for: secs)
+                        let hasActive = service.status?.snapshot?.active == true
+                        let notice = hasActive
+                            ? "提前授权时长已设为 \(label)（下次授权生效）"
+                            : "提前授权时长已设为 \(label)"
+                        Task { await service.updateConfig(preauthTTL: "\(secs)", notice: notice) }
                     }
                 ),
                 options: [
-                    (Int64(3600), "1h"),
                     (Int64(14400), "4h"),
                     (Int64(28800), "8h"),
                     (Int64(43200), "12h"),
                     (Int64(86400), "24h"),
+                    (Int64(259200), "3天"),
+                    (Int64(604800), "7天"),
                 ],
                 height: 27,
-                fontSize: 11.5
+                fontSize: 11
             )
             .frame(maxWidth: .infinity)
         }
@@ -340,10 +345,11 @@ struct PopoverView: View {
     }
 
     private func floatingPopoverToast(_ msg: String, isError: Bool) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+        let isNeutralInfo = !isError && msg.contains("已取消")
+        return HStack(spacing: 6) {
+            Image(systemName: isError ? "exclamationmark.circle.fill" : (isNeutralInfo ? "info.circle.fill" : "checkmark.circle.fill"))
                 .font(.system(size: 11.5))
-                .foregroundStyle(isError ? Color.red : Color.accentColor)
+                .foregroundStyle(isError ? Color.red : (isNeutralInfo ? Color.secondary : Color.accentColor))
             Text(msg)
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(isError ? Color.red : Color.primary)
@@ -351,7 +357,7 @@ struct PopoverView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
-        .modifier(TahoeGlassPillSurface(cornerRadius: 999, tint: isError ? .red : nil))
+        .modifier(TahoeGlassPillSurface(cornerRadius: 12, tint: isError ? .red : nil))
         .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.35 : 0.14), radius: 10, x: 0, y: 4)
     }
 
@@ -429,13 +435,14 @@ struct PopoverView: View {
         return String(format: "%.0f%%", Double(h) / Double(total) * 100.0)
     }
 
-    private static func ttlPresetLabel(for secs: Int64) -> String {
+    private static func preauthPresetLabel(for secs: Int64) -> String {
         switch secs {
-        case 3600: return "1h"
         case 14400: return "4h"
         case 28800: return "8h"
         case 43200: return "12h"
         case 86400: return "24h"
+        case 259200: return "3 天"
+        case 604800: return "7 天"
         default: return "\(secs)s"
         }
     }

@@ -2174,10 +2174,11 @@ struct DashboardView: View {
     }
 
     private func floatingFeedbackToast(_ msg: String, isError: Bool) -> some View {
-        HStack(spacing: 7) {
-            Image(systemName: isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+        let isNeutralInfo = !isError && msg.contains("已取消")
+        return HStack(spacing: 7) {
+            Image(systemName: isError ? "exclamationmark.circle.fill" : (isNeutralInfo ? "info.circle.fill" : "checkmark.circle.fill"))
                 .font(.system(size: 13))
-                .foregroundStyle(isError ? Color.red : Color.accentColor)
+                .foregroundStyle(isError ? Color.red : (isNeutralInfo ? Color.secondary : Color.accentColor))
             Text(msg)
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(isError ? Color.red : Color.primary)

@@ -587,10 +587,14 @@ func runPreauthWorker(client *cache.Client, args []string) int {
 	// Step 1: Unlock PTY session once via `op vault list --format json` (up to 120s for human Touch ID).
 	vaultsRaw, errText, err := runRealOp(120*time.Second, "vault", "list", "--format", "json")
 	if err != nil {
-		if errText != "" {
-			fmt.Fprintf(os.Stderr, "预授权未完成：%s\n", errText)
+		msg := friendlyOpError(errText)
+		if msg == "" {
+			msg = friendlyOpError(err.Error())
+		}
+		if msg == "已取消指纹授权" {
+			fmt.Fprintln(os.Stderr, msg)
 		} else {
-			fmt.Fprintf(os.Stderr, "预授权未完成：%v\n", err)
+			fmt.Fprintf(os.Stderr, "预授权未完成：%s\n", msg)
 		}
 		return 1
 	}
@@ -699,27 +703,27 @@ func runPreauthWorker(client *cache.Client, args []string) int {
 				}
 			}
 			if succeededVaults == 0 {
-				if errText != "" {
-					fmt.Fprintf(os.Stderr, "获取条目清单失败：%s\n", errText)
-				} else {
-					fmt.Fprintf(os.Stderr, "获取条目清单失败：%v\n", err)
+				msg := friendlyOpError(errText)
+				if msg == "" {
+					msg = friendlyOpError(err.Error())
 				}
+				fmt.Fprintf(os.Stderr, "获取条目清单失败：%s\n", msg)
 				return 1
 			}
 		} else {
-			if errText != "" {
-				fmt.Fprintf(os.Stderr, "获取条目清单失败：%s\n", errText)
-			} else {
-				fmt.Fprintf(os.Stderr, "获取条目清单失败：%v\n", err)
+			msg := friendlyOpError(errText)
+			if msg == "" {
+				msg = friendlyOpError(err.Error())
 			}
+			fmt.Fprintf(os.Stderr, "获取条目清单失败：%s\n", msg)
 			return 1
 		}
 	} else {
-		if errText != "" {
-			fmt.Fprintf(os.Stderr, "获取条目清单失败：%s\n", errText)
-		} else {
-			fmt.Fprintf(os.Stderr, "获取条目清单失败：%v\n", err)
+		msg := friendlyOpError(errText)
+		if msg == "" {
+			msg = friendlyOpError(err.Error())
 		}
+		fmt.Fprintf(os.Stderr, "获取条目清单失败：%s\n", msg)
 		return 1
 	}
 
@@ -988,8 +992,8 @@ func runPreauthWorker(client *cache.Client, args []string) int {
 
 	if total > 0 && len(fullMap) == 0 && len(reuseIDs) == 0 {
 		msg := "所有条目拉取失败，未写入缓存索引"
-		if lastFetchErr != "" {
-			msg += "：" + lastFetchErr
+		if cleaned := friendlyOpError(lastFetchErr); cleaned != "" {
+			msg += "：" + cleaned
 		}
 		fmt.Fprintln(os.Stderr, msg)
 		return 1
@@ -1048,6 +1052,48 @@ func runPreauthWorker(client *cache.Client, args []string) int {
 	fmt.Printf("  已装入加密内存：%d 条（%d 个保险库，%d 字节）\n", summary.ItemCount, summary.VaultCount, summary.TotalBytes)
 	fmt.Printf("  有效期：%s，锁屏保留（挂机模式）：%v\n", time.Duration(summary.TTLSeconds)*time.Second, summary.KeepOnLock)
 	return 0
+}
+
+// friendlyOpError turns raw 1Password CLI stderr (e.g. "[ERROR] 2026/12/10 20:26:04 authorization prompt dismissed...")
+// into concise, user-friendly Chinese messages.
+func friendlyOpError(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	// Strip leading `[ERROR] YYYY/MM/DD HH:MM:SS ` prefix emitted by official `op`.
+	if strings.HasPrefix(s, "[ERROR]") {
+		rest := strings.TrimSpace(strings.TrimPrefix(s, "[ERROR]"))
+		// Drop optional `YYYY/MM/DD HH:MM:SS ` timestamp prefix.
+		parts := strings.SplitN(rest, " ", 3)
+		if len(parts) == 3 && len(parts[0]) == 10 && parts[0][4] == '/' && parts[0][7] == '/' &&
+			len(parts[1]) == 8 && parts[1][2] == ':' && parts[1][5] == ':' {
+			rest = strings.TrimSpace(parts[2])
+		}
+		s = rest
+	}
+	lower := strings.ToLower(s)
+	switch {
+	case strings.Contains(lower, "authorization prompt dismissed") ||
+		strings.Contains(lower, "user canceled") ||
+		strings.Contains(lower, "user cancelled") ||
+		strings.Contains(lower, "canceled by user") ||
+		strings.Contains(lower, "cancelled by user") ||
+		strings.Contains(s, "已取消指纹授权"):
+		return "已取消指纹授权"
+	case strings.Contains(lower, "cannot connect to 1password") ||
+		strings.Contains(lower, "1password desktop app") ||
+		strings.Contains(lower, "app integration"):
+		return "未连接到 1Password 桌面端，请确认 1Password 已打开并开启 CLI 集成"
+	case strings.Contains(lower, "not signed in") ||
+		strings.Contains(lower, "no accounts"):
+		return "请先在 1Password 桌面端解锁登录"
+	case strings.Contains(lower, "deadline exceeded") ||
+		strings.Contains(lower, "timed out") ||
+		strings.Contains(lower, "timeout"):
+		return "等待指纹授权超时，请重试"
+	}
+	return s
 }
 
 // diffIncrementalPreauth compares the fresh `op item list` summaries against the daemon's
