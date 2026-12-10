@@ -232,7 +232,8 @@ jobs:
               remove ".local/bin/op", base: :home, symlink_target_contains: "1password-cli-cache"
             end
 
-            uninstall quit: "com.xiaoquanidea.1password-cli-cache"
+            uninstall quit:      "com.xiaoquanidea.1password-cli-cache",
+                      launchctl: "com.xiaoquanidea.1password-cli-cache.daemon"
 
             caveats <<~EOS
               The dedicated \`~/.local/share/1password-cli-cache/bin/op\` shim and minimal shell env hooks have been installed.
@@ -248,6 +249,7 @@ jobs:
               "~/.local/share/1password-cli-cache",
               "~/Library/Caches/op-cache",
               "~/Library/LaunchAgents/com.xiaoquanidea.1password-cli-cache.app.plist",
+              "~/Library/Preferences/com.xiaoquanidea.1password-cli-cache.plist",
             ]
           end
           EOF

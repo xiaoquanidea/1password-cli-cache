@@ -41,9 +41,12 @@ uninstall:
 	-"$(INSTALL_DIR)/$(BINARY)" stop 2>/dev/null || true
 	-"$(INSTALL_DIR)/$(BINARY)" ssh-agent restore 2>/dev/null || true
 	-"$(INSTALL_DIR)/$(BINARY)" shim uninstall --shell 2>/dev/null || true
-	rm -f "$(INSTALL_DIR)/op" "$(HOME)/.local/share/1password-cli-cache/bin/op" "$(HOME)/.local/share/1password-cli-cache/env.zsh" "$(HOME)/.local/share/1password-cli-cache/env.sh" "$(HOME)/.local/share/1password-cli-cache/.DS_Store" "$(INSTALL_DIR)/$(BINARY)"
+	@if [ -L "$(INSTALL_DIR)/op" ] && readlink "$(INSTALL_DIR)/op" | grep -q "1password-cli-cache"; then \
+		rm -f "$(INSTALL_DIR)/op"; \
+	fi
+	rm -f "$(HOME)/.local/share/1password-cli-cache/bin/op" "$(HOME)/.local/share/1password-cli-cache/bin/.DS_Store" "$(HOME)/.local/share/1password-cli-cache/env.zsh" "$(HOME)/.local/share/1password-cli-cache/env.sh" "$(HOME)/.local/share/1password-cli-cache/.DS_Store" "$(INSTALL_DIR)/$(BINARY)"
 	@rmdir "$(HOME)/.local/share/1password-cli-cache/bin" "$(HOME)/.local/share/1password-cli-cache" 2>/dev/null || true
-	@echo "Removed $(INSTALL_DIR)/op, dedicated shim, and $(INSTALL_DIR)/$(BINARY)"
+	@echo "Removed dedicated shim and $(INSTALL_DIR)/$(BINARY)"
 
 build-app:
 	@SDK_PATH=$$(xcrun --show-sdk-path 2>/dev/null || true); \

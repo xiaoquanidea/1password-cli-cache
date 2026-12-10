@@ -317,6 +317,12 @@ func (d *Daemon) Start() error {
 		_ = lf.Close()
 		return errors.New("daemon already running on " + d.sockPath)
 	}
+	// Record PID inside the locked file so `stop` can still terminate the daemon cleanly
+	// if Unix socket connections are blocked by a sandbox (e.g. Homebrew 7.0 Seatbelt).
+	_ = lf.Truncate(0)
+	_, _ = lf.Seek(0, 0)
+	_, _ = lf.WriteString(fmt.Sprintf("%d\n", os.Getpid()))
+	_ = lf.Sync()
 
 	_ = os.Remove(d.sockPath)
 

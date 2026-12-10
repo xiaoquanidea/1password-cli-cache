@@ -175,6 +175,60 @@ func TestShellRCSelectionAndStrayCleanup(t *testing.T) {
 	if shimPathLineForRC(profile) != shimShHookLine {
 		t.Fatalf("expected POSIX env.sh hook for .profile, got %q", shimPathLineForRC(profile))
 	}
+
+	// Simulate upgrade from v0.9.7/v0.9.8 where old uninstall left 0-byte empty .bash_profile & .zshrc.
+	if err := os.WriteFile(strayBashProfile, []byte(""), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(strayZshrc, []byte(" \n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cleanupStrayCreatedRCFiles(home)
+	if _, err := os.Lstat(strayBashProfile); !os.IsNotExist(err) {
+		t.Fatalf("expected 0-byte leftover ~/.bash_profile from legacy upgrade to be removed")
+	}
+	if _, err := os.Lstat(strayZshrc); !os.IsNotExist(err) {
+		t.Fatalf("expected whitespace-only leftover ~/.zshrc from legacy upgrade to be removed")
+	}
+}
+
+func TestCustomZDotDirFromZshenv(t *testing.T) {
+	home := t.TempDir()
+	customZ := filepath.Join(home, ".config", "zsh")
+	if err := os.MkdirAll(customZ, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SHELL", "/bin/zsh")
+	t.Setenv("ZDOTDIR", "") // Simulate macOS GUI App where shell env ZDOTDIR is not inherited
+
+	if err := os.WriteFile(filepath.Join(home, ".zshenv"), []byte("export ZDOTDIR=\"$HOME/.config/zsh\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(customZ, ".zshrc"), []byte("# custom zshrc\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	installTargets := strings.Join(shellRCPathsForInstall(home), ",")
+	for _, want := range []string{
+		filepath.Join(home, ".zshenv"),
+		filepath.Join(customZ, ".zprofile"),
+		filepath.Join(customZ, ".zshrc"),
+	} {
+		if !strings.Contains(installTargets, want) {
+			t.Fatalf("expected %s in install targets, got %s", want, installTargets)
+		}
+	}
+
+	uninstallTargets := strings.Join(shellRCPathsForUninstall(home), ",")
+	for _, want := range []string{
+		filepath.Join(home, ".zshenv"),
+		filepath.Join(customZ, ".zprofile"),
+		filepath.Join(customZ, ".zshrc"),
+	} {
+		if !strings.Contains(uninstallTargets, want) {
+			t.Fatalf("expected %s in uninstall targets, got %s", want, uninstallTargets)
+		}
+	}
 }
 
 func TestManagedEnvScriptsLiveShells(t *testing.T) {

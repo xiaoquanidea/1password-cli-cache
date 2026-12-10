@@ -151,7 +151,23 @@ func runCLI(args []string) int {
 	case "stop":
 		cfg := config.Load()
 		if err := client.Shutdown(); err != nil {
-			cache.RestoreSSHAgentDefaults(sock, cfg)
+			// If Unix socket connection failed (e.g. Seatbelt EPERM), try SIGTERM via daemon.lock PID
+			// and launchd bootout before checking whether the daemon actually stopped.
+			signaled := cache.TerminateLockedDaemon(sock)
+			cache.BootoutDaemonLaunchd(sock)
+			if signaled {
+				client.WaitStopped(3 * time.Second)
+				// Also poll briefly for daemon.lock release in case socket checks still hit EPERM.
+				for i := 0; i < 30; i++ {
+					if cache.RestoreSSHAgentDefaultsIfStopped(sock, cfg) {
+						fmt.Println("1password-cli-cache daemon stopped and memory shredded.")
+						return 0
+					}
+					time.Sleep(50 * time.Millisecond)
+				}
+			}
+			// Only restore SSH defaults if the daemon is genuinely stopped (never clobber a live daemon's socket).
+			cache.RestoreSSHAgentDefaultsIfStopped(sock, cfg)
 			fmt.Fprintf(os.Stderr, "1password-cli-cache is not running (%v)\n", err)
 			return 0
 		}
@@ -2294,11 +2310,52 @@ func runShim(client *cache.Client, sock string, args []string) int {
 	}
 }
 
+func parseZDotDirFromZshenv(home string) string {
+	raw, err := os.ReadFile(filepath.Join(home, ".zshenv"))
+	if err != nil {
+		return ""
+	}
+	var found string
+	for _, line := range strings.Split(string(raw), "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		t = strings.TrimPrefix(t, "export ")
+		t = strings.TrimSpace(t)
+		if !strings.HasPrefix(t, "ZDOTDIR=") {
+			continue
+		}
+		val := strings.TrimSpace(strings.TrimPrefix(t, "ZDOTDIR="))
+		if idx := strings.Index(val, " #"); idx >= 0 {
+			val = strings.TrimSpace(val[:idx])
+		}
+		val = strings.Trim(val, `"'`)
+		val = strings.ReplaceAll(val, "${HOME}", home)
+		val = strings.ReplaceAll(val, "$HOME", home)
+		if strings.HasPrefix(val, "~/") {
+			val = filepath.Join(home, val[2:])
+		}
+		if val != "" {
+			found = filepath.Clean(val)
+		}
+	}
+	if found != "" {
+		if fi, err := os.Stat(found); err == nil && fi.IsDir() {
+			return found
+		}
+	}
+	return ""
+}
+
 func zshDotDir(home string) string {
 	if z := strings.TrimSpace(os.Getenv("ZDOTDIR")); z != "" {
 		if fi, err := os.Stat(z); err == nil && fi.IsDir() {
-			return z
+			return filepath.Clean(z)
 		}
+	}
+	if z := parseZDotDirFromZshenv(home); z != "" {
+		return z
 	}
 	return home
 }
@@ -2308,9 +2365,11 @@ func fileExistsNoFollow(p string) bool {
 	return err == nil
 }
 
-// isOnlyOurShellBlock returns true when rcPath is a regular (non-symlink) file
-// that contains our marker and becomes completely empty after stripping our blocks.
-func isOnlyOurShellBlock(rcPath string) bool {
+// isEmptyOrOnlyOurShellBlock returns true when rcPath is a regular (non-symlink) file
+// that is either completely empty/whitespace-only (e.g. a 0-byte leftover left behind when
+// an older v0.9.7/v0.9.8 uninstaller stripped our block during `brew upgrade`) or contains
+// only our marker block.
+func isEmptyOrOnlyOurShellBlock(rcPath string) bool {
 	fi, err := os.Lstat(rcPath)
 	if err != nil || fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() {
 		return false
@@ -2319,42 +2378,48 @@ func isOnlyOurShellBlock(rcPath string) bool {
 	if err != nil {
 		return false
 	}
-	cleaned, removed := stripShellPathBlocks(string(raw))
+	content := string(raw)
+	if strings.TrimSpace(content) == "" {
+		return true
+	}
+	cleaned, removed := stripShellPathBlocks(content)
 	return removed && strings.TrimSpace(cleaned) == ""
 }
 
 // cleanupStrayCreatedRCFiles removes rc files that older versions created unnecessarily
-// (when the file contains nothing besides our marker block).
+// (including 0-byte files left after old v0.9.7/v0.9.8 `shim uninstall --shell` during upgrade).
 func cleanupStrayCreatedRCFiles(home string) {
 	sh := detectLoginShellName(home)
 	zdir := zshDotDir(home)
 
-	// Older versions created ~/.zshrc even when absent; only keep ~/.zshrc if it has user content.
-	zshrc := filepath.Join(zdir, ".zshrc")
-	if isOnlyOurShellBlock(zshrc) {
-		if err := os.Remove(zshrc); err == nil {
-			fmt.Printf("Cleaned up stray %s (contained only old 1password-cli-cache block).\n", zshrc)
-		}
-	}
-
-	// Older versions created ~/.bash_profile unconditionally for bash or prior runs, which shadows
-	// an existing ~/.bash_login or ~/.profile. Remove it if it only has our block AND either the
-	// user isn't on bash or already has ~/.bash_login / ~/.profile.
-	bashProfile := filepath.Join(home, ".bash_profile")
-	if isOnlyOurShellBlock(bashProfile) {
-		hasOtherLogin := fileExistsNoFollow(filepath.Join(home, ".bash_login")) || fileExistsNoFollow(filepath.Join(home, ".profile"))
-		if sh != "bash" || hasOtherLogin {
-			if err := os.Remove(bashProfile); err == nil {
-				fmt.Printf("Cleaned up stray %s (contained only old 1password-cli-cache block).\n", bashProfile)
+	// Older versions created ~/.zshrc even when absent; only keep .zshrc if it has user content.
+	for _, dir := range []string{zdir, home} {
+		zshrc := filepath.Join(dir, ".zshrc")
+		if isEmptyOrOnlyOurShellBlock(zshrc) {
+			if err := os.Remove(zshrc); err == nil {
+				fmt.Printf("Cleaned up stray %s (empty or contained only old 1password-cli-cache block).\n", zshrc)
 			}
 		}
 	}
 
-	// Similarly clean up an empty-except-us ~/.bashrc for non-bash users.
+	// Older versions created ~/.bash_profile unconditionally for bash or prior runs, which shadows
+	// an existing ~/.bash_login or ~/.profile. Remove it if empty or only our block AND either the
+	// user isn't on bash or already has ~/.bash_login / ~/.profile.
+	bashProfile := filepath.Join(home, ".bash_profile")
+	if isEmptyOrOnlyOurShellBlock(bashProfile) {
+		hasOtherLogin := fileExistsNoFollow(filepath.Join(home, ".bash_login")) || fileExistsNoFollow(filepath.Join(home, ".profile"))
+		if sh != "bash" || hasOtherLogin {
+			if err := os.Remove(bashProfile); err == nil {
+				fmt.Printf("Cleaned up stray %s (empty or contained only old 1password-cli-cache block).\n", bashProfile)
+			}
+		}
+	}
+
+	// Similarly clean up an empty-or-ours-only ~/.bashrc for non-bash users.
 	bashrc := filepath.Join(home, ".bashrc")
-	if sh != "bash" && isOnlyOurShellBlock(bashrc) {
+	if sh != "bash" && isEmptyOrOnlyOurShellBlock(bashrc) {
 		if err := os.Remove(bashrc); err == nil {
-			fmt.Printf("Cleaned up stray %s (contained only old 1password-cli-cache block).\n", bashrc)
+			fmt.Printf("Cleaned up stray %s (empty or contained only old 1password-cli-cache block).\n", bashrc)
 		}
 	}
 }
@@ -2363,17 +2428,28 @@ func shellRCPathsForInstall(home string) []string {
 	sh := detectLoginShellName(home)
 	zdir := zshDotDir(home)
 
-	// Zsh startup files on macOS:
-	// - .zshenv: non-interactive scripts, zsh -c, AI agents
-	// - .zprofile: login shells (Terminal tabs, zsh -lc) after /etc/zprofile path_helper
-	// - .zshrc: ONLY when it already exists (in case it runs brew shellenv / mise / asdf)
-	paths := []string{
-		filepath.Join(zdir, ".zshenv"),
-		filepath.Join(zdir, ".zprofile"),
+	seen := make(map[string]struct{})
+	var paths []string
+	add := func(p string) {
+		if _, ok := seen[p]; !ok {
+			seen[p] = struct{}{}
+			paths = append(paths, p)
+		}
 	}
+
+	// Zsh startup files on macOS:
+	// - ~/.zshenv: ALWAYS needed because non-interactive `zsh -c` without pre-set ZDOTDIR reads ~/.zshenv first.
+	// - $ZDOTDIR/.zshenv (if ZDOTDIR != home and already exists): for shells started with ZDOTDIR in env.
+	// - $ZDOTDIR/.zprofile: login shells (Terminal tabs, zsh -lc) after /etc/zprofile path_helper.
+	// - $ZDOTDIR/.zshrc: ONLY when it already exists (in case it runs brew shellenv / mise / asdf).
+	add(filepath.Join(home, ".zshenv"))
+	if zdir != home && fileExistsNoFollow(filepath.Join(zdir, ".zshenv")) {
+		add(filepath.Join(zdir, ".zshenv"))
+	}
+	add(filepath.Join(zdir, ".zprofile"))
 	zshrc := filepath.Join(zdir, ".zshrc")
 	if fileExistsNoFollow(zshrc) {
-		paths = append(paths, zshrc)
+		add(zshrc)
 	}
 
 	// Bash / POSIX login file: pick the first existing file in bash's lookup order so we never
@@ -2391,14 +2467,14 @@ func shellRCPathsForInstall(home string) []string {
 		}
 	}
 	if foundBashLogin != "" {
-		paths = append(paths, foundBashLogin)
+		add(foundBashLogin)
 	} else if sh == "bash" {
-		paths = append(paths, filepath.Join(home, ".bash_profile"))
+		add(filepath.Join(home, ".bash_profile"))
 	}
 
 	bashrc := filepath.Join(home, ".bashrc")
 	if sh == "bash" || fileExistsNoFollow(bashrc) {
-		paths = append(paths, bashrc)
+		add(bashrc)
 	}
 	return paths
 }

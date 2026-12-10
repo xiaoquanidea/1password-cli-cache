@@ -4,6 +4,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -72,6 +73,35 @@ func RestoreSSHAgentDefaults(daemonSockPath string, cfg config.Config) {
 			_ = sshagent.InstallFailoverSymlink(proxySock, upstream)
 		}
 	}
+}
+
+// TerminateLockedDaemon attempts to send SIGTERM to the PID recorded in daemon.lock
+// when the lock is currently held by another process (fallback for sandboxed environments
+// where Unix domain socket connections return EPERM). Returns true if a signal was sent.
+func TerminateLockedDaemon(sockPath string) bool {
+	if sockPath == "" {
+		return false
+	}
+	lockPath := filepath.Join(filepath.Dir(sockPath), "daemon.lock")
+	lf, err := os.OpenFile(lockPath, os.O_RDONLY, 0o600)
+	if err != nil {
+		return false
+	}
+	defer lf.Close()
+	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
+		// Lock was free — no daemon is running.
+		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		return false
+	}
+	raw, err := os.ReadFile(lockPath)
+	if err != nil {
+		return false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pid <= 1 || pid == os.Getpid() {
+		return false
+	}
+	return syscall.Kill(pid, syscall.SIGTERM) == nil
 }
 
 // RestoreSSHAgentDefaultsIfStopped acquires daemon.lock non-blockingly and only restores

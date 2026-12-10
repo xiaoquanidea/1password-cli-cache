@@ -1171,20 +1171,37 @@ final class CacheService: ObservableObject {
         cancelDaemonExitWatcher()
         cancelExpiryNotification()
 
-        _ = await runCLI(["stop"], timeoutSeconds: 4.0)
+        let stopRes = await runCLI(["stop"], timeoutSeconds: 4.0)
+        if stopRes.exitCode != 0 {
+            let sock = status?.socket.isEmpty == false ? status!.socket : defaultSocketPath
+            _ = Self.sendDirectSocketCommand(sockPath: sock, jsonLine: "{\"op\":\"shutdown\"}\n")
+        }
         _ = await runCLI(["ssh-agent", "restore"], timeoutSeconds: 3.0)
         _ = await runCLI(["shim", "uninstall", "--shell"], timeoutSeconds: 4.0)
 
         try? await SMAppService.mainApp.unregister()
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let bundleID = Bundle.main.bundleIdentifier ?? "com.xiaoquanidea.1password-cli-cache"
+        UserDefaults.standard.removePersistentDomain(forName: bundleID)
+        UserDefaults.standard.synchronize()
+
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        let legacyOp = "\(home)/.local/bin/op"
+        if let dest = try? fm.destinationOfSymbolicLink(atPath: legacyOp),
+           dest.contains("1password-cli-cache") {
+            try? fm.removeItem(atPath: legacyOp)
+        }
+
         let pathsToRemove = [
             "\(home)/Library/LaunchAgents/com.xiaoquanidea.1password-cli-cache.app.plist",
+            "\(home)/Library/Preferences/\(bundleID).plist",
             "\(home)/Library/Caches/op-cache",
+            "/tmp/op-cache-\(getuid())",
             "\(home)/.config/1password-cli-cache",
             "\(home)/.local/share/1password-cli-cache",
         ]
         for p in pathsToRemove {
-            try? FileManager.default.removeItem(atPath: p)
+            try? fm.removeItem(atPath: p)
         }
 
         endBusy()
