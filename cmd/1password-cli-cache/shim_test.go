@@ -29,8 +29,8 @@ func TestEnsureAndRemoveShellPath(t *testing.T) {
 
 	gotBytes, _ := os.ReadFile(rc)
 	got := string(gotBytes)
-	if !strings.Contains(got, shimShellMarker) || !strings.Contains(got, shimShellPathLine) {
-		t.Fatalf("expected marker & dedicated shim PATH line in %q", got)
+	if !strings.Contains(got, shimShellMarker) || !strings.Contains(got, shimZshPathLine) {
+		t.Fatalf("expected marker & dedup zsh shim PATH line in %q", got)
 	}
 
 	// 3. Clean removal restores original content byte-for-byte
@@ -54,7 +54,7 @@ func TestEnsureAndRemoveShellPath(t *testing.T) {
 		t.Fatalf("ensureShellPath on manual PATH = (%v, %v), want (true, nil)", added3, err)
 	}
 	afterManualAdd, _ := os.ReadFile(rc)
-	if !strings.HasSuffix(string(afterManualAdd), shimShellMarker+"\n"+shimShellPathLine+"\n") {
+	if !strings.HasSuffix(string(afterManualAdd), shimShellMarker+"\n"+shimZshPathLine+"\n") {
 		t.Fatalf("dedicated shim block must be at END of rc file:\n%s", string(afterManualAdd))
 	}
 	removed2, err := removeShellPath(rc)
@@ -66,7 +66,7 @@ func TestEnsureAndRemoveShellPath(t *testing.T) {
 		t.Fatalf("manual PATH altered after remove:\nGOT:\n%q\nWANT:\n%q", string(manualAfter), manual)
 	}
 
-	// 5. Migrates legacy v0.9.6 block (~/.local/bin) AND repositions it to END after newer brew lines.
+	// 5. Migrates legacy v0.9.6 (~/.local/bin) and v0.9.7 (non-dedup export) blocks to dedup line at END.
 	legacy := shimShellMarker + "\n" + legacyShimShellPathLn + "\n\neval \"$(/opt/homebrew/bin/brew shellenv)\"\n"
 	if err := os.WriteFile(rc, []byte(legacy), 0o644); err != nil {
 		t.Fatal(err)
@@ -80,7 +80,7 @@ func TestEnsureAndRemoveShellPath(t *testing.T) {
 	if strings.Contains(afterMig, legacyShimShellPathLn) {
 		t.Fatalf("legacy ~/.local/bin line should have been migrated away:\n%s", afterMig)
 	}
-	if !strings.HasSuffix(afterMig, shimShellMarker+"\n"+shimShellPathLine+"\n") {
+	if !strings.HasSuffix(afterMig, shimShellMarker+"\n"+shimZshPathLine+"\n") {
 		t.Fatalf("migrated block should be at END of file:\n%s", afterMig)
 	}
 	if _, err := removeShellPath(rc); err != nil {
@@ -89,5 +89,25 @@ func TestEnsureAndRemoveShellPath(t *testing.T) {
 	cleanAfterMig, _ := os.ReadFile(rc)
 	if strings.TrimSpace(string(cleanAfterMig)) != `eval "$(/opt/homebrew/bin/brew shellenv)"` {
 		t.Fatalf("unexpected content after removing migrated block: %q", string(cleanAfterMig))
+	}
+
+	// 6. Bash rc file uses bash-compatible dedup line and removes cleanly.
+	brc := filepath.Join(dir, ".bashrc")
+	if err := os.WriteFile(brc, []byte(shimShellMarker+"\n"+legacyDedicatedPathLn+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := ensureShellPath(brc); err != nil || !changed {
+		t.Fatalf("bash ensureShellPath = (%v, %v), want (true, nil)", changed, err)
+	}
+	bGot, _ := os.ReadFile(brc)
+	if !strings.Contains(string(bGot), shimBashPathLine) || strings.Contains(string(bGot), legacyDedicatedPathLn) {
+		t.Fatalf("expected migrated bash dedup line, got %q", string(bGot))
+	}
+	if removed, err := removeShellPath(brc); err != nil || !removed {
+		t.Fatalf("bash removeShellPath = (%v, %v), want (true, nil)", removed, err)
+	}
+	bAfter, _ := os.ReadFile(brc)
+	if strings.TrimSpace(string(bAfter)) != "" {
+		t.Fatalf("expected empty bashrc after removal, got %q", string(bAfter))
 	}
 }

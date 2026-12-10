@@ -1906,10 +1906,20 @@ func runDoctor(client *cache.Client, sock string) int {
 }
 
 const (
-	shimShellMarker        = "# Added by 1password-cli-cache"
-	shimShellPathLine      = `export PATH="$HOME/.local/share/1password-cli-cache/bin:$PATH"`
-	legacyShimShellPathLn  = `export PATH="$HOME/.local/bin:$PATH"`
+	shimShellMarker       = "# Added by 1password-cli-cache"
+	shimZshPathLine       = `path=("$HOME/.local/share/1password-cli-cache/bin" ${path:#"$HOME/.local/share/1password-cli-cache/bin"}); export PATH`
+	shimBashPathLine      = `_op_d="$HOME/.local/share/1password-cli-cache/bin"; PATH=":$PATH:"; PATH="$_op_d${PATH//":$_op_d:"/:}"; PATH="${PATH%:}"; export PATH; unset _op_d`
+	legacyDedicatedPathLn = `export PATH="$HOME/.local/share/1password-cli-cache/bin:$PATH"`
+	legacyShimShellPathLn = `export PATH="$HOME/.local/bin:$PATH"`
 )
+
+func shimPathLineForRC(rcPath string) string {
+	base := filepath.Base(rcPath)
+	if strings.Contains(base, "bash") {
+		return shimBashPathLine
+	}
+	return shimZshPathLine
+}
 
 func dedicatedShimDir(home string) string {
 	return filepath.Join(home, ".local", "share", "1password-cli-cache", "bin")
@@ -2152,7 +2162,7 @@ func ensureShellPath(rcPath string) (bool, error) {
 		b.WriteByte('\n')
 	}
 	b.WriteString(shimShellMarker + "\n")
-	b.WriteString(shimShellPathLine + "\n")
+	b.WriteString(shimPathLineForRC(rcPath) + "\n")
 	desired := b.String()
 	if desired == orig {
 		return false, nil
@@ -2180,7 +2190,10 @@ func stripShellPathBlocks(content string) (string, bool) {
 			removed = true
 			if i+1 < len(lines) {
 				nextTrim := strings.TrimSpace(lines[i+1])
-				if nextTrim == shimShellPathLine || nextTrim == legacyShimShellPathLn {
+				if nextTrim == shimZshPathLine ||
+					nextTrim == shimBashPathLine ||
+					nextTrim == legacyDedicatedPathLn ||
+					nextTrim == legacyShimShellPathLn {
 					i++
 				}
 			}
