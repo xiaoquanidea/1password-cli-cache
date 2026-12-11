@@ -835,7 +835,7 @@ final class CacheService: ObservableObject {
                 } else if let snap = decoded.snapshot, snap.active {
                     let lockHint = snap.keepOnLock ? t("，锁屏期间保留", ", kept across screen lock") : ""
                     showFeedback(
-                        t("预授权就绪：已加密装入 \(snap.itemCount) 条凭据\(lockHint)", "Pre-Auth ready: \(snap.itemCount) items cached in RAM\(lockHint)"),
+                        t("提前授权完成：已缓存 \(snap.itemCount) 条密码\(lockHint)", "Pre-Auth ready: \(snap.itemCount) items cached\(lockHint)"),
                         isError: false
                     )
                 }
@@ -1040,7 +1040,7 @@ final class CacheService: ObservableObject {
         await refresh()
         if !silent {
             if res.exitCode == 0 {
-                showFeedback(t("已清空全部加密缓存并轮换内存密钥", "Cleared all cached secrets and rotated RAM key"), isError: false)
+                showFeedback(t("已清空全部缓存", "Cleared all cached secrets"), isError: false)
             } else {
                 showFeedback(t("清空失败：\(res.stderr)", "Clear failed: \(res.stderr)"), isError: true)
             }
@@ -1066,7 +1066,7 @@ final class CacheService: ObservableObject {
         cancelExpiryNotification()
         let res = await runCLI(["stop"])
         await refresh()
-        showFeedback(res.exitCode == 0 ? t("后台服务已停止并擦除密钥", "Background service stopped & keys shredded") : t("停止失败：\(res.stderr)", "Stop failed: \(res.stderr)"), isError: res.exitCode != 0)
+        showFeedback(res.exitCode == 0 ? t("已停止缓存服务并清空内存", "Caching service stopped & memory cleared") : t("停止失败：\(res.stderr)", "Stop failed: \(res.stderr)"), isError: res.exitCode != 0)
     }
 
     func restartDaemon() async {
@@ -1090,7 +1090,7 @@ final class CacheService: ObservableObject {
         await refresh(checkOpVersion: true)
         if res.exitCode == 0 {
             showFeedback(
-                t("已将专用 op 缓存目录写入终端配置，重开终端后生效", "Updated shell PATH with dedicated op shim; open a new terminal to apply"),
+                t("已修复终端配置，新开一个终端窗口即可生效", "Terminal setup repaired — open a new terminal window to apply"),
                 isError: false
             )
         } else {
@@ -1418,10 +1418,10 @@ final class CacheService: ObservableObject {
         guard fireIn > 5.0 else { return }
 
         let content = UNMutableNotificationContent()
-        content.title = t("1Password CLI Cache 预授权即将到期", "1Password CLI Cache Pre-Auth Expiring Soon")
+        content.title = t("1Password CLI Cache 提前授权即将到期", "1Password CLI Cache Pre-Auth Expiring Soon")
         content.body = t(
-            "当前加密内存索引（\(snap.itemCount) 条）将在约 15 分钟后自动销毁；再次点击一键提前授权会自动增量续期，约 1 秒完成。",
-            "Your encrypted RAM index (\(snap.itemCount) items) will expire in ~15 minutes. Click Pre-Authorize to renew incrementally in ~1s."
+            "提前授权的 \(snap.itemCount) 条密码将在约 15 分钟后过期；再点一下「一键提前授权」约 1 秒即可续期。",
+            "Your \(snap.itemCount) pre-authorized items expire in ~15 min. Click Pre-Authorize to renew in ~1s."
         )
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval: fireIn, repeats: false)
         let req = UNNotificationRequest(identifier: "preauth-expiring", content: content, trigger: trigger)

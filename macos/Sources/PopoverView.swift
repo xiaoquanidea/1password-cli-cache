@@ -109,7 +109,7 @@ struct PopoverView: View {
 
     private var controlCenterTiles: some View {
         let preauthSubtitle: String = {
-            if service.isPreauthRunning { return service.t("正在装载…", "Loading…") }
+            if service.isPreauthRunning { return service.t("正在载入…", "Loading…") }
             if let snap = service.status?.snapshot, snap.active {
                 let dur = formatShortDuration(snap.remainingSeconds)
                 return service.t("\(snap.itemCount) 条 · \(dur)", "\(snap.itemCount) items · \(dur)")
@@ -398,11 +398,11 @@ struct PopoverView: View {
             }
 
             Menu(service.t("退出", "Quit")) {
-                Button(service.t("仅退出菜单栏（后台缓存继续）", "Close Menu Bar Only (Keep Daemon)")) {
+                Button(service.t("仅隐藏菜单栏（后台继续缓存）", "Hide Menu Bar Only (Keep Caching)")) {
                     service.keepDaemonOnTerminate = true
                     NSApplication.shared.terminate(nil)
                 }
-                Button(service.t("退出并停止服务（恢复默认 SSH 配置）", "Quit & Stop Service (Restore SSH)")) {
+                Button(service.t("完全退出并停止缓存", "Quit & Stop Caching")) {
                     service.stopDaemonAndQuit()
                 }
             }

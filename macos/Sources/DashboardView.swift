@@ -1644,7 +1644,7 @@ struct DashboardView: View {
                     VStack(alignment: .leading, spacing: 16) {
                         if !filteredOnDemand.isEmpty {
                             VStack(alignment: .leading, spacing: 7) {
-                                sectionHeader(service.t("单条读取缓存（\(filteredOnDemand.count)）", "On-Demand Cache (\(filteredOnDemand.count))"))
+                                sectionHeader(service.t("单条临时缓存（\(filteredOnDemand.count)）", "Single-Item Cache (\(filteredOnDemand.count))"))
 
                                 translucentGlassList {
                                     LazyVStack(spacing: 0) {
@@ -1673,7 +1673,7 @@ struct DashboardView: View {
                         if let snap, snap.active {
                             VStack(alignment: .leading, spacing: 7) {
                                 HStack(spacing: 8) {
-                                    sectionHeader(service.t("提前授权缓存（\(filteredSnap.count) / \(snap.itemCount)）", "Pre-Authorized Index (\(filteredSnap.count) / \(snap.itemCount))"))
+                                    sectionHeader(service.t("提前授权缓存（\(filteredSnap.count) / \(snap.itemCount)）", "Pre-Authorized Cache (\(filteredSnap.count) / \(snap.itemCount))"))
                                     if snap.keepOnLock {
                                         quietTag(service.t("锁屏后继续生效", "Kept on lock"))
                                     }
@@ -2209,14 +2209,14 @@ struct DashboardView: View {
                     translucentGlassList {
                         VStack(spacing: 0) {
                             settingsRow(
-                                title: service.t("临时单条保留时长", "On-Demand Entry TTL"),
+                                title: service.t("临时单条保留时长", "Single-Item Cache Duration"),
                                 subtitle: service.t(
-                                    "没点提前授权时，平时脚本临时查到某一条后顺手记住 \(formatShortDuration(service.config.ttlSeconds))",
-                                    "Caches individual ad-hoc op reads for \(formatShortDuration(service.config.ttlSeconds)) when not pre-authorized"
+                                    "未点提前授权时，脚本查到某条密码后会顺手记住 \(formatShortDuration(service.config.ttlSeconds))",
+                                    "Remembers individual passwords read by scripts for \(formatShortDuration(service.config.ttlSeconds)) when not pre-authorized"
                                 ),
                                 hint: service.t(
-                                    "管「没点一键提前授权」（或查到不在提前授权范围内条目）时的按需缓存。\n\n例如脚本临时读了一条密码并按了 1 次指纹，接下来在设定时长内再次读取这一条不再弹窗。\n\n它和「提前授权有效时长」分开计算，互不覆盖。",
-                                    "Applies to ad-hoc single-item op reads outside the pre-authorized batch.\n\nTracked independently from Pre-Auth Duration."
+                                    "控制「按需单条缓存」的有效期（即未开启一键提前授权，或读取到范围外条目时的临时记忆时长）。\n\n脚本查到一条密码并验证 1 次指纹后，在设定时长内再次读取这一条不再弹窗。\n\n与「提前授权有效时长」分开计算，互不影响。",
+                                    "Controls TTL for ad-hoc single-item op reads outside the pre-authorized batch.\n\nTracked independently from Pre-Auth Duration."
                                 )
                             ) {
                                 TahoeSegmentedControl(
@@ -2301,15 +2301,15 @@ struct DashboardView: View {
                                 insetDivider
 
                                 settingsRow(
-                                    title: service.t("SSH 路由模式", "SSH Routing Mode"),
+                                    title: service.t("SSH 代理方式", "SSH Routing"),
                                     subtitle: service.config.sshAgentMode == "direct"
                                         ? (service.launchAtLogin
-                                            ? service.t("使用 Host * 规则，兼容 tssh 等非 OpenSSH 客户端；停止时自动软链回退", "Uses Host * for tssh & non-OpenSSH clients; failover symlink on stop")
-                                            : service.t("使用 Host * 规则兼容 tssh；建议开启上方「开机自动启动」防止断电重启后失联", "Uses Host * for tssh; enabling Launch at Login is recommended for reboot recovery"))
-                                        : service.t("使用 OpenSSH Match exec 动态条件，应用未运行时自动回退 1Password", "Uses OpenSSH Match exec; auto-falls back to 1Password whenever App is stopped"),
+                                            ? service.t("适合 tssh 等第三方 SSH 工具，本应用退出时自动恢复原配置", "For tssh and third-party SSH clients; automatically restores config on quit")
+                                            : service.t("适合 tssh 等第三方 SSH 工具；建议开启上方「开机自动启动」防止重启后失联", "For tssh and third-party SSH clients; enabling Launch at Login is recommended for reboot recovery"))
+                                        : service.t("适合系统自带 ssh / git，本应用关闭或异常时自动切回 1Password", "Best for built-in ssh / git; automatically falls back to 1Password if this App stops"),
                                     hint: service.t(
-                                        "• OpenSSH 动态（推荐）：只对标准 OpenSSH 生效，崩溃或强制退出也能零延迟回退 1Password。\n• 兼容模式（tssh）：写入 Host * 直接指向代理 Socket，兼容 trzsz-ssh（tssh）等第三方 SSH 客户端；正常退出时还原配置并挂 failover 软链，若硬断电重启未开自启可运行 1password-cli-cache ssh-agent restore 恢复。",
-                                        "• OpenSSH (Recommended): Uses Match exec for instant fallback even on hard crash, but requires OpenSSH.\n• Direct (tssh): Writes Host * for trzsz-ssh (tssh) & other clients; restores config + failover symlink on stop. After a hard power loss, launch the App or run '1password-cli-cache ssh-agent restore'."
+                                        "技术原理说明：\n• 标准（推荐）：在 ~/.ssh/config 中使用 OpenSSH Match exec 动态规则，每次连接实时检测进程是否存活，即使崩溃或强制退出也能零延迟自动回退 1Password。\n• 兼容更多工具：写入 Host * 直接指向代理 Socket，兼容 trzsz-ssh（tssh）等不识别 Match exec 的第三方客户端；退出时自动还原配置并挂故障转移软链（若硬断电重启且未开自启，打开 App 或运行 1password-cli-cache ssh-agent restore 即可恢复）。",
+                                        "How it works:\n• Standard (Recommended): Uses OpenSSH Match exec rules in ~/.ssh/config for instant fallback to 1Password even on hard crash.\n• Compatible: Writes Host * pointing to the proxy socket so trzsz-ssh (tssh) and other non-OpenSSH clients also use the cache; restores config + failover symlink on exit. After a hard power loss, launch the App or run '1password-cli-cache ssh-agent restore'."
                                     )
                                 ) {
                                     TahoeSegmentedControl(
@@ -2320,18 +2320,18 @@ struct DashboardView: View {
                                                     await service.updateConfig(
                                                         sshAgentMode: newMode,
                                                         notice: newMode == "direct"
-                                                            ? service.t("已切换为兼容模式（Host * · 支持 tssh）", "Switched to Direct mode (Host * · tssh compatible)")
-                                                            : service.t("已切换为 OpenSSH 动态模式（Match exec）", "Switched to OpenSSH Match exec mode")
+                                                            ? service.t("已切换为「兼容更多工具」模式", "Switched to Compatible SSH routing")
+                                                            : service.t("已切换为「标准（推荐）」模式", "Switched to Standard SSH routing")
                                                     )
                                                 }
                                             }
                                         ),
                                         options: [
-                                            ("match", service.t("OpenSSH 动态", "OpenSSH")),
-                                            ("direct", service.t("兼容 (tssh)", "Direct (tssh)")),
+                                            ("match", service.t("标准（推荐）", "Standard")),
+                                            ("direct", service.t("兼容更多工具", "Compatible")),
                                         ]
                                     )
-                                    .frame(width: 240)
+                                    .frame(width: 252)
                                 }
 
                                 if let sc = service.status?.sshClient, !sc.kind.isEmpty && sc.kind != "openssh" && service.config.sshAgentMode != "direct" {
@@ -2342,18 +2342,18 @@ struct DashboardView: View {
                                             .font(.system(size: 12.5))
                                             .foregroundStyle(.orange)
                                         Text(service.t(
-                                            "检测到当前 PATH 的 ssh 为 \(sc.kind)（\(sc.path)），会跳过 Match exec 绕过缓存",
-                                            "Detected non-OpenSSH client (\(sc.kind) at \(sc.path)) — skips Match exec and bypasses cache"
+                                            "检测到终端默认 ssh 是 \(sc.kind)，当前标准模式会绕过缓存继续弹指纹",
+                                            "Your default ssh client is \(sc.kind), which bypasses Standard mode"
                                         ))
                                         .font(.system(size: 11.5))
                                         .foregroundStyle(.primary)
                                         .fixedSize(horizontal: false, vertical: true)
                                         Spacer(minLength: 8)
-                                        Button(service.t("切换兼容模式", "Use Direct Mode")) {
+                                        Button(service.t("切换为兼容模式", "Switch to Compatible")) {
                                             Task {
                                                 await service.updateConfig(
                                                     sshAgentMode: "direct",
-                                                    notice: service.t("已切换为兼容模式（Host * · 支持 tssh）", "Switched to Direct mode (Host * · tssh compatible)")
+                                                    notice: service.t("已切换为「兼容更多工具」模式", "Switched to Compatible SSH routing")
                                                 )
                                             }
                                         }
@@ -2379,9 +2379,9 @@ struct DashboardView: View {
                             insetDivider
 
                             settingsRow(
-                                title: service.t("自定义保留时长", "Custom On-Demand TTL"),
-                                subtitle: service.t("支持如 90m、6h 等自定义时长", "Supports custom durations like 90m or 6h"),
-                                hint: service.t("为「临时单条保留时长」设置上方预设之外的自定义时间（如 45m、6h，最长 24h）。", "Set a custom duration for on-demand single-item cache (e.g. 45m, 6h, up to 24h).")
+                                title: service.t("自定义保留时长", "Custom Duration"),
+                                subtitle: service.t("输入上方预设之外的时间，如 90m、6h", "Enter a custom duration such as 90m or 6h"),
+                                hint: service.t("为「临时单条保留时长」设置上方预设之外的自定义时间（支持 m/h/s，最长 24h）。仅影响按需单条缓存，不影响一键提前授权。", "Set a custom TTL for ad-hoc single-item cache (supports m/h/s, up to 24h). Does not change Pre-Auth duration.")
                             ) {
                                 HStack(spacing: 8) {
                                     TextField(service.t("如 6h / 90m", "e.g. 6h / 90m"), text: $customTTLInput)
@@ -2403,9 +2403,9 @@ struct DashboardView: View {
                             insetDivider
 
                             settingsRow(
-                                title: service.t("条目列表缓存时长", "List Command TTL"),
-                                subtitle: service.t("列出条目或保险库（如 op item list）时的缓存时间", "Cache duration for listing commands such as op item list and op vault list"),
-                                hint: service.t("控制 op item list、op vault list 这类目录列举命令的缓存有效期，避免自动化脚本反复查列表时触发弹窗。", "Controls cache lifetime for directory listing commands so automated loops don't repeatedly prompt.")
+                                title: service.t("列表查询缓存时长", "List Cache Duration"),
+                                subtitle: service.t("记住「有哪些条目/保险库」查询结果的时长", "How long to remember vault and item listing results"),
+                                hint: service.t("控制 op item list、op vault list 这类目录列举命令的按需缓存有效期，避免自动化脚本反复查列表时频繁触发弹窗。", "Controls cache TTL for directory listing commands (op item list, op vault list) so automated loops don't repeatedly prompt.")
                             ) {
                                 TahoeSegmentedControl(
                                     selection: Binding(
@@ -2433,8 +2433,8 @@ struct DashboardView: View {
 
                             settingsRow(
                                 title: service.t("多任务同时验证的等待上限", "Concurrent Wait Timeout"),
-                                subtitle: service.t("多个脚本同时读取同一条密码并触发指纹时，其余任务最多等待多久", "Max time concurrent scripts wait for a single Touch ID leader before timing out"),
-                                hint: service.t("当多个并发脚本同时查同一条未缓存密码时，系统只会弹 1 次指纹；其余任务会排队等待首个任务完成并直接复用结果，此项设置最长等待时间。", "Deduplicates concurrent reads of the same uncached item into one Touch ID prompt while peers wait.")
+                                subtitle: service.t("多个脚本同时查同一条密码时合并为 1 次指纹，其余任务最多等几秒", "Merges concurrent reads of the same uncached item into one Touch ID prompt and waits up to this long"),
+                                hint: service.t("底层采用单飞合并（single-flight）机制：当多个并发脚本同时查同一条未缓存密码时，系统只会弹 1 次指纹；其余任务排队等待首个任务完成并直接复用结果，此项设置最长等待时间。", "Uses single-flight deduplication: concurrent reads of the same uncached item trigger only one Touch ID prompt while peers wait up to this timeout and share the result.")
                             ) {
                                 TahoeSegmentedControl(
                                     selection: Binding(
@@ -2461,9 +2461,9 @@ struct DashboardView: View {
                             insetDivider
 
                             settingsRow(
-                                title: service.t("最多缓存条目数", "Max On-Demand Entries"),
-                                subtitle: service.t("超出数量上限后会自动淘汰最早的普通缓存", "Oldest on-demand entries are evicted automatically via LRU when exceeded"),
-                                hint: service.t("限制「临时单条缓存」最多保留多少条记录（达到上限后按 LRU 自动淘汰最早的一条）。不影响「一键提前授权」载入的整批条目数量。", "Caps ad-hoc on-demand cache entries via LRU; does not limit Pre-Authorize batch size.")
+                                title: service.t("最多保留条数", "Max Single-Item Entries"),
+                                subtitle: service.t("临时单条缓存超出数量上限后，自动淘汰最早未用的记录", "Maximum ad-hoc cached items kept in memory before oldest entries are evicted"),
+                                hint: service.t("限制「临时单条缓存」最多保留多少条记录（达到上限后按 LRU 最近最少使用策略自动淘汰）。不影响「一键提前授权」载入的整批条目数量。", "Caps ad-hoc single-item cache entries using LRU eviction; does not limit Pre-Authorize batch size.")
                             ) {
                                 TahoeSegmentedControl(
                                     selection: Binding(
@@ -2524,14 +2524,14 @@ struct DashboardView: View {
                     sectionHeader(service.t("卸载与清理", "Uninstall"))
                     translucentGlassList {
                         settingsRow(
-                            title: service.t("清理全部系统配置并退出", "Clean Up All Integrations & Quit"),
+                            title: service.t("卸载前一键清理并退出", "Clean Up Before Uninstalling"),
                             subtitle: service.t(
-                                "删除 App 前点此：自动移除 Shell PATH、还原 ~/.ssh/config、关闭开机自启并清空配置目录",
-                                "Run before dragging App to Trash: removes shell PATH hooks, restores ~/.ssh/config, disables launch at login, and clears local config"
+                                "准备把 App 移入废纸篓前点此：自动清除终端配置、SSH 规则、开机自启和本地设置，做到零残留",
+                                "Click before dragging App to Trash to remove shell hooks, SSH rules, login item, and local settings with zero residue"
                             ),
                             hint: service.t(
-                                "如果用 brew uninstall 1password-cli-cache 卸载会自动清理；如果你习惯直接把 App 拖进废纸篓，先点此按钮可确保零残留。",
-                                "Homebrew uninstall cleans automatically. Use this button before dragging the App to Trash to guarantee zero leftover files."
+                                "清理范围包括：\n• 停止后台服务并还原 ~/.ssh/config\n• 移除 ~/.zshenv、~/.zprofile、~/.zshrc、~/.profile 中的单行引用与 ~/.local/share/1password-cli-cache\n• 取消开机自启并删除 ~/.config/1password-cli-cache 与本应用偏好设置\n\n注：如果你用 brew uninstall 1password-cli-cache 卸载，系统会自动执行清理。",
+                                "Removes:\n• Stops background service & restores ~/.ssh/config\n• Strips shell rc hooks & deletes ~/.local/share/1password-cli-cache\n• Disables Login Item and removes ~/.config/1password-cli-cache & app preferences\n\nNote: `brew uninstall 1password-cli-cache` cleans up automatically."
                             )
                         ) {
                             Button(role: .destructive) {
@@ -2751,8 +2751,8 @@ struct DashboardView: View {
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.orange)
             Text(service.t(
-                "~/.ssh/config 中的 SSH 代理路由规则缺失（可能被其他工具覆盖），ssh / git 当前将绕过缓存",
-                "SSH routing rule missing from ~/.ssh/config — ssh/git is currently bypassing cache"
+                "SSH 代理配置缺失（可能被其他工具改写），当前 ssh / git 会绕过缓存继续弹指纹",
+                "SSH proxy rule is missing (possibly overwritten by another tool) — ssh / git will bypass cache"
             ))
             .font(.system(size: 12))
             Spacer()
@@ -2772,12 +2772,12 @@ struct DashboardView: View {
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.orange)
             Text(service.t(
-                "终端 PATH 当前优先命中 \(conflictPath)（绕过了缓存代理）",
-                "Shell PATH currently resolves 'op' to \(conflictPath) (bypassing cache)"
+                "终端当前会直接调用系统里的 op（\(conflictPath)），暂时绕过了缓存",
+                "Terminal currently runs \(conflictPath) directly, bypassing cache"
             ))
             .font(.system(size: 12))
             Spacer()
-            Button(service.t("修复 PATH", "Fix PATH")) { Task { await service.fixOpPathShim() } }
+            Button(service.t("一键修复", "Fix Now")) { Task { await service.fixOpPathShim() } }
                 .modifier(TahoeRegularButtonModifier())
                 .controlSize(.regular)
                 .disabled(service.isBusy)
@@ -2793,8 +2793,8 @@ struct DashboardView: View {
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.orange)
             Text(service.t(
-                "检测到 1Password CLI 已更新：\(oldVer) → \(newVer)（新增命令将自动直接调用官方 op）",
-                "1Password CLI updated: \(oldVer) → \(newVer) (new commands pass through automatically)"
+                "1Password 命令行已更新（\(oldVer) → \(newVer)），新功能会自动交由官方直接处理",
+                "1Password CLI updated (\(oldVer) → \(newVer)); new commands pass through automatically"
             ))
                 .font(.system(size: 12))
             Spacer()
@@ -3102,23 +3102,23 @@ struct DashboardView: View {
                 let n = service.status?.sshAgentKeys ?? 0
                 if n > 0 {
                     return service.t(
-                        "代理运行中 · 已缓存 \(n) 把 SSH 密钥（仅本应用运行时生效，退出或崩溃自动走 1Password 默认代理；关闭开关即彻底还原 ~/.ssh/config）",
-                        "Agent active · \(n) SSH key\(n == 1 ? "" : "s") cached (active only while App runs; auto-falls back to 1Password on exit)"
+                        "已生效 · 已缓存 \(n) 把密钥，连 SSH / Git 时不再弹指纹",
+                        "Active · \(n) SSH key\(n == 1 ? "" : "s") cached for prompt-free ssh / git"
                     )
                 }
                 return service.t(
-                    "代理运行中（点「一键提前授权」后生效）；未运行本应用时自动走 1Password，关闭开关彻底还原 ~/.ssh/config",
-                    "Agent ready (run Pre-Authorize to load SSH keys); falls back to 1Password when stopped"
+                    "已就绪 · 点「一键提前授权」载入 SSH 密钥后即可免弹窗",
+                    "Ready · click Pre-Authorize to load your SSH keys"
                 )
             }
             return service.t(
-                "等待后台服务启动；未运行本应用时自动走 1Password 默认代理",
-                "Waiting for daemon; falls back to 1Password default SSH agent when stopped"
+                "等待后台服务启动；未运行时自动回退到 1Password 原生代理",
+                "Waiting for service; falls back to 1Password automatically when stopped"
             )
         }
         return service.t(
-            "仅在本应用运行时自动接管 ssh / git 免弹指纹（原 1Password 配置不动，退出/崩溃自动回退）；关闭开关彻底还原 ~/.ssh/config",
-            "Dynamically routes ssh / git through cached keys only while this App runs; restores ~/.ssh/config cleanly when off"
+            "开启后，用 ssh / git 时也会复用缓存免弹指纹；关闭后自动还原原配置",
+            "Reuse cached SSH keys for ssh / git without Touch ID prompts; restores cleanly when off"
         )
     }
 
