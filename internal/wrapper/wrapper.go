@@ -68,13 +68,18 @@ func Run(opts Options) int {
 	}
 
 	// Even when caching is paused (cfg.Enabled == false), mutating commands MUST still
-	// clear any existing daemon entries so stale secrets never resurrect on re-enable.
+	// invalidate affected daemon entries so stale secrets never resurrect on re-enable.
 	if decision.Action == classify.ActionMutate {
 		code := runSubprocess(opts, opts.Stdout)
 		if opts.Client != nil {
-			_, _ = opts.Client.ClearWithReason("写操作自动失效 (" + decision.Summary + ")")
+			_, _ = opts.Client.InvalidateMutation(
+				decision.MutateKind,
+				decision.MutateTarget,
+				decision.MutateVault,
+				"写操作自动失效 ("+decision.Summary+")",
+			)
 			if opts.Debug {
-				fmt.Fprintln(opts.Stderr, "[1password-cli-cache] invalidated cache after mutating command")
+				fmt.Fprintf(opts.Stderr, "[1password-cli-cache] invalidated cache after mutating command (kind=%s target=%q)\n", decision.MutateKind, decision.MutateTarget)
 			}
 		}
 		return code
@@ -89,6 +94,37 @@ func Run(opts Options) int {
 
 	if decision.Action == classify.ActionCacheable {
 		return runCacheable(opts, cfg, decision)
+	}
+
+	// Forced bypass reads (`OP_NO_CACHE=1` / `--cache=false`):
+	// - On `item get` / `read`: after real `op` succeeds, evict the stale item from RAM so
+	//   subsequent normal `op` calls never fall back to the old password.
+	// - On `item list` (JSON): passively reconcile fresh version/updated_at metadata against
+	//   the active snapshot with zero extra Touch ID prompts!
+	if decision.BypassCache && opts.Client != nil {
+		if decision.BypassTarget != "" {
+			code := runSubprocess(opts, opts.Stdout)
+			if code == 0 {
+				_, _ = opts.Client.InvalidateMutation(
+					"bypass_read",
+					decision.BypassTarget,
+					decision.BypassVault,
+					"穿透读取刷新缓存 ("+decision.Summary+")",
+				)
+			}
+			return code
+		}
+		if decision.CmdKey == "item list" {
+			capBuf := &cappedBuffer{limit: cfg.MaxEntryBytes}
+			multiOut := io.MultiWriter(opts.Stdout, capBuf)
+			code := runSubprocess(opts, multiOut)
+			captured := capBuf.buf.Bytes()
+			defer zeroSlice(captured)
+			if code == 0 && !capBuf.exceeded {
+				maybeReconcileItemList(opts, captured)
+			}
+			return code
+		}
 	}
 
 	return runPassthrough(opts)
@@ -184,6 +220,12 @@ func runCacheable(opts Options, cfg config.Config, decision classify.Decision) i
 	captured := capBuf.buf.Bytes()
 	defer zeroSlice(captured)
 
+	// Passively reconcile any fresh real `op item list --format json` output against the active
+	// snapshot (0 extra Touch ID prompts!) to auto-evict remotely modified/deleted items.
+	if code == 0 && !capBuf.exceeded && decision.CmdKey == "item list" {
+		maybeReconcileItemList(opts, captured)
+	}
+
 	if code == 0 && !capBuf.exceeded &&
 		!classify.ContainsOTPOutput(decision.CmdKey, captured) &&
 		!classify.ContainsExcludedCategoryOutput(decision.CmdKey, captured) {
@@ -268,6 +310,59 @@ func enrichTargetHint(cmdKey, fallbackHint string, stdout []byte) string {
 		}
 	}
 	return fallbackHint
+}
+
+// maybeReconcileItemList passively extracts non-sensitive item metadata (ID, version, updated_at)
+// from a completed real `op item list --format json` run and sends it to the daemon so remotely
+// edited/deleted items in 1Password Desktop/Web/Mobile are auto-evicted with zero extra prompts.
+func maybeReconcileItemList(opts Options, stdout []byte) {
+	if opts.Client == nil {
+		return
+	}
+	trimmed := bytes.TrimSpace(stdout)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return
+	}
+	// Never reconcile archived lists or filtered-by-category/tags/favorite lists as full deletions.
+	vaultFilter := strings.TrimSpace(envValue(opts.Env, "OP_VAULT"))
+	hasNarrowFilter := false
+	for i := 0; i < len(opts.Args); i++ {
+		arg := opts.Args[i]
+		if arg == "--" {
+			break
+		}
+		if arg == "--include-archive" || strings.HasPrefix(arg, "--include-archive=") {
+			return
+		}
+		if arg == "--favorite" || strings.HasPrefix(arg, "--favorite=") ||
+			arg == "--categories" || strings.HasPrefix(arg, "--categories=") ||
+			arg == "--tags" || strings.HasPrefix(arg, "--tags=") {
+			hasNarrowFilter = true
+			continue
+		}
+		if arg == "--vault" && i+1 < len(opts.Args) {
+			i++
+			vaultFilter = strings.TrimSpace(opts.Args[i])
+		} else if strings.HasPrefix(arg, "--vault=") {
+			vaultFilter = strings.TrimSpace(strings.TrimPrefix(arg, "--vault="))
+		}
+	}
+	summaries, err := vaultindex.ParseItemSummaries(trimmed)
+	if err != nil {
+		return
+	}
+	// Strip SummaryJSON before sending over IPC so payload stays tiny and strictly metadata-only.
+	slim := make([]vaultindex.ItemMeta, 0, len(summaries))
+	for _, s := range summaries {
+		s.SummaryJSON = nil
+		slim = append(slim, s)
+	}
+	isFull := !hasNarrowFilter && vaultFilter == ""
+	reconcileVault := ""
+	if !hasNarrowFilter && vaultFilter != "" {
+		reconcileVault = vaultFilter
+	}
+	_, _ = opts.Client.ReconcileList(slim, reconcileVault, isFull)
 }
 
 func effectiveTTL(opts Options, cfg config.Config, decision classify.Decision) time.Duration {

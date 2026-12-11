@@ -37,11 +37,17 @@ func (a Action) String() string {
 
 // Decision captures the classification outcome and non-sensitive command label.
 type Decision struct {
-	Action     Action
-	CmdKey     string // e.g. "item get", "item list", "read", "whoami", or "" for unknown
-	IsList     bool   // true for list/whoami queries that should use the shorter list TTL
-	Summary    string // strictly non-sensitive command label (never secrets or unknown flag args)
-	TargetHint string // non-sensitive identifier (item name/ID or op:// ref, never secret value)
+	Action       Action
+	CmdKey       string // e.g. "item get", "item list", "read", "whoami", or "" for unknown
+	IsList       bool   // true for list/whoami queries that should use the shorter list TTL
+	Summary      string // strictly non-sensitive command label (never secrets or unknown flag args)
+	TargetHint   string // non-sensitive identifier (item name/ID or op:// ref, never secret value)
+	MutateKind   string // "item_create", "item_edit", "item_delete", "item_move", or "full"
+	MutateTarget string // non-sensitive item ID or title for single-item mutations
+	MutateVault  string // optional --vault value for single-item mutations
+	BypassCache  bool   // true when cache was explicitly bypassed on a read command (OP_NO_CACHE=1 / --cache=false)
+	BypassTarget string // non-sensitive item ID/title extracted from bypassed read/item get
+	BypassVault  string // optional vault extracted from bypassed read/item get
 }
 
 type flagKind int
@@ -282,7 +288,7 @@ func Analyze(args []string, env []string) Decision {
 		return Decision{Action: ActionPassthrough, Summary: "op " + cmd}
 	}
 	if mutatingTopLevel[cmd] {
-		return Decision{Action: ActionMutate, CmdKey: cmd, Summary: "op " + cmd}
+		return Decision{Action: ActionMutate, CmdKey: cmd, Summary: "op " + cmd, MutateKind: "full"}
 	}
 
 	var cmdKey string
@@ -328,7 +334,15 @@ func Analyze(args []string, env []string) Decision {
 			return Decision{Action: ActionPassthrough, CmdKey: pair, Summary: "op " + pair}
 		}
 		if mutatingSubcommands[sub] {
-			return Decision{Action: ActionMutate, CmdKey: pair, Summary: "op " + pair}
+			kind, target, vault := parseItemMutation(pair, args[subIdx+1:], env)
+			return Decision{
+				Action:       ActionMutate,
+				CmdKey:       pair,
+				Summary:      "op " + pair,
+				MutateKind:   kind,
+				MutateTarget: target,
+				MutateVault:  vault,
+			}
 		}
 		if !knownReadOnlySubcommands[sub] {
 			// Handle known 3-word read-only commands in op 2.43.0 (e.g. `op vault user list`,
@@ -342,7 +356,7 @@ func Analyze(args []string, env []string) Decision {
 			if cmd == "plugin" {
 				return Decision{Action: ActionPassthrough, CmdKey: pair, Summary: "op " + pair}
 			}
-			return Decision{Action: ActionMutate, CmdKey: pair, Summary: "op " + pair}
+			return Decision{Action: ActionMutate, CmdKey: pair, Summary: "op " + pair, MutateKind: "full"}
 		}
 		cmdKey = pair
 		restStart = subIdx + 1
@@ -351,8 +365,18 @@ func Analyze(args []string, env []string) Decision {
 	}
 
 	// Now that mutating commands have already been handled above, apply read bypass.
+	// Extract non-sensitive target/vault on bypassed `read`/`item get` so the wrapper can
+	// evict stale cached entries after a forced bypass read succeeds.
 	if bypassCache {
-		return Decision{Action: ActionPassthrough, CmdKey: cmdKey, Summary: "op " + cmdKey}
+		bt, bv := parseBypassReadTarget(cmdKey, args[restStart:], env)
+		return Decision{
+			Action:       ActionPassthrough,
+			CmdKey:       cmdKey,
+			Summary:      "op " + cmdKey,
+			BypassCache:  true,
+			BypassTarget: bt,
+			BypassVault:  bv,
+		}
 	}
 
 	allowedFlags, isCacheableCmd := commandSafeFlags[cmdKey]
@@ -763,4 +787,193 @@ func Summary(args []string) string {
 // Environ returns os.Environ().
 func Environ() []string {
 	return os.Environ()
+}
+
+var itemMutationValueFlags = map[string]bool{
+	"--vault":      true,
+	"--title":      true,
+	"--tags":       true,
+	"--url":        true,
+	"--category":   true,
+	"--template":   true,
+	"--account":    true,
+	"--config":     true,
+	"--encoding":   true,
+	"--format":     true,
+	"--session":    true,
+	"--emails":     true,
+	"--expires-in": true,
+	"--current-vault": true,
+}
+
+var itemMutationBoolFlags = map[string]bool{
+	"--favorite":          true,
+	"--archive":           true,
+	"--dry-run":           true,
+	"--debug":             true,
+	"--cache":             true,
+	"--iso-timestamps":    true,
+	"--no-color":          true,
+	"--generate-password": true,
+	"--view-once":         true,
+	"--share-link":        true,
+}
+
+// parseItemMutation classifies single-item mutations (`item create/edit/delete/move`)
+// so the daemon can perform surgical invalidation without wiping unrelated cached secrets.
+// Never records field assignment arguments (anything containing '=').
+func parseItemMutation(pair string, rest []string, env []string) (kind, target, vault string) {
+	switch pair {
+	case "item create", "item edit", "item delete", "item move":
+	default:
+		return "full", "", ""
+	}
+
+	if v, ok := envLookup(env, "OP_VAULT"); ok {
+		vault = strings.TrimSpace(v)
+	}
+
+	var positionals []string
+	afterDoubleDash := false
+	for i := 0; i < len(rest); i++ {
+		arg := rest[i]
+		if afterDoubleDash {
+			positionals = append(positionals, arg)
+			continue
+		}
+		if arg == "--" {
+			afterDoubleDash = true
+			continue
+		}
+		if arg == "-" {
+			return "full", "", vault
+		}
+		if strings.HasPrefix(arg, "-") {
+			name, hasEq := splitFlagName(arg)
+			if name == "--stdin" {
+				return "full", "", vault
+			}
+			if name == "--vault" || name == "--current-vault" {
+				if hasEq {
+					_, val, _ := strings.Cut(arg, "=")
+					vault = strings.TrimSpace(val)
+				} else if i+1 < len(rest) {
+					i++
+					vault = strings.TrimSpace(rest[i])
+				}
+				continue
+			}
+			if itemMutationValueFlags[name] {
+				if !hasEq && i+1 < len(rest) {
+					i++
+				}
+				continue
+			}
+			if itemMutationBoolFlags[name] {
+				continue
+			}
+			// Unknown flag on item edit/delete/move: if it has no '=', conservatively fall back
+			// to full clear so we never misinterpret its value as an item target.
+			if !hasEq && pair != "item create" {
+				return "full", "", vault
+			}
+			continue
+		}
+		// Skip field assignment args (e.g. "password=secret", "section.field[text]=val").
+		if strings.Contains(arg, "=") {
+			continue
+		}
+		positionals = append(positionals, arg)
+	}
+
+	switch pair {
+	case "item create":
+		return "item_create", "", vault
+	case "item edit":
+		if len(positionals) != 1 || strings.TrimSpace(positionals[0]) == "" {
+			return "full", "", vault
+		}
+		return "item_edit", strings.TrimSpace(positionals[0]), vault
+	case "item delete":
+		if len(positionals) != 1 || strings.TrimSpace(positionals[0]) == "" {
+			return "full", "", vault
+		}
+		return "item_delete", strings.TrimSpace(positionals[0]), vault
+	case "item move":
+		if len(positionals) < 1 || strings.TrimSpace(positionals[0]) == "" {
+			return "full", "", vault
+		}
+		return "item_move", strings.TrimSpace(positionals[0]), vault
+	default:
+		return "full", "", vault
+	}
+}
+
+// parseBypassReadTarget extracts the non-sensitive item target and optional vault from a
+// cache-bypassed `op item get` or `op read` invocation so the daemon can evict stale cache.
+func parseBypassReadTarget(cmdKey string, rest []string, env []string) (target, vault string) {
+	if cmdKey != "item get" && cmdKey != "read" {
+		return "", ""
+	}
+	if v, ok := envLookup(env, "OP_VAULT"); ok && cmdKey == "item get" {
+		vault = strings.TrimSpace(v)
+	}
+	allowed := commandSafeFlags[cmdKey]
+	var positionals []string
+	afterDoubleDash := false
+	for i := 0; i < len(rest); i++ {
+		arg := rest[i]
+		if afterDoubleDash {
+			positionals = append(positionals, arg)
+			continue
+		}
+		if arg == "--" {
+			afterDoubleDash = true
+			continue
+		}
+		if strings.HasPrefix(arg, "-") && arg != "-" {
+			name, hasEq := splitFlagName(arg)
+			if name == "--vault" {
+				if hasEq {
+					_, val, _ := strings.Cut(arg, "=")
+					vault = strings.TrimSpace(val)
+				} else if i+1 < len(rest) {
+					i++
+					vault = strings.TrimSpace(rest[i])
+				}
+				continue
+			}
+			kind, ok := allowed[name]
+			if !ok {
+				kind, ok = globalSafeFlags[name]
+			}
+			if ok && kind == flagValue && !hasEq && i+1 < len(rest) {
+				i++
+			}
+			continue
+		}
+		positionals = append(positionals, arg)
+	}
+	if len(positionals) == 0 || positionals[0] == "-" {
+		return "", ""
+	}
+	if cmdKey == "item get" {
+		return strings.TrimSpace(positionals[0]), vault
+	}
+	// Parse op://<vault>/<item>/<field> (never capture field or query params).
+	ref := strings.TrimSpace(positionals[0])
+	if !strings.HasPrefix(ref, "op://") {
+		return "", ""
+	}
+	body := strings.TrimPrefix(ref, "op://")
+	if idx := strings.IndexByte(body, '?'); idx >= 0 {
+		body = body[:idx]
+	}
+	parts := strings.Split(body, "/")
+	if len(parts) < 2 {
+		return "", ""
+	}
+	v, _ := url.PathUnescape(parts[0])
+	it, _ := url.PathUnescape(parts[1])
+	return strings.TrimSpace(it), strings.TrimSpace(v)
 }

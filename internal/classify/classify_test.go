@@ -143,3 +143,49 @@ func TestSummaryNeverLeaksUnknownFlagArgs(t *testing.T) {
 		t.Fatalf("Summary leaked unknown flag arg: got %q", s)
 	}
 }
+
+func TestSurgicalMutationAndBypassClassification(t *testing.T) {
+	// Single-item edit extracts target + vault and NEVER captures password=secret assignments
+	dEdit := Analyze([]string{"item", "edit", "--vault", "Work", "HGJ-LDAP", "password=super-secret"}, []string{"OP_NO_CACHE=1"})
+	if dEdit.Action != ActionMutate || dEdit.MutateKind != "item_edit" || dEdit.MutateTarget != "HGJ-LDAP" || dEdit.MutateVault != "Work" {
+		t.Fatalf("unexpected item edit decision: %+v", dEdit)
+	}
+
+	// item create preserves existing snapshot
+	dCreate := Analyze([]string{"item", "create", "--category=login", "--vault=Personal", "--title=NewApp", "password=xyz"}, nil)
+	if dCreate.Action != ActionMutate || dCreate.MutateKind != "item_create" || dCreate.MutateVault != "Personal" {
+		t.Fatalf("unexpected item create decision: %+v", dCreate)
+	}
+
+	// Single-item delete extracts target
+	dDel := Analyze([]string{"item", "delete", "abc123", "--archive"}, nil)
+	if dDel.Action != ActionMutate || dDel.MutateKind != "item_delete" || dDel.MutateTarget != "abc123" {
+		t.Fatalf("unexpected item delete decision: %+v", dDel)
+	}
+
+	// Batch/stdin delete falls back conservatively to full clear
+	dStdin := Analyze([]string{"item", "delete", "-"}, nil)
+	if dStdin.Action != ActionMutate || dStdin.MutateKind != "full" {
+		t.Fatalf("stdin delete must fall back to full clear: %+v", dStdin)
+	}
+	dMulti := Analyze([]string{"item", "delete", "id1", "id2"}, nil)
+	if dMulti.Action != ActionMutate || dMulti.MutateKind != "full" {
+		t.Fatalf("multi-target delete must fall back to full clear: %+v", dMulti)
+	}
+
+	// Global vault mutation stays full
+	dVault := Analyze([]string{"vault", "delete", "Temp"}, nil)
+	if dVault.Action != ActionMutate || dVault.MutateKind != "full" {
+		t.Fatalf("vault delete must stay full clear: %+v", dVault)
+	}
+
+	// Bypassed read extracts target + vault for stale-entry eviction
+	dBypassGet := Analyze([]string{"item", "get", "HGJ-LDAP", "--vault", "Personal"}, []string{"OP_NO_CACHE=1"})
+	if dBypassGet.Action != ActionPassthrough || !dBypassGet.BypassCache || dBypassGet.BypassTarget != "HGJ-LDAP" || dBypassGet.BypassVault != "Personal" {
+		t.Fatalf("unexpected bypass item get decision: %+v", dBypassGet)
+	}
+	dBypassRead := Analyze([]string{"read", "op://Personal/HGJ-LDAP/password"}, []string{"OP_NO_CACHE=1"})
+	if dBypassRead.Action != ActionPassthrough || !dBypassRead.BypassCache || dBypassRead.BypassTarget != "HGJ-LDAP" || dBypassRead.BypassVault != "Personal" {
+		t.Fatalf("unexpected bypass op read decision: %+v", dBypassRead)
+	}
+}

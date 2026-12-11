@@ -406,6 +406,39 @@ func (c *Client) ClearWithSource(reason, source string) (int, error) {
 	return resp.Cleared, nil
 }
 
+func (c *Client) InvalidateMutation(kind, target, vault, reason string) (int, error) {
+	resp, err := c.do(Request{
+		Op:           "invalidate_mutation",
+		MutateKind:   kind,
+		MutateTarget: target,
+		MutateVault:  vault,
+		Reason:       reason,
+	}, 2*time.Second)
+	if err != nil {
+		return 0, err
+	}
+	if resp.Status != "ok" {
+		return 0, errors.New(resp.Error)
+	}
+	return resp.Cleared, nil
+}
+
+func (c *Client) ReconcileList(items []vaultindex.ItemMeta, vault string, full bool) (int, error) {
+	resp, err := c.do(Request{
+		Op:             "reconcile_list",
+		ReconcileItems: items,
+		ReconcileVault: vault,
+		ReconcileFull:  full,
+	}, 2*time.Second)
+	if err != nil {
+		return 0, err
+	}
+	if resp.Status != "ok" {
+		return 0, errors.New(resp.Error)
+	}
+	return resp.Cleared, nil
+}
+
 func (c *Client) FetchCatalog(refresh bool) (*CatalogInfo, error) {
 	resp, err := c.do(Request{Op: "catalog", Refresh: refresh}, 130*time.Second)
 	if err != nil {

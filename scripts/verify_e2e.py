@@ -592,6 +592,9 @@ class Runner:
 
             # 7. Single-item removal from encrypted index (`delete-index` + Incomplete list fallback)
             def t_delete_index():
+                # Ensure a fresh 3-item snapshot (Test 5's OP_NO_CACHE=1 bypass read intentionally evicted GitLab).
+                p_pre = self.cli(["preauth", "--scope=work", "--ttl=4h", "--keep-on-lock=true"])
+                assert p_pre.returncode == 0, p_pre.stderr
                 self.reset_fake_log()
                 p = self.cli(["delete-index", "item1111111111111111111111"])
                 assert p.returncode == 0, p.stderr
@@ -672,17 +675,48 @@ class Runner:
                 return f"on_demand_shredded=OK auto_retire=OK clear_on_lock_off=OK normal_clear={dt_ms2:.2f}ms"
             self.check("Screen-lock (keep-on-lock shreds on-demand + auto-retire + clear_on_lock=false)", t_lock_policy)
 
-            # 10. Mutating command auto-invalidation even with OP_NO_CACHE=1
+            # 10. Surgical mutation invalidation + OP_NO_CACHE=1 bypass eviction + global mutate full clear + zero-spam
             def t_mutate():
                 p = self.cli(["preauth", "--scope=work", "--ttl=4h", "--keep-on-lock=true"])
                 assert p.returncode == 0
-                assert self.status_json(fast=True)[0]["snapshot"]["active"] is True
-                pm = self.op(["item", "edit", "GitLab"], extra_env={"OP_NO_CACHE": "1"})
-                assert pm.returncode == 0
-                st, _ = self.status_json(fast=True)
-                assert st["snapshot"]["active"] is False and st["entries"] == 0
-                return "OP_NO_CACHE=1 item edit wiped snapshot & entries"
-            self.check("Mutating command auto-invalidates cache & snapshot", t_mutate)
+                assert self.status_json(fast=True)[0]["snapshot"]["item_count"] == 3
+
+                # 10a. op item create preserves all 3 cached items!
+                pc = self.op(["item", "create", "--category=login", "--title=Temp"])
+                assert pc.returncode == 0
+                st_c, _ = self.status_json(fast=True)
+                assert st_c["snapshot"]["active"] is True and st_c["snapshot"]["item_count"] == 3, f"item create wiped snapshot: {st_c['snapshot']}"
+
+                # 10b. OP_NO_CACHE=1 op item edit GitLab evicts ONLY GitLab (2 items remain; Prod DB still hits RAM!)
+                pe = self.op(["item", "edit", "GitLab"], extra_env={"OP_NO_CACHE": "1"})
+                assert pe.returncode == 0
+                st_e, _ = self.status_json(fast=True)
+                assert st_e["snapshot"]["active"] is True and st_e["snapshot"]["item_count"] == 2, f"item edit should evict only GitLab: {st_e['snapshot']}"
+                before_calls = len(self.fake_calls())
+                pr = self.op(["item", "get", "Prod DB", "--format", "json"])
+                assert pr.returncode == 0 and "db-pass-99" in pr.stdout
+                assert len(self.fake_calls()) == before_calls, "Prod DB should still hit RAM after editing GitLab"
+
+                # 10c. OP_NO_CACHE=1 op item get "Prod DB" bypass read evicts stale Prod DB (1 item remains)
+                pb = self.op(["item", "get", "Prod DB", "--format", "json"], extra_env={"OP_NO_CACHE": "1"})
+                assert pb.returncode == 0
+                st_b, _ = self.status_json(fast=True)
+                assert st_b["snapshot"]["active"] is True and st_b["snapshot"]["item_count"] == 1, f"bypass read should evict Prod DB: {st_b['snapshot']}"
+
+                # 10d. Global mutation (vault delete) still wipes entire remaining snapshot + entries
+                pg = self.op(["vault", "delete", "Work"], extra_env={"OP_NO_CACHE": "1"})
+                assert pg.returncode == 0
+                st_g, _ = self.status_json(fast=True)
+                assert st_g["snapshot"]["active"] is False and st_g["entries"] == 0, f"global mutate must clear all: {st_g}"
+
+                # 10e. Zero-spam: mutating on empty cache does not append noisy 0-item clear events
+                ev_before = len(st_g.get("recent_events") or [])
+                pd = self.op(["item", "delete", "Ghost"])
+                assert pd.returncode == 0
+                st_d, _ = self.status_json(fast=True)
+                assert len(st_d.get("recent_events") or []) == ev_before, "empty mutate polluted audit log"
+                return "item create kept 3/3 + edit evicted 1/3 (Prod DB hit RAM) + bypass evicted 1 + vault delete cleared all + 0-spam"
+            self.check("Surgical mutation invalidation, bypass eviction & zero-spam", t_mutate)
 
             # 11. Bare `preauth --detach` respects persisted config defaults + cancel-then-immediate-restart race
             def t_cancel_and_defaults():

@@ -13,7 +13,7 @@ import (
 	"github.com/xiaoquanidea/1password-cli-cache/internal/vaultindex"
 )
 
-var DaemonVersion = "0.9.11"
+var DaemonVersion = "0.9.12"
 
 const (
 	ProtocolVersion = 4
@@ -115,10 +115,16 @@ type Request struct {
 	Data          []byte                      `json:"data,omitempty"`
 	Summary       string                      `json:"summary,omitempty"`
 	TargetHint    string                      `json:"target_hint,omitempty"`
-	Reason        string                      `json:"reason,omitempty"`
-	Source        string                      `json:"source,omitempty"` // e.g. "screen_lock"
-	Refresh       bool                        `json:"refresh,omitempty"`
-	Args          []string                    `json:"args,omitempty"`
+	Reason         string                      `json:"reason,omitempty"`
+	Source         string                      `json:"source,omitempty"` // e.g. "screen_lock"
+	Refresh        bool                        `json:"refresh,omitempty"`
+	MutateKind     string                      `json:"mutate_kind,omitempty"`
+	MutateTarget   string                      `json:"mutate_target,omitempty"`
+	MutateVault    string                      `json:"mutate_vault,omitempty"`
+	ReconcileItems []vaultindex.ItemMeta       `json:"reconcile_items,omitempty"`
+	ReconcileVault string                      `json:"reconcile_vault,omitempty"`
+	ReconcileFull  bool                        `json:"reconcile_full,omitempty"`
+	Args           []string                    `json:"args,omitempty"`
 	AccountScope  string                      `json:"account_scope,omitempty"`
 	DefaultFormat string                      `json:"default_format,omitempty"`
 	DefaultVault  string                      `json:"default_vault,omitempty"`

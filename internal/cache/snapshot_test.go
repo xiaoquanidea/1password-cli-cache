@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -131,5 +132,95 @@ func TestDaemonSnapshotResolutionAndLockPolicy(t *testing.T) {
 	stats2, _ := client.Status()
 	if len(stats2.RecentEvents) != evBefore {
 		t.Fatalf("empty screen_lock clear should not pollute audit log: before=%d after=%d", evBefore, len(stats2.RecentEvents))
+	}
+}
+
+func TestSurgicalInvalidationAndPassiveReconcile(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "opcs-mut-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "d.sock")
+	cfg := config.Default()
+	d := NewDaemonWithConfig(sock, cfg)
+	if err := d.Start(); err != nil {
+		t.Fatalf("start daemon: %v", err)
+	}
+	defer d.Stop()
+
+	client := NewClient(sock)
+	vaultsRaw := []byte(`[{"id":"v1","name":"Personal"}]`)
+	item1 := []byte(`{"id":"i1","title":"GitLab","version":1,"updated_at":"2026-01-01T00:00:00Z","vault":{"id":"v1","name":"Personal"},"category":"LOGIN","fields":[{"id":"password","label":"password","value":"old-gitlab"}]}`)
+	item2 := []byte(`{"id":"i2","title":"Prod DB","version":2,"updated_at":"2026-01-02T00:00:00Z","vault":{"id":"v1","name":"Personal"},"category":"DATABASE","fields":[{"id":"password","label":"password","value":"prod-secret"}]}`)
+	item3 := []byte(`{"id":"i3","title":"Staging API","version":1,"updated_at":"2026-01-03T00:00:00Z","vault":{"id":"v1","name":"Personal"},"category":"API_CREDENTIAL","fields":[{"id":"credential","label":"credential","value":"tok-123"}]}`)
+
+	payload := &vaultindex.SnapshotPayload{
+		Scope:      "work",
+		ScopeLabel: "工作与开发全量",
+		Categories: []string{"Login", "Database", "API Credential"},
+		TTLSeconds: 3600,
+		KeepOnLock: true,
+		VaultsRaw:  vaultsRaw,
+		ItemSummaries: []vaultindex.ItemMeta{
+			{ID: "i1", Title: "GitLab", VaultID: "v1", VaultName: "Personal", Category: "LOGIN", Version: 1, UpdatedAt: "2026-01-01T00:00:00Z", SummaryJSON: json.RawMessage(`{"id":"i1","title":"GitLab"}`)},
+			{ID: "i2", Title: "Prod DB", VaultID: "v1", VaultName: "Personal", Category: "DATABASE", Version: 2, UpdatedAt: "2026-01-02T00:00:00Z", SummaryJSON: json.RawMessage(`{"id":"i2","title":"Prod DB"}`)},
+			{ID: "i3", Title: "Staging API", VaultID: "v1", VaultName: "Personal", Category: "API_CREDENTIAL", Version: 1, UpdatedAt: "2026-01-03T00:00:00Z", SummaryJSON: json.RawMessage(`{"id":"i3","title":"Staging API"}`)},
+		},
+		ItemFullJSONs: map[string][]byte{"i1": item1, "i2": item2, "i3": item3},
+	}
+	if _, err := client.PutSnapshot(payload); err != nil {
+		t.Fatalf("PutSnapshot: %v", err)
+	}
+
+	// 1. item_create MUST preserve all 3 snapshot items while marking list stale!
+	if _, err := client.InvalidateMutation("item_create", "", "Personal", "写操作自动失效 (op item create)"); err != nil {
+		t.Fatalf("InvalidateMutation item_create: %v", err)
+	}
+	st, _ := client.Status()
+	if st.Snapshot == nil || !st.Snapshot.Active || st.Snapshot.ItemCount != 3 {
+		t.Fatalf("item_create must preserve all 3 snapshot items, got %+v", st.Snapshot)
+	}
+	// op read for i2 still hits RAM!
+	res, data, _, err := client.AcquireWithQuery("k-i2", []string{"read", "op://Personal/Prod DB/password"}, "", "", 5*time.Second)
+	if err != nil || res != AcquireHit || string(data) != "prod-secret\n" {
+		t.Fatalf("expected Prod DB to stay cached after item_create, res=%v data=%q err=%v", res, string(data), err)
+	}
+
+	// 2. item_edit GitLab evicts ONLY GitLab (2 items remain; Prod DB + Staging API untouched!)
+	if n, err := client.InvalidateMutation("item_edit", "GitLab", "Personal", "写操作自动失效 (op item edit)"); err != nil || n != 1 {
+		t.Fatalf("item_edit GitLab = (%d, %v), want (1, nil)", n, err)
+	}
+	st, _ = client.Status()
+	if st.Snapshot.ItemCount != 2 {
+		t.Fatalf("expected 2 items remaining after editing GitLab, got %d", st.Snapshot.ItemCount)
+	}
+
+	// 3. Passive list reconcile detects remotely bumped version on Prod DB + remote deletion of Staging API + 1 new item!
+	freshList := []vaultindex.ItemMeta{
+		{ID: "i2", Title: "Prod DB", VaultID: "v1", VaultName: "Personal", Category: "DATABASE", Version: 3, UpdatedAt: "2026-01-05T00:00:00Z"},
+		{ID: "i4", Title: "Brand New Key", VaultID: "v1", VaultName: "Personal", Category: "LOGIN", Version: 1, UpdatedAt: "2026-01-05T00:00:00Z"},
+	}
+	evicted, err := client.ReconcileList(freshList, "", true)
+	if err != nil || evicted != 2 {
+		t.Fatalf("ReconcileList = (%d, %v), want (2, nil)", evicted, err)
+	}
+	// All remaining items (i2 updated + i3 deleted) were evicted -> empty snapshot auto-retired!
+	st, _ = client.Status()
+	if st.Snapshot != nil && st.Snapshot.Active {
+		t.Fatalf("expected snapshot auto-retired after all remaining items were reconciled out, got %+v", st.Snapshot)
+	}
+
+	// 4. Zero-spam: subsequent mutations on empty cache MUST NOT add noisy clear events!
+	evBefore := len(st.RecentEvents)
+	if n, err := client.InvalidateMutation("item_delete", "non-existent", "", "写操作自动失效 (op item delete)"); err != nil || n != 0 {
+		t.Fatalf("empty item_delete = (%d, %v), want (0, nil)", n, err)
+	}
+	if n, err := client.InvalidateMutation("full", "", "", "写操作自动失效 (op signout)"); err != nil || n != 0 {
+		t.Fatalf("empty full mutate = (%d, %v), want (0, nil)", n, err)
+	}
+	stAfter, _ := client.Status()
+	if len(stAfter.RecentEvents) != evBefore {
+		t.Fatalf("empty mutations polluted audit log: before=%d after=%d", evBefore, len(stAfter.RecentEvents))
 	}
 }
