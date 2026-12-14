@@ -70,6 +70,11 @@ jobs:
             fi
           fi
 
+          if ! printf '%s' "$REL_VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
+            echo "ERROR: Invalid release version format: '${REL_VER}'" >&2
+            exit 1
+          fi
+
           echo "version=${REL_VER}" >> "$GITHUB_OUTPUT"
           echo "tag=v${REL_VER}" >> "$GITHUB_OUTPUT"
           echo "Releasing version ${REL_VER} (tag v${REL_VER})"
@@ -159,12 +164,18 @@ jobs:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
           REL_VER: ${{ steps.ver.outputs.version }}
           TAG: ${{ steps.ver.outputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
+          TARGET_ARGS=()
+          if [ "$REF_TYPE" != "tag" ]; then
+            TARGET_ARGS=(--target "$GITHUB_SHA")
+          fi
           gh release create "$TAG" \
             "dist/1password-cli-cache-${REL_VER}-darwin-arm64.tar.gz" \
             "dist/1password-cli-cache-${REL_VER}-darwin-amd64.tar.gz" \
             "dist/1Password-CLI-Cache-${REL_VER}-darwin-universal.zip" \
             "dist/checksums.txt" \
+            "${TARGET_ARGS[@]}" \
             --title "$TAG" \
             --generate-notes
 

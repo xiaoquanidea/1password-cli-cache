@@ -13,10 +13,17 @@ body:
   - type: textarea
     id: evidence
     attributes:
-      label: 复现步骤与现场证据
-      description: 请附上最小复现步骤、`1password-cli-cache status` / `doctor` 输出或关键日志（切勿包含真实密钥）。
+      label: 复现场景与现场证据
+      description: 请说明具体触发条件与最小复现步骤，并附上脱敏后的 `1password-cli-cache status` / `doctor` 输出或关键日志（切勿包含真实密钥）。
     validations:
       required: true
+  - type: textarea
+    id: root_cause
+    attributes:
+      label: 初步原因线索（可选）
+      description: 排查确认后的完整根因定位与修复方案选型，需在动手写代码前以评论形式留痕在 Issue 下。
+    validations:
+      required: false
   - type: textarea
     id: acceptance
     attributes:
