@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+
+branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+if [ "$branch" = "main" ] || [ "$branch" = "master" ]; then
+  echo "ERROR: Direct commits to '$branch' are blocked by .githooks/pre-commit." >&2
+  echo "Follow AGENTS.md: create a GitHub Issue, document the design decision, checkout a feature/fix/chore branch, and open a PR." >&2
+  exit 1
+fi

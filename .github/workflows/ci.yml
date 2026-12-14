@@ -1,0 +1,131 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+
+concurrency:
+  group: ci-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-hygiene:
+    name: PR Hygiene & Traceability
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate PR traceability and linked Issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+
+          if [ "$HEAD_REF" = "main" ] || [ "$HEAD_REF" = "master" ]; then
+            echo "ERROR: PR head branch must not be main/master." >&2
+            exit 1
+          fi
+
+          CHANGED_FILES=$(git diff --name-only "origin/${BASE_REF}...HEAD")
+          echo "Changed files:"
+          echo "$CHANGED_FILES"
+
+          # Automated Homebrew Cask update PRs from release.yml only touch Casks/1password-cli-cache.rb.
+          if [[ "$HEAD_REF" == chore/homebrew-cask-* ]] && [ "$CHANGED_FILES" = "Casks/1password-cli-cache.rb" ]; then
+            echo "Detected automated Homebrew Cask update PR; validating Cask syntax."
+            ruby -c Casks/1password-cli-cache.rb
+            exit 0
+          fi
+
+          PR_BODY=$(gh pr view "$PR_NUMBER" --json body --jq '.body // ""')
+          if [ -z "$(printf '%s' "$PR_BODY" | tr -d '[:space:]')" ]; then
+            echo "ERROR: PR description must not be empty. Follow .github/pull_request_template.md." >&2
+            exit 1
+          fi
+
+          # Require Closes/Fixes/Resolves #<digits> pointing to a real Issue in this repository.
+          ISSUE_NUM=$(printf '%s\n' "$PR_BODY" | grep -iEo '(close[sd]?|fix(e[sd])?|resolve[sd]?)[[:space:]]+#[0-9]+' | head -n1 | grep -Eo '[0-9]+' || true)
+          if [ -z "$ISSUE_NUM" ]; then
+            echo "ERROR: PR body must reference a real Issue using 'Closes #<N>' (or Fixes/Resolves #<N>)." >&2
+            exit 1
+          fi
+
+          echo "Verifying referenced Issue #${ISSUE_NUM}..."
+          ISSUE_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${ISSUE_NUM}")
+          IS_PR=$(printf '%s' "$ISSUE_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("true" if d.get("pull_request") else "false")')
+          if [ "$IS_PR" = "true" ]; then
+            echo "ERROR: #${ISSUE_NUM} is a Pull Request, not an Issue. Reference a real Issue using 'Closes #<N>'." >&2
+            exit 1
+          fi
+          ISSUE_TITLE=$(printf '%s' "$ISSUE_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("title",""))')
+          echo "Linked Issue #${ISSUE_NUM}: ${ISSUE_TITLE}"
+
+          # Ensure PR body is not an unfilled template stub.
+          if printf '%s' "$PR_BODY" | grep -q 'Closes #<issue-number>'; then
+            echo "ERROR: Replace the template placeholder 'Closes #<issue-number>' with the actual Issue number." >&2
+            exit 1
+          fi
+
+          NON_LINK_LEN=$(printf '%s\n' "$PR_BODY" | { grep -ivE '^[[:space:]]*(close[sd]?|fix(e[sd])?|resolve[sd]?)[[:space:]]+#[0-9]+' || true; } | tr -d '[:space:]' | wc -c | tr -d ' ')
+          if [ "$NON_LINK_LEN" -lt 40 ]; then
+            echo "ERROR: PR description is too brief (${NON_LINK_LEN} chars). Document background, changes, and verification." >&2
+            exit 1
+          fi
+
+          echo "PR traceability check passed."
+
+  test-and-contract:
+    name: Test & Contract Verification
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect Cask-only PR
+        id: scope
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          CHANGED_FILES=$(git diff --name-only "origin/${BASE_REF}...HEAD")
+          if [ "$CHANGED_FILES" = "Casks/1password-cli-cache.rb" ]; then
+            echo "cask_only=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "cask_only=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Validate Cask syntax (Cask-only fast path)
+        if: steps.scope.outputs.cask_only == 'true'
+        run: ruby -c Casks/1password-cli-cache.rb
+
+      - name: Setup Go
+        if: steps.scope.outputs.cask_only != 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run Go race tests
+        if: steps.scope.outputs.cask_only != 'true'
+        run: go test -race -count=1 ./...
+
+      - name: Run isolated E2E and Swift contract verification
+        if: steps.scope.outputs.cask_only != 'true'
+        run: make verify-e2e
+
+      - name: Run workflow hook regression tests
+        if: steps.scope.outputs.cask_only != 'true'
+        run: bash scripts/test_workflow_hooks.sh

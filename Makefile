@@ -4,7 +4,7 @@ BINARY := 1password-cli-cache
 APP_NAME := 1Password CLI Cache.app
 APP_EXEC := 1PasswordCLICache
 
-.PHONY: build test verify-e2e verify-all install uninstall build-app install-app uninstall-app install-all clean
+.PHONY: build test verify-e2e verify-all install-hooks install uninstall build-app install-app uninstall-app install-all clean
 
 build:
 	@mkdir -p bin
@@ -22,6 +22,11 @@ verify-e2e: build
 	RC=$$?; rm -rf "$$TMP_SNAP"; exit $$RC
 
 verify-all: test verify-e2e
+
+install-hooks:
+	chmod +x .githooks/pre-commit .githooks/pre-push .agents/hooks/guard-workflow.sh scripts/test_workflow_hooks.sh
+	git config core.hooksPath .githooks
+	@echo "Configured git hooks path -> .githooks"
 
 install: build
 	@mkdir -p "$(INSTALL_DIR)" "$(HOME)/.local/share/1password-cli-cache/bin"
