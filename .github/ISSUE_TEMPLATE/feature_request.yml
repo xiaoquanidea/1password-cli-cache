@@ -1,0 +1,32 @@
+name: Feature / Enhancement
+description: 提出新功能、体验优化或工程改进（包含背景、验收标准与选型思路）
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: background
+    attributes:
+      label: 需求背景与痛点
+      description: 为什么要做这个能力？当前方案的痛点或限制是什么？
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 目标与验收标准
+      description: 列出清晰可验证的完成标准。
+    validations:
+      required: true
+  - type: textarea
+    id: options
+    attributes:
+      label: 初步方案思路与取舍（可选）
+      description: 动手开发前可在 Issue 评论中补充详细方案对比与选型结论。
+    validations:
+      required: false
+  - type: textarea
+    id: non_goals
+    attributes:
+      label: 非目标边界（可选）
+      description: 明确本次刻意不做的内容。
+    validations:
+      required: false

@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+
+# Block pushing directly to main/master while allowing feature branches and release tags (refs/tags/v*).
+while read -r local_ref local_sha remote_ref remote_sha; do
+  case "$remote_ref" in
+    refs/heads/main|refs/heads/master)
+      echo "ERROR: Direct push to '$remote_ref' is blocked by .githooks/pre-push." >&2
+      echo "Follow AGENTS.md: push a feature/fix/chore branch and merge via Pull Request after CI and independent Agent Review." >&2
+      exit 1
+      ;;
+  esac
+done
+
+exit 0

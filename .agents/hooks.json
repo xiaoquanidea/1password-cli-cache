@@ -1,0 +1,16 @@
+{
+  "github-workflow-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./hooks/guard-workflow.sh",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}
