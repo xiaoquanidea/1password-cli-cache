@@ -82,6 +82,28 @@ struct SnapshotItemView: Codable, Identifiable, Equatable {
     }
 }
 
+struct SnapshotEndInfo: Codable, Equatable {
+    let kind: String
+    let reason: String
+    let endedAt: String
+    let itemCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case kind
+        case reason
+        case endedAt = "ended_at"
+        case itemCount = "item_count"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? ""
+        self.reason = try c.decodeIfPresent(String.self, forKey: .reason) ?? ""
+        self.endedAt = try c.decodeIfPresent(String.self, forKey: .endedAt) ?? ""
+        self.itemCount = try c.decodeIfPresent(Int.self, forKey: .itemCount) ?? 0
+    }
+}
+
 struct SnapshotSummary: Codable, Equatable {
     let active: Bool
     let scope: String
@@ -319,6 +341,7 @@ struct ActivityEvent: Codable, Identifiable, Equatable {
     let targetHint: String
     let outcome: String
     let sizeBytes: Int
+    let missReason: String
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -328,6 +351,7 @@ struct ActivityEvent: Codable, Identifiable, Equatable {
         case targetHint = "target_hint"
         case outcome
         case sizeBytes = "size_bytes"
+        case missReason = "miss_reason"
     }
 
     init(from decoder: Decoder) throws {
@@ -339,6 +363,7 @@ struct ActivityEvent: Codable, Identifiable, Equatable {
         self.targetHint = try c.decodeIfPresent(String.self, forKey: .targetHint) ?? ""
         self.outcome = try c.decodeIfPresent(String.self, forKey: .outcome) ?? "hit"
         self.sizeBytes = try c.decodeIfPresent(Int.self, forKey: .sizeBytes) ?? 0
+        self.missReason = try c.decodeIfPresent(String.self, forKey: .missReason) ?? ""
     }
 }
 
@@ -396,6 +421,7 @@ struct StatusPayload: Codable, Equatable {
     var opVersionChanged: Bool
     let config: CacheConfig
     let snapshot: SnapshotSummary?
+    let lastSnapshotEnd: SnapshotEndInfo?
     let catalog: CatalogInfo?
     let preauthProgress: PreauthProgress?
     let items: [CachedItemSummary]
@@ -432,6 +458,7 @@ struct StatusPayload: Codable, Equatable {
         case opVersionChanged = "op_version_changed"
         case config
         case snapshot
+        case lastSnapshotEnd = "last_snapshot_end"
         case catalog
         case preauthProgress = "preauth_progress"
         case items
@@ -470,6 +497,7 @@ struct StatusPayload: Codable, Equatable {
         self.opVersionChanged = try c.decodeIfPresent(Bool.self, forKey: .opVersionChanged) ?? false
         self.config = try c.decodeIfPresent(CacheConfig.self, forKey: .config) ?? .defaultValue
         self.snapshot = try c.decodeIfPresent(SnapshotSummary.self, forKey: .snapshot)
+        self.lastSnapshotEnd = try c.decodeIfPresent(SnapshotEndInfo.self, forKey: .lastSnapshotEnd)
         self.catalog = try c.decodeIfPresent(CatalogInfo.self, forKey: .catalog)
         self.preauthProgress = try c.decodeIfPresent(PreauthProgress.self, forKey: .preauthProgress)
         self.items = try c.decodeIfPresent([CachedItemSummary].self, forKey: .items) ?? []
@@ -616,8 +644,11 @@ final class CacheService: ObservableObject {
     private var intentionalDaemonStop: Bool = false
     private var lastSyncClearTime: Date = .distantPast
     private var wasPreauthRunning: Bool = false
+    private var wasSnapshotActive: Bool = false
     private var wasDaemonRunning: Bool = false
-    private var scheduledExpiryCreatedAt: String = ""
+    private var scheduledExpiryKey: String = ""
+    private var hasPendingExpiryNotification: Bool = true
+    private var notifiedEndedAt: String = ""
     var keepDaemonOnTerminate: Bool = false
     private var didCleanTerminate: Bool = false
     private var lastSSHHealAttemptAt: Date = .distantPast
@@ -629,6 +660,53 @@ final class CacheService: ObservableObject {
 
     var isPreauthRunning: Bool {
         status?.preauthProgress?.running == true
+    }
+
+    /// Non-nil when the most recent pre-auth snapshot ended unexpectedly (expired or wiped by a mutation)
+    /// and no replacement snapshot is currently active.
+    var snapshotUnexpectedEnd: SnapshotEndInfo? {
+        guard config.enabled,
+              status?.running == true,
+              status?.snapshot?.active != true,
+              !isPreauthRunning,
+              let end = status?.lastSnapshotEnd,
+              end.kind == "expired" || end.kind == "mutation" else {
+            return nil
+        }
+        return end
+    }
+
+    /// True when the SSH Agent proxy is active & intercepting ssh/git, yet holds 0 cached keys
+    /// (every ssh/git signature currently falls through to 1Password Touch ID).
+    var sshNeedsPreauth: Bool {
+        config.enabled &&
+            config.sshAgentEnabled &&
+            status?.running == true &&
+            status?.sshAgentActive == true &&
+            (status?.sshAgentKeys ?? 0) == 0 &&
+            !isPreauthRunning
+    }
+
+    /// True when the menu bar icon should surface a subtle attention dot.
+    var needsPreauthAttention: Bool {
+        if snapshotUnexpectedEnd != nil {
+            return true
+        }
+        if sshNeedsPreauth && (status?.todayMisses ?? 0) > 0 {
+            return true
+        }
+        return false
+    }
+
+    static func shortClockTime(_ iso: String) -> String {
+        guard !iso.isEmpty else { return "" }
+        let f = ISO8601DateFormatter()
+        if let date = f.date(from: iso) {
+            let out = DateFormatter()
+            out.dateFormat = "HH:mm"
+            return out.string(from: date)
+        }
+        return ""
     }
 
     var totalCachedCount: Int {
@@ -653,7 +731,8 @@ final class CacheService: ObservableObject {
                   let mode = AppAppearanceMode(rawValue: saved) {
             self.appearanceMode = mode
         }
-        if let envLang = ProcessInfo.processInfo.environment["OP_APP_LANG"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        if let envLang = ProcessInfo.processInfo.environment["OP_APP_LANG"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !envLang.isEmpty {
             if envLang.hasPrefix("en") {
                 self.languageMode = .en
             } else if envLang.hasPrefix("zh") {
@@ -668,6 +747,7 @@ final class CacheService: ObservableObject {
     func setLanguageMode(_ mode: AppLanguageMode) {
         languageMode = mode
         UserDefaults.standard.set(mode.rawValue, forKey: Self.languageDefaultsKey)
+        syncExpiryNotification(status?.snapshot)
     }
 
     func setAppearanceMode(_ mode: AppAppearanceMode) {
@@ -841,13 +921,18 @@ final class CacheService: ObservableObject {
                 }
             }
             let daemonCrashed = wasDaemonRunning && !decoded.running
+            let snapshotJustExpired = wasSnapshotActive && decoded.snapshot?.active != true
             wasDaemonRunning = decoded.running
             wasPreauthRunning = nowRunning
+            wasSnapshotActive = decoded.snapshot?.active == true
             self.status = decoded
             self.config = decoded.config
             self.launchAtLogin = SMAppService.mainApp.status == .enabled
             self.lastRefreshCompletedAt = Date()
             syncExpiryNotification(decoded.snapshot)
+            if snapshotJustExpired, let end = decoded.lastSnapshotEnd, end.kind == "expired" {
+                notifySnapshotExpired(end)
+            }
             if decoded.running && decoded.pid > 0 {
                 updateDaemonExitWatcher(pid: pid_t(decoded.pid))
             } else {
@@ -1404,17 +1489,24 @@ final class CacheService: ObservableObject {
 
     private func syncExpiryNotification(_ snap: SnapshotSummary?) {
         guard Self.hasNotificationBundle else { return }
-        guard let snap, snap.active, !snap.createdAt.isEmpty else {
+        guard let snap, snap.active, !snap.expiresAt.isEmpty else {
             cancelExpiryNotification()
             return
         }
-        guard snap.createdAt != scheduledExpiryCreatedAt else { return }
-        scheduledExpiryCreatedAt = snap.createdAt
+        let expiryKey = "\(snap.createdAt)|\(snap.expiresAt)|\(isEnglish)"
+        guard expiryKey != scheduledExpiryKey else { return }
+        scheduledExpiryKey = expiryKey
 
         let center = UNUserNotificationCenter.current()
         center.removePendingNotificationRequests(withIdentifiers: ["preauth-expiring"])
 
-        let fireIn = Double(snap.remainingSeconds) - 900.0
+        let wallRemaining: Double = {
+            if let expDate = ISO8601DateFormatter().date(from: snap.expiresAt) {
+                return expDate.timeIntervalSinceNow
+            }
+            return Double(snap.remainingSeconds)
+        }()
+        let fireIn = min(wallRemaining, Double(snap.remainingSeconds)) - 900.0
         guard fireIn > 5.0 else { return }
 
         let content = UNMutableNotificationContent()
@@ -1425,12 +1517,35 @@ final class CacheService: ObservableObject {
         )
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval: fireIn, repeats: false)
         let req = UNNotificationRequest(identifier: "preauth-expiring", content: content, trigger: trigger)
+        hasPendingExpiryNotification = true
+        center.add(req)
+    }
+
+    private func notifySnapshotExpired(_ end: SnapshotEndInfo) {
+        guard Self.hasNotificationBundle else { return }
+        guard !end.endedAt.isEmpty, end.endedAt != notifiedEndedAt else { return }
+        notifiedEndedAt = end.endedAt
+
+        let center = UNUserNotificationCenter.current()
+        if hasPendingExpiryNotification {
+            hasPendingExpiryNotification = false
+            center.removePendingNotificationRequests(withIdentifiers: ["preauth-expiring"])
+        }
+
+        let content = UNMutableNotificationContent()
+        content.title = t("1Password CLI Cache 提前授权已到期", "1Password CLI Cache Pre-Auth Expired")
+        content.body = t(
+            "内存中缓存的 \(end.itemCount) 条密码与 SSH 密钥已自动销毁，后续调用将重新弹出指纹；点击菜单栏「一键提前授权」可立即恢复。",
+            "Your \(end.itemCount) cached secrets & SSH keys were auto-shredded on expiry. Click Pre-Authorize in the menu bar to renew."
+        )
+        let req = UNNotificationRequest(identifier: "preauth-expired", content: content, trigger: nil)
         center.add(req)
     }
 
     private func cancelExpiryNotification() {
-        scheduledExpiryCreatedAt = ""
-        guard Self.hasNotificationBundle else { return }
+        scheduledExpiryKey = ""
+        guard Self.hasNotificationBundle, hasPendingExpiryNotification else { return }
+        hasPendingExpiryNotification = false
         UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ["preauth-expiring"])
     }
 
@@ -1490,6 +1605,8 @@ final class CacheService: ObservableObject {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
+                // Resync expiry notification trigger against real wall clock after macOS sleep.
+                self.scheduledExpiryKey = ""
                 Task { await self.refresh() }
             }
         }

@@ -681,14 +681,18 @@ class Runner:
                 assert p.returncode == 0
                 assert self.status_json(fast=True)[0]["snapshot"]["item_count"] == 3
 
-                # 10a. op item create preserves all 3 cached items!
+                # 10a. op item create (including stdin `-`) and op item share preserve all 3 cached items!
                 pc = self.op(["item", "create", "--category=login", "--title=Temp"])
                 assert pc.returncode == 0
+                pc_stdin = self.op(["item", "create", "--vault", "Personal", "-"])
+                assert pc_stdin.returncode == 0
+                ps_share = self.op(["item", "share", "GitLab", "--expires-in", "1h"])
+                assert ps_share.returncode == 0
                 st_c, _ = self.status_json(fast=True)
-                assert st_c["snapshot"]["active"] is True and st_c["snapshot"]["item_count"] == 3, f"item create wiped snapshot: {st_c['snapshot']}"
+                assert st_c["snapshot"]["active"] is True and st_c["snapshot"]["item_count"] == 3, f"item create/share wiped snapshot: {st_c['snapshot']}"
 
-                # 10b. OP_NO_CACHE=1 op item edit GitLab evicts ONLY GitLab (2 items remain; Prod DB still hits RAM!)
-                pe = self.op(["item", "edit", "GitLab"], extra_env={"OP_NO_CACHE": "1"})
+                # 10b. OP_NO_CACHE=1 op item edit GitLab --reveal section.field[delete] evicts ONLY GitLab (2 items remain; Prod DB still hits RAM!)
+                pe = self.op(["item", "edit", "GitLab", "--reveal", "section2.field5[delete]"], extra_env={"OP_NO_CACHE": "1"})
                 assert pe.returncode == 0
                 st_e, _ = self.status_json(fast=True)
                 assert st_e["snapshot"]["active"] is True and st_e["snapshot"]["item_count"] == 2, f"item edit should evict only GitLab: {st_e['snapshot']}"
@@ -703,11 +707,13 @@ class Runner:
                 st_b, _ = self.status_json(fast=True)
                 assert st_b["snapshot"]["active"] is True and st_b["snapshot"]["item_count"] == 1, f"bypass read should evict Prod DB: {st_b['snapshot']}"
 
-                # 10d. Global mutation (vault delete) still wipes entire remaining snapshot + entries
+                # 10d. Global mutation (vault delete) still wipes entire remaining snapshot + entries and records last_snapshot_end!
                 pg = self.op(["vault", "delete", "Work"], extra_env={"OP_NO_CACHE": "1"})
                 assert pg.returncode == 0
                 st_g, _ = self.status_json(fast=True)
                 assert st_g["snapshot"]["active"] is False and st_g["entries"] == 0, f"global mutate must clear all: {st_g}"
+                lse = st_g.get("last_snapshot_end") or {}
+                assert lse.get("kind") == "mutation" and "vault delete" in lse.get("reason", ""), f"expected last_snapshot_end mutation: {lse}"
 
                 # 10e. Zero-spam: mutating on empty cache does not append noisy 0-item clear events
                 ev_before = len(st_g.get("recent_events") or [])

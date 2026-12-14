@@ -45,7 +45,8 @@ type encryptedSnapshot struct {
 	sshPubKeys       map[string]sshagent.PublicKeyEntry
 	totalBytes       int64
 	createdAt        time.Time
-	expiresAt        time.Time
+	expiresAt        time.Time // wall-clock deadline (tracks real time across macOS sleep)
+	expiresAtMono    time.Time // monotonic deadline (prevents backward clock jumps extending TTL)
 	ttlSeconds       int64
 	keepOnLock       bool
 	failedCount      int
@@ -55,14 +56,49 @@ type encryptedSnapshot struct {
 }
 
 type cacheEntry struct {
-	id         string
-	ciphertext []byte // AES-256-GCM nonce || ciphertext
-	plainSize  int
-	ttlSeconds int64
-	expiresAt  time.Time
-	createdAt  time.Time
-	summary    string
-	targetHint string
+	id            string
+	ciphertext    []byte // AES-256-GCM nonce || ciphertext
+	plainSize     int
+	ttlSeconds    int64
+	expiresAt     time.Time // wall-clock deadline (tracks real time across macOS sleep)
+	expiresAtMono time.Time // monotonic deadline (prevents backward clock jumps extending TTL)
+	createdAt     time.Time
+	summary       string
+	targetHint    string
+}
+
+// wallClock strips the monotonic clock reading so comparisons and durations track real
+// calendar time across macOS sleep/wake cycles.
+func wallClock(t time.Time) time.Time {
+	return t.Round(0)
+}
+
+// isExpired returns true if either real wall-clock time OR awake monotonic time has reached
+// the deadline. Secrets never survive past expires_at across sleep AND backward clock jumps
+// can never extend a secret's RAM lifetime.
+func isExpired(now, expiresAtWall, expiresAtMono time.Time) bool {
+	if !wallClock(now).Before(expiresAtWall) {
+		return true
+	}
+	if !expiresAtMono.IsZero() && !now.Before(expiresAtMono) {
+		return true
+	}
+	return false
+}
+
+// remainingDuration returns min(wallRemaining, monoRemaining), clamped >= 0, so
+// remaining_seconds always matches expires_at across sleep and never grows on clock rollback.
+func remainingDuration(now, expiresAtWall, expiresAtMono time.Time) time.Duration {
+	rem := expiresAtWall.Sub(wallClock(now))
+	if !expiresAtMono.IsZero() {
+		if monoRem := expiresAtMono.Sub(now); monoRem < rem {
+			rem = monoRem
+		}
+	}
+	if rem < 0 {
+		return 0
+	}
+	return rem
 }
 
 type inflightCall struct {
@@ -100,6 +136,7 @@ type Daemon struct {
 	entries         map[string]*cacheEntry
 	inflight        map[string]*inflightCall
 	snapshot        *encryptedSnapshot
+	lastSnapshotEnd *SnapshotEndInfo
 	catalogVaults   []string
 	catalogTags     []string
 	preauthProgress PreauthProgress
@@ -472,7 +509,7 @@ func (d *Daemon) sweepLoop() {
 			d.expireSnapshotLocked(now)
 			if tickCount%15 == 0 {
 				for k, e := range d.entries {
-					if !now.Before(e.expiresAt) {
+					if isExpired(now, e.expiresAt, e.expiresAtMono) {
 						d.deleteEntryLocked(k, e)
 					}
 				}
@@ -606,7 +643,7 @@ func (d *Daemon) handleAcquire(key string, args []string, accountScope, defaultF
 		waitTimeout := d.cfg.InflightTimeout()
 
 		if e, ok := d.entries[key]; ok {
-			if now.Before(e.expiresAt) {
+			if !isExpired(now, e.expiresAt, e.expiresAtMono) {
 				plain, err := d.decryptLocked(e.ciphertext)
 				if err == nil {
 					d.recordMetricLocked(now, true)
@@ -619,10 +656,11 @@ func (d *Daemon) handleAcquire(key string, args []string, accountScope, defaultF
 		}
 
 		// Try resolving directly from the active encrypted vault snapshot before triggering Touch ID.
-		snapMissReason := ""
+		snapMissReason := "no_snapshot"
 		if d.snapshot != nil {
 			d.expireSnapshotLocked(now)
 			if d.snapshot != nil {
+				snapMissReason = ""
 				if len(args) == 0 {
 					snapMissReason = "bypass_env"
 				} else {
@@ -731,14 +769,15 @@ func (d *Daemon) handlePut(req Request) Response {
 		now := time.Now()
 		d.nextEntryID++
 		d.entries[req.Key] = &cacheEntry{
-			id:         fmt.Sprintf("e-%d", d.nextEntryID),
-			ciphertext: sealed,
-			plainSize:  len(req.Data),
-			ttlSeconds: ttlSecs,
-			createdAt:  now,
-			expiresAt:  now.Add(ttl),
-			summary:    req.Summary,
-			targetHint: req.TargetHint,
+			id:            fmt.Sprintf("e-%d", d.nextEntryID),
+			ciphertext:    sealed,
+			plainSize:     len(req.Data),
+			ttlSeconds:    ttlSecs,
+			createdAt:     now,
+			expiresAt:     wallClock(now).Add(ttl),
+			expiresAtMono: now.Add(ttl),
+			summary:       req.Summary,
+			targetHint:    req.TargetHint,
 		}
 		d.totalBytes += int64(len(req.Data))
 		d.recordSnapshotNewItemLocked(now, req.Summary, req.TargetHint, req.Key)
@@ -752,7 +791,7 @@ func (d *Daemon) handlePut(req Request) Response {
 }
 
 func (d *Daemon) recordSnapshotNewItemLocked(now time.Time, summary, targetHint, key string) {
-	if d.snapshot == nil || !now.Before(d.snapshot.expiresAt) {
+	if d.snapshot == nil || isExpired(now, d.snapshot.expiresAt, d.snapshot.expiresAtMono) {
 		return
 	}
 	s := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(summary)), "op ")
@@ -1093,13 +1132,19 @@ func (d *Daemon) shredSnapshotLocked() {
 }
 
 func (d *Daemon) expireSnapshotLocked(now time.Time) {
-	if d.snapshot == nil || now.Before(d.snapshot.expiresAt) {
+	if d.snapshot == nil || !isExpired(now, d.snapshot.expiresAt, d.snapshot.expiresAtMono) {
 		return
 	}
 	cnt := len(d.snapshot.cipherItems)
 	d.shredSnapshotLocked()
 	if !d.stopping {
 		d.initSnapshotKeyLocked()
+	}
+	d.lastSnapshotEnd = &SnapshotEndInfo{
+		Kind:      "expired",
+		Reason:    "预授权到期自动销毁",
+		EndedAt:   now.Format(time.RFC3339),
+		ItemCount: cnt,
 	}
 	d.appendEventLocked(now, "daemon", "预授权到期自动销毁", fmt.Sprintf("%d 条", cnt), "clear", 0)
 }
@@ -1184,7 +1229,7 @@ func (d *Daemon) handlePutSnapshot(payload *vaultindex.SnapshotPayload, caller s
 			delete(reusedPlain, k)
 		}
 	}()
-	if len(payload.ReuseIDs) > 0 && d.snapshot != nil && now.Before(d.snapshot.expiresAt) {
+	if len(payload.ReuseIDs) > 0 && d.snapshot != nil && !isExpired(now, d.snapshot.expiresAt, d.snapshot.expiresAtMono) {
 		for _, id := range payload.ReuseIDs {
 			if _, replaced := payload.ItemFullJSONs[id]; replaced {
 				continue
@@ -1326,13 +1371,15 @@ func (d *Daemon) handlePutSnapshot(payload *vaultindex.SnapshotPayload, caller s
 		sshPubKeys:       sshPubKeys,
 		totalBytes:       snapBytes,
 		createdAt:        now,
-		expiresAt:        now.Add(time.Duration(ttlSecs) * time.Second),
+		expiresAt:        wallClock(now).Add(time.Duration(ttlSecs) * time.Second),
+		expiresAtMono:    now.Add(time.Duration(ttlSecs) * time.Second),
 		ttlSeconds:       ttlSecs,
 		keepOnLock:       payload.KeepOnLock,
 		failedCount:      failedCount,
 		budgetTruncated:  budgetTruncated,
 		incompleteVaults: incompleteVaultNames,
 	}
+	d.lastSnapshotEnd = nil
 	d.mergeCatalogFromSnapshotLocked(vaults, listItems)
 
 	d.preauthProgress = PreauthProgress{}
@@ -1430,6 +1477,12 @@ func (d *Daemon) evictSnapshotItemLocked(itemID string, markMissingScope bool) (
 	if len(d.snapshot.cipherItems) == 0 {
 		d.shredSnapshotLocked()
 		d.initSnapshotKeyLocked()
+		d.lastSnapshotEnd = &SnapshotEndInfo{
+			Kind:      "emptied",
+			Reason:    "提前授权条目已全部移出",
+			EndedAt:   time.Now().Format(time.RFC3339),
+			ItemCount: 1,
+		}
 	}
 	return title, true
 }
@@ -1540,14 +1593,14 @@ func (d *Daemon) handleInvalidateMutation(req Request, caller string) int {
 	vault := strings.TrimSpace(req.MutateVault)
 
 	// Global / unrecognized mutations fall back to full clear, but stay silent when cache is already empty.
-	if kind == "" || kind == "full" || (kind != "item_create" && kind != "bypass_read" && target == "") {
+	if kind == "" || kind == "full" || (kind != "item_create" && kind != "list_only" && kind != "bypass_read" && target == "") {
 		d.mu.Lock()
 		empty := len(d.entries) == 0 && d.snapshot == nil && !d.preauthProgress.Running
 		d.mu.Unlock()
 		if empty {
 			return 0
 		}
-		return d.handleClear(caller, req.Reason, "")
+		return d.handleClear(caller, req.Reason, "mutation")
 	}
 
 	now := time.Now()
@@ -1558,8 +1611,9 @@ func (d *Daemon) handleInvalidateMutation(req Request, caller string) int {
 	affected := 0
 	var evictedLabels []string
 
-	if kind == "item_create" {
-		// Never wipe existing passwords or SSH keys when creating a new item; only invalidate list caches.
+	if kind == "item_create" || kind == "list_only" {
+		// Never wipe existing passwords or SSH keys when creating an item or mutating uncached documents;
+		// only invalidate list caches and mark the vault's list metadata stale.
 		for k, e := range d.entries {
 			if isListSummary(e.summary) {
 				d.deleteEntryLocked(k, e)
@@ -1572,11 +1626,19 @@ func (d *Daemon) handleInvalidateMutation(req Request, caller string) int {
 			markedSnap = true
 		}
 		if affected > 0 || markedSnap {
+			cmdLabel := "新增条目同步 (op item create)"
+			if kind == "list_only" {
+				if strings.TrimSpace(req.Reason) != "" {
+					cmdLabel = strings.Replace(req.Reason, "写操作自动失效", "列表同步", 1)
+				} else {
+					cmdLabel = "列表缓存同步"
+				}
+			}
 			hint := "列表缓存已刷新，已有快照保留"
 			if vault != "" {
 				hint = fmt.Sprintf("库 %s 列表已刷新，已有快照保留", vault)
 			}
-			d.appendEventLocked(now, caller, "新增条目同步 (op item create)", hint, "delete", 0)
+			d.appendEventLocked(now, caller, cmdLabel, hint, "delete", 0)
 		}
 		return affected
 	}
@@ -1676,10 +1738,16 @@ func (d *Daemon) handleReconcileList(req Request, caller string) int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	// Always harvest fresh vault & tag names into the non-secret catalog for UI dropdowns.
+	// Never reconcile items from a different 1Password account against this snapshot (would falsely
+	// treat every item in the snapshot as remotely deleted!).
+	d.expireSnapshotLocked(now)
+	if d.snapshot != nil && d.snapshot.index != nil && req.AccountScope != d.snapshot.index.AccountScope {
+		return 0
+	}
+
+	// Harvest fresh vault & tag names into the non-secret catalog for UI dropdowns.
 	d.mergeCatalogFromSnapshotLocked(nil, req.ReconcileItems)
 
-	d.expireSnapshotLocked(now)
 	if d.snapshot == nil || d.snapshot.index == nil {
 		return 0
 	}
@@ -1830,10 +1898,7 @@ func (d *Daemon) snapshotSummaryLocked(now time.Time) *vaultindex.SnapshotSummar
 	if d.snapshot == nil {
 		return &vaultindex.SnapshotSummary{Active: false}
 	}
-	rem := int64(d.snapshot.expiresAt.Sub(now).Seconds())
-	if rem < 0 {
-		rem = 0
-	}
+	rem := int64(remainingDuration(now, d.snapshot.expiresAt, d.snapshot.expiresAtMono).Seconds())
 	views := make([]vaultindex.SnapshotItemView, 0, len(d.snapshot.index.Items))
 	for _, it := range d.snapshot.index.Items {
 		views = append(views, vaultindex.SnapshotItemView{
@@ -1894,7 +1959,7 @@ func (d *Daemon) handleClear(caller, reason, source string) int {
 
 	// Prune already-expired entries and expired snapshot first so emptiness/counts are exact.
 	for k, e := range d.entries {
-		if !now.Before(e.expiresAt) {
+		if isExpired(now, e.expiresAt, e.expiresAtMono) {
 			d.deleteEntryLocked(k, e)
 		}
 	}
@@ -1913,7 +1978,7 @@ func (d *Daemon) handleClear(caller, reason, source string) int {
 			d.totalBytes = 0
 			d.initKeyLocked()
 		}
-		rem := time.Duration(int64(d.snapshot.expiresAt.Sub(now).Seconds())) * time.Second
+		rem := time.Duration(int64(remainingDuration(now, d.snapshot.expiresAt, d.snapshot.expiresAtMono).Seconds())) * time.Second
 		hint := fmt.Sprintf("剩余 %s", rem)
 		if clearedEntries > 0 {
 			hint = fmt.Sprintf("已清 %d 条临时缓存 · 索引剩余 %s", clearedEntries, rem)
@@ -1958,6 +2023,21 @@ func (d *Daemon) handleClear(caller, reason, source string) int {
 	if reason == "" {
 		reason = "清空缓存"
 	}
+	if snapN > 0 {
+		endKind := "cleared"
+		switch source {
+		case "screen_lock":
+			endKind = "screen_lock"
+		case "mutation":
+			endKind = "mutation"
+		}
+		d.lastSnapshotEnd = &SnapshotEndInfo{
+			Kind:      endKind,
+			Reason:    reason,
+			EndedAt:   now.Format(time.RFC3339),
+			ItemCount: snapN,
+		}
+	}
 	hint := fmt.Sprintf("%d 条", n)
 	if snapN > 0 {
 		hint = fmt.Sprintf("%d 条 + 索引 %d 条", n, snapN)
@@ -1998,14 +2078,11 @@ func (d *Daemon) handleStatus() *DaemonStats {
 
 	items := make([]CachedItemSummary, 0, len(d.entries))
 	for k, e := range d.entries {
-		if !now.Before(e.expiresAt) {
+		if isExpired(now, e.expiresAt, e.expiresAtMono) {
 			d.deleteEntryLocked(k, e)
 			continue
 		}
-		rem := int64(e.expiresAt.Sub(now).Seconds())
-		if rem < 0 {
-			rem = 0
-		}
+		rem := int64(remainingDuration(now, e.expiresAt, e.expiresAtMono).Seconds())
 		summary := e.summary
 		if summary == "" {
 			summary = "op"
@@ -2078,12 +2155,26 @@ func (d *Daemon) handleStatus() *DaemonStats {
 		}
 	}
 
+	var lastEndCopy *SnapshotEndInfo
+	if !snapSummary.Active && d.lastSnapshotEnd != nil {
+		cp := *d.lastSnapshotEnd
+		lastEndCopy = &cp
+	}
+
+	uptime := wallClock(now).Sub(wallClock(d.startedAt))
+	if monoUp := now.Sub(d.startedAt); monoUp > uptime {
+		uptime = monoUp
+	}
+	if uptime < 0 {
+		uptime = 0
+	}
+
 	return &DaemonStats{
 		DaemonVersion:     DaemonVersion,
 		ProtocolVersion:   ProtocolVersion,
 		PID:               os.Getpid(),
 		StartedAt:         d.startedAt.Format(time.RFC3339),
-		UptimeSeconds:     int64(now.Sub(d.startedAt).Seconds()),
+		UptimeSeconds:     int64(uptime.Seconds()),
 		DefaultTTLSeconds: d.cfg.TTLSeconds,
 		Entries:           len(d.entries),
 		TotalBytes:        totalMem,
@@ -2100,6 +2191,7 @@ func (d *Daemon) handleStatus() *DaemonStats {
 		SSHConfigMode:     sshCfgMode,
 		Config:            d.cfg,
 		Snapshot:          snapSummary,
+		LastSnapshotEnd:   lastEndCopy,
 		Catalog:           catalogCopy,
 		PreauthProgress:   &progCopy,
 		Items:             items,

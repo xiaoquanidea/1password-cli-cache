@@ -63,6 +63,7 @@ type statusJSON struct {
 	OpVersionChanged bool                      `json:"op_version_changed"`
 	Config           config.Config               `json:"config"`
 	Snapshot         *vaultindex.SnapshotSummary `json:"snapshot,omitempty"`
+	LastSnapshotEnd  *cache.SnapshotEndInfo      `json:"last_snapshot_end,omitempty"`
 	Catalog          *cache.CatalogInfo          `json:"catalog,omitempty"`
 	PreauthProgress  *cache.PreauthProgress      `json:"preauth_progress,omitempty"`
 	Items            []cache.CachedItemSummary   `json:"items"`
@@ -383,6 +384,9 @@ func runStatus(client *cache.Client, sock string, args []string) int {
 			if stats.Snapshot != nil {
 				out.Snapshot = stats.Snapshot
 			}
+			if stats.LastSnapshotEnd != nil {
+				out.LastSnapshotEnd = stats.LastSnapshotEnd
+			}
 			if stats.Catalog != nil {
 				out.Catalog = stats.Catalog
 			}
@@ -438,6 +442,8 @@ func runStatus(client *cache.Client, sock string, args []string) int {
 		fmt.Printf("Preauth:     active · %s · %d items (%d vaults, rem %s, %s)\n",
 			stats.Snapshot.ScopeLabel, stats.Snapshot.ItemCount, stats.Snapshot.VaultCount,
 			time.Duration(stats.Snapshot.RemainingSeconds)*time.Second, lockMode)
+	} else if stats.LastSnapshotEnd != nil {
+		fmt.Printf("Preauth:     inactive (last ended %s · %s)\n", stats.LastSnapshotEnd.EndedAt, stats.LastSnapshotEnd.Reason)
 	}
 	fmt.Printf("Config:      %s\n", config.Path())
 	fmt.Printf("Socket:      %s\n", stats.Socket)

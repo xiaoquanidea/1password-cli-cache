@@ -60,17 +60,34 @@ struct SwiftContractVerifier {
           "known_op_version": "2.43.0",
           "real_op_version": "2.44.0",
           "snapshot": {
-            "active": true,
-            "item_count": 10,
-            "remaining_seconds": 600,
-            "ttl_seconds": 28800,
-            "keep_on_lock": true,
-            "items": [{"id": "i1", "title": "GitLab", "vault_name": "Personal", "category": "LOGIN"}]
+            "active": false,
+            "item_count": 0,
+            "remaining_seconds": 0,
+            "ttl_seconds": 0,
+            "keep_on_lock": false,
+            "items": []
+          },
+          "last_snapshot_end": {
+            "kind": "expired",
+            "reason": "预授权到期自动销毁",
+            "ended_at": "2026-12-14T18:00:00+08:00",
+            "item_count": 42
           },
           "preauth_progress": {
             "running": false,
             "last_error": "用户取消指纹"
-          }
+          },
+          "recent_events": [
+            {
+              "timestamp": "2026-12-14T18:05:00+08:00",
+              "caller": "ssh",
+              "command": "ssh-agent sign",
+              "target_hint": "MacBook Pro",
+              "outcome": "miss",
+              "miss_reason": "no_snapshot",
+              "bytes": 0
+            }
+          ]
         }
         """.data(using: .utf8)!
         do {
@@ -78,11 +95,13 @@ struct SwiftContractVerifier {
             guard p.opVersionChanged,
                   p.knownOpVersion == "2.43.0",
                   p.realOpVersion == "2.44.0",
-                  p.snapshot?.items.first?.title == "GitLab",
-                  p.preauthProgress?.lastError == "用户取消指纹" else {
+                  p.lastSnapshotEnd?.kind == "expired",
+                  p.lastSnapshotEnd?.itemCount == 42,
+                  p.preauthProgress?.lastError == "用户取消指纹",
+                  p.recentEvents.first?.missReason == "no_snapshot" else {
                 throw NSError(domain: "Contract", code: 4, userInfo: [NSLocalizedDescriptionKey: "synthetic mismatch"])
             }
-            print("  [PASS] Swift decode synthetic upgrade + error + expiring banner payload")
+            print("  [PASS] Swift decode synthetic upgrade + last_snapshot_end + miss_reason + error payload")
             passed += 1
         } catch {
             print("  [FAIL] Swift decode synthetic: \(error)")

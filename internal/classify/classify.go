@@ -169,6 +169,7 @@ var explicitReadOnlyPassthrough = map[string]bool{
 	"document get":              true,
 	"document list":             true,
 	"item template":             true,
+	"item share":                true,
 	"environment read":          true,
 	"environment list":          true,
 }
@@ -325,8 +326,13 @@ func Analyze(args []string, env []string) Decision {
 		}
 
 		sub := args[subIdx]
-		if sub == "ls" {
+		switch sub {
+		case "ls":
 			sub = "list"
+		case "rm", "remove":
+			sub = "delete"
+		case "mv":
+			sub = "move"
 		}
 		pair := cmd + " " + sub
 
@@ -334,7 +340,10 @@ func Analyze(args []string, env []string) Decision {
 			return Decision{Action: ActionPassthrough, CmdKey: pair, Summary: "op " + pair}
 		}
 		if mutatingSubcommands[sub] {
-			kind, target, vault := parseItemMutation(pair, args[subIdx+1:], env)
+			kind, target, vault, dryRun := parseItemMutation(pair, args[subIdx+1:], env)
+			if dryRun {
+				return Decision{Action: ActionPassthrough, CmdKey: pair, Summary: "op " + pair}
+			}
 			return Decision{
 				Action:       ActionMutate,
 				CmdKey:       pair,
@@ -790,20 +799,22 @@ func Environ() []string {
 }
 
 var itemMutationValueFlags = map[string]bool{
-	"--vault":      true,
-	"--title":      true,
-	"--tags":       true,
-	"--url":        true,
-	"--category":   true,
-	"--template":   true,
-	"--account":    true,
-	"--config":     true,
-	"--encoding":   true,
-	"--format":     true,
-	"--session":    true,
-	"--emails":     true,
-	"--expires-in": true,
-	"--current-vault": true,
+	"--vault":             true,
+	"--title":             true,
+	"--tags":              true,
+	"--url":               true,
+	"--category":          true,
+	"--template":          true,
+	"--account":           true,
+	"--config":            true,
+	"--encoding":          true,
+	"--format":            true,
+	"--session":           true,
+	"--emails":            true,
+	"--expires-in":        true,
+	"--current-vault":     true,
+	"--destination-vault": true,
+	"--file-name":         true,
 }
 
 var itemMutationBoolFlags = map[string]bool{
@@ -815,24 +826,39 @@ var itemMutationBoolFlags = map[string]bool{
 	"--iso-timestamps":    true,
 	"--no-color":          true,
 	"--generate-password": true,
+	"--reveal":            true,
+	"--ssh-generate-key":  true,
 	"--view-once":         true,
 	"--share-link":        true,
 }
 
-// parseItemMutation classifies single-item mutations (`item create/edit/delete/move`)
-// so the daemon can perform surgical invalidation without wiping unrelated cached secrets.
-// Never records field assignment arguments (anything containing '=').
-func parseItemMutation(pair string, rest []string, env []string) (kind, target, vault string) {
+func isItemEditFieldSpec(arg string) bool {
+	if strings.Contains(arg, "=") {
+		return true
+	}
+	// Official `op item edit` supports type-change and delete field specs without '=',
+	// e.g. `section2.field5[delete]` or `field1[password]`.
+	openIdx := strings.IndexByte(arg, '[')
+	return openIdx > 0 && strings.HasSuffix(arg, "]")
+}
+
+// parseItemMutation classifies single-item mutations (`item create/edit/delete/move`) and
+// document mutations (`document create/edit/delete`) so the daemon can perform surgical
+// invalidation without wiping unrelated cached secrets or SSH keys.
+// Never records field assignment arguments (anything containing '=' or '[...]').
+func parseItemMutation(pair string, rest []string, env []string) (kind, target, vault string, dryRun bool) {
 	switch pair {
-	case "item create", "item edit", "item delete", "item move":
+	case "item create", "item edit", "item delete", "item move",
+		"document create", "document edit", "document delete":
 	default:
-		return "full", "", ""
+		return "full", "", "", false
 	}
 
 	if v, ok := envLookup(env, "OP_VAULT"); ok {
 		vault = strings.TrimSpace(v)
 	}
 
+	isDocument := strings.HasPrefix(pair, "document ")
 	var positionals []string
 	afterDoubleDash := false
 	for i := 0; i < len(rest); i++ {
@@ -846,12 +872,27 @@ func parseItemMutation(pair string, rest []string, env []string) (kind, target, 
 			continue
 		}
 		if arg == "-" {
-			return "full", "", vault
+			if pair == "item create" || isDocument {
+				// Stdin templates for creating items or mutating uncached documents never modify existing cached passwords/SSH keys.
+				continue
+			}
+			return "full", "", vault, false
 		}
 		if strings.HasPrefix(arg, "-") {
 			name, hasEq := splitFlagName(arg)
+			if name == "--dry-run" {
+				if !hasEq {
+					dryRun = true
+				} else if _, val, ok := strings.Cut(arg, "="); ok && isTruthyFlagVal(val) {
+					dryRun = true
+				}
+				continue
+			}
 			if name == "--stdin" {
-				return "full", "", vault
+				if pair == "item create" || isDocument {
+					continue
+				}
+				return "full", "", vault, false
 			}
 			if name == "--vault" || name == "--current-vault" {
 				if hasEq {
@@ -874,8 +915,8 @@ func parseItemMutation(pair string, rest []string, env []string) (kind, target, 
 			}
 			// Unknown flag on item edit/delete/move: if it has no '=', conservatively fall back
 			// to full clear so we never misinterpret its value as an item target.
-			if !hasEq && pair != "item create" {
-				return "full", "", vault
+			if !hasEq && pair != "item create" && !isDocument {
+				return "full", "", vault, false
 			}
 			continue
 		}
@@ -883,29 +924,41 @@ func parseItemMutation(pair string, rest []string, env []string) (kind, target, 
 		if strings.Contains(arg, "=") {
 			continue
 		}
+		// After the target item in `op item edit`, skip field type/delete specs like `section.field[delete]`.
+		if pair == "item edit" && len(positionals) >= 1 && isItemEditFieldSpec(arg) {
+			continue
+		}
 		positionals = append(positionals, arg)
+	}
+
+	if dryRun && (pair == "item create" || pair == "item edit") {
+		return "", "", vault, true
+	}
+
+	if isDocument {
+		return "list_only", "", vault, false
 	}
 
 	switch pair {
 	case "item create":
-		return "item_create", "", vault
+		return "item_create", "", vault, false
 	case "item edit":
 		if len(positionals) != 1 || strings.TrimSpace(positionals[0]) == "" {
-			return "full", "", vault
+			return "full", "", vault, false
 		}
-		return "item_edit", strings.TrimSpace(positionals[0]), vault
+		return "item_edit", strings.TrimSpace(positionals[0]), vault, false
 	case "item delete":
 		if len(positionals) != 1 || strings.TrimSpace(positionals[0]) == "" {
-			return "full", "", vault
+			return "full", "", vault, false
 		}
-		return "item_delete", strings.TrimSpace(positionals[0]), vault
+		return "item_delete", strings.TrimSpace(positionals[0]), vault, false
 	case "item move":
 		if len(positionals) < 1 || strings.TrimSpace(positionals[0]) == "" {
-			return "full", "", vault
+			return "full", "", vault, false
 		}
-		return "item_move", strings.TrimSpace(positionals[0]), vault
+		return "item_move", strings.TrimSpace(positionals[0]), vault, false
 	default:
-		return "full", "", vault
+		return "full", "", vault, false
 	}
 }
 

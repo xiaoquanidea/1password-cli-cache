@@ -291,6 +291,16 @@ func (d *Daemon) RecordPassthrough(caller, keyHint string) {
 	now := time.Now()
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.expireSnapshotLocked(now)
+	reason := "ssh_key_not_cached"
+	switch {
+	case !d.cfg.Enabled:
+		reason = "cache_paused"
+	case d.snapshot == nil:
+		reason = "no_snapshot"
+	case len(d.snapshot.sshPubKeys) == 0:
+		reason = "no_ssh_keys_in_snapshot"
+	}
 	d.recordMetricLocked(now, false)
-	d.appendEventLocked(now, caller, "ssh-agent sign", keyHint, "miss", 0)
+	d.appendEventWithReasonLocked(now, caller, "ssh-agent sign", keyHint, "miss", 0, reason)
 }

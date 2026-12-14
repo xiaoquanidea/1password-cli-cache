@@ -188,4 +188,40 @@ func TestSurgicalMutationAndBypassClassification(t *testing.T) {
 	if dBypassRead.Action != ActionPassthrough || !dBypassRead.BypassCache || dBypassRead.BypassTarget != "HGJ-LDAP" || dBypassRead.BypassVault != "Personal" {
 		t.Fatalf("unexpected bypass op read decision: %+v", dBypassRead)
 	}
+
+	// Regression tests for official op 2.43.0 flags/syntax that previously triggered accidental full wipes:
+	// 1. `op item create -` (piped stdin JSON template) must stay item_create, never full!
+	dCreateStdin := Analyze([]string{"item", "create", "--vault", "Personal", "-"}, nil)
+	if dCreateStdin.Action != ActionMutate || dCreateStdin.MutateKind != "item_create" || dCreateStdin.MutateVault != "Personal" {
+		t.Fatalf("item create - must stay item_create, got %+v", dCreateStdin)
+	}
+	// 2. `op item edit` with `--reveal` and field-delete/type specs (`section.field[delete]`) must stay item_edit!
+	dEditReveal := Analyze([]string{"item", "edit", "HGJ-LDAP", "--reveal", "section2.field5[delete]", "field1[password]"}, nil)
+	if dEditReveal.Action != ActionMutate || dEditReveal.MutateKind != "item_edit" || dEditReveal.MutateTarget != "HGJ-LDAP" {
+		t.Fatalf("item edit --reveal + field[delete] must stay item_edit, got %+v", dEditReveal)
+	}
+	// 3. `op item move` / `mv` with `--destination-vault` and `--reveal` must stay item_move!
+	dMove := Analyze([]string{"item", "mv", "GitLab", "--current-vault", "Private", "--destination-vault", "Shared", "--reveal"}, nil)
+	if dMove.Action != ActionMutate || dMove.MutateKind != "item_move" || dMove.MutateTarget != "GitLab" || dMove.MutateVault != "Private" {
+		t.Fatalf("item mv --destination-vault must stay item_move, got %+v", dMove)
+	}
+	// 4. `op item rm` / `remove` aliases must stay surgical item_delete!
+	dRm := Analyze([]string{"item", "rm", "OldKey", "--vault", "Personal"}, nil)
+	if dRm.Action != ActionMutate || dRm.MutateKind != "item_delete" || dRm.MutateTarget != "OldKey" || dRm.MutateVault != "Personal" {
+		t.Fatalf("item rm must stay item_delete, got %+v", dRm)
+	}
+	// 5. `op item share` and `--dry-run` on item edit/create never mutate secrets -> ActionPassthrough!
+	dShare := Analyze([]string{"item", "share", "GitLab", "--expires-in", "1h", "--view-once"}, nil)
+	if dShare.Action != ActionPassthrough {
+		t.Fatalf("item share should be passthrough, got %+v", dShare)
+	}
+	dDryEdit := Analyze([]string{"item", "edit", "GitLab", "--dry-run", "password=preview"}, nil)
+	if dDryEdit.Action != ActionPassthrough {
+		t.Fatalf("item edit --dry-run should be passthrough, got %+v", dDryEdit)
+	}
+	// 6. `op document create/edit/delete` must only refresh list caches (`list_only`), never wipe passwords/SSH keys!
+	dDocEdit := Analyze([]string{"document", "edit", "MyDoc", "file.pdf", "--vault", "Personal"}, nil)
+	if dDocEdit.Action != ActionMutate || dDocEdit.MutateKind != "list_only" || dDocEdit.MutateVault != "Personal" {
+		t.Fatalf("document edit must be list_only, got %+v", dDocEdit)
+	}
 }

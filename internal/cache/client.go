@@ -424,8 +424,13 @@ func (c *Client) InvalidateMutation(kind, target, vault, reason string) (int, er
 }
 
 func (c *Client) ReconcileList(items []vaultindex.ItemMeta, vault string, full bool) (int, error) {
+	return c.ReconcileListWithScope(items, vault, "", full)
+}
+
+func (c *Client) ReconcileListWithScope(items []vaultindex.ItemMeta, vault, accountScope string, full bool) (int, error) {
 	resp, err := c.do(Request{
 		Op:             "reconcile_list",
+		AccountScope:   accountScope,
 		ReconcileItems: items,
 		ReconcileVault: vault,
 		ReconcileFull:  full,

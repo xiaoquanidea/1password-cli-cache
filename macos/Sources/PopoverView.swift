@@ -20,6 +20,9 @@ struct PopoverView: View {
                 }
             }
             .animation(.spring(response: 0.26, dampingFraction: 0.86), value: service.feedbackMessage)
+            .onAppear {
+                service.applyAppearance()
+            }
             .task {
                 await service.refresh()
                 while !Task.isCancelled {
@@ -113,6 +116,14 @@ struct PopoverView: View {
             if let snap = service.status?.snapshot, snap.active {
                 let dur = formatShortDuration(snap.remainingSeconds)
                 return service.t("\(snap.itemCount) 条 · \(dur)", "\(snap.itemCount) items · \(dur)")
+            }
+            if let end = service.snapshotUnexpectedEnd {
+                return end.kind == "expired"
+                    ? service.t("已到期 · 点此续期", "Expired · Renew")
+                    : service.t("已失效 · 点此重授权", "Cleared · Renew")
+            }
+            if service.sshNeedsPreauth {
+                return service.t("载入 SSH 密钥免弹窗", "Load SSH keys")
             }
             let defDur = formatShortDuration(service.config.preauthTTLSeconds)
             return service.t("默认 \(defDur)", "Default \(defDur)")
@@ -238,27 +249,67 @@ struct PopoverView: View {
                         .padding(.top, 2)
                     }
                 }
+            } else if let end = service.snapshotUnexpectedEnd {
+                Divider().opacity(0.28)
+                let endTime = CacheService.shortClockTime(end.endedAt)
+                let reasonText = service.localizeDaemonText(end.reason)
+                let summaryText: String = {
+                    if end.kind == "expired" {
+                        return endTime.isEmpty
+                            ? service.t("上次提前授权已到期，当前会重新弹指纹", "Previous Pre-Auth expired; Touch ID resumed")
+                            : service.t("上次提前授权于 \(endTime) 到期，当前会弹指纹", "Pre-Auth expired at \(endTime); Touch ID resumed")
+                    }
+                    return endTime.isEmpty
+                        ? service.t("提前授权已失效（\(reasonText)）", "Pre-Auth cleared (\(reasonText))")
+                        : service.t("提前授权于 \(endTime) 失效（\(reasonText)）", "Pre-Auth cleared at \(endTime) (\(reasonText))")
+                }()
+                HStack(spacing: 5) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.orange)
+                    Text(summaryText)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.orange)
+                        .lineLimit(2)
+                }
+                .help(service.t(
+                    "原因：\(reasonText)。点上方「一键提前授权」可立即恢复免弹窗。",
+                    "Reason: \(reasonText). Click Pre-Authorize above to restore prompt-free caching."
+                ))
             }
 
             if service.config.sshAgentEnabled {
                 Divider().opacity(0.28)
+                let sshActive = service.status?.sshAgentActive == true
+                let k = service.status?.sshAgentKeys ?? 0
+                let sshUnloaded = sshActive && k == 0 && service.config.enabled
                 HStack(spacing: 6) {
-                    Image(systemName: "terminal")
+                    Image(systemName: sshUnloaded ? "exclamationmark.triangle.fill" : "terminal")
                         .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(service.status?.sshAgentActive == true ? Color.accentColor : .secondary)
+                        .foregroundStyle(sshUnloaded ? Color.orange : (sshActive ? Color.accentColor : .secondary))
                     Text(service.t("SSH / Git 代理", "SSH / Git Agent"))
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    let k = service.status?.sshAgentKeys ?? 0
                     Text(
-                        service.status?.sshAgentActive == true
-                            ? (k > 0 ? service.t("免弹窗 · \(k) 把密钥", "Active · \(k) key\(k == 1 ? "" : "s")") : service.t("就绪（待授权）", "Ready (unloaded)"))
+                        sshActive
+                            ? (k > 0
+                                ? service.t("免弹窗 · \(k) 把密钥", "Active · \(k) key\(k == 1 ? "" : "s")")
+                                : service.t("未载入（会弹指纹）", "0 keys (will prompt)"))
                             : service.t("待启动", "Standby")
                     )
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(service.status?.sshAgentActive == true && k > 0 ? .primary : .secondary)
+                    .foregroundStyle(sshUnloaded ? Color.orange : (sshActive && k > 0 ? .primary : .secondary))
                 }
+                .help(sshUnloaded
+                    ? service.t(
+                        "SSH 代理已接管配置，但当前内存中没有 SSH 密钥，每次 ssh / git 都会透传 1Password 弹指纹。点上方「一键提前授权」载入即可免弹窗。",
+                        "SSH Agent proxy is active with 0 cached keys, so every ssh / git call still prompts 1Password. Click Pre-Authorize above to load your SSH keys."
+                    )
+                    : service.t(
+                        "复用提前授权内存中的 SSH 密钥本地签名，免弹指纹。",
+                        "Signs ssh / git requests in RAM using pre-authorized SSH keys without prompts."
+                    ))
             }
         }
         .padding(.horizontal, 12)
@@ -418,6 +469,7 @@ struct PopoverView: View {
 
     private var statusColor: Color {
         if !service.config.enabled { return .orange }
+        if service.snapshotUnexpectedEnd != nil || service.sshNeedsPreauth { return .orange }
         if service.status?.running == true { return .green }
         return .secondary
     }
@@ -432,6 +484,20 @@ struct PopoverView: View {
         }
         if let snap = service.status?.snapshot, snap.active {
             return service.t("提前授权生效中 · \(snap.itemCount) 条", "Pre-Auth active · \(snap.itemCount) items")
+        }
+        if let end = service.snapshotUnexpectedEnd {
+            let t = CacheService.shortClockTime(end.endedAt)
+            if end.kind == "expired" {
+                return t.isEmpty
+                    ? service.t("提前授权已到期 · 需重新授权", "Pre-Auth expired · renew needed")
+                    : service.t("提前授权已于 \(t) 到期", "Pre-Auth expired at \(t)")
+            }
+            return t.isEmpty
+                ? service.t("提前授权已失效 · 需重新授权", "Pre-Auth cleared · renew needed")
+                : service.t("提前授权已于 \(t) 失效", "Pre-Auth cleared at \(t)")
+        }
+        if service.sshNeedsPreauth {
+            return service.t("SSH 未载入密钥 · 需提前授权", "SSH 0 keys · Pre-Auth needed")
         }
         if service.status?.running == true {
             return service.config.clearOnScreenLock ? service.t("运行中 · 锁屏立即清空", "Running · clears on lock") : service.t("运行中", "Running")

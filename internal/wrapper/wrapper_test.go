@@ -11,6 +11,7 @@ import (
 
 	"github.com/xiaoquanidea/1password-cli-cache/internal/cache"
 	"github.com/xiaoquanidea/1password-cli-cache/internal/config"
+	"github.com/xiaoquanidea/1password-cli-cache/internal/vaultindex"
 )
 
 func shortTempSock(t *testing.T) string {
@@ -38,6 +39,10 @@ echo "$n" > "$COUNT_FILE"
 
 if [ "$1" = "item" ] && [ "$2" = "get" ] && [ "$3" = "fail-item" ]; then
   echo "not found" >&2
+  exit 1
+fi
+if [ "$1" = "vault" ] && [ "$2" = "delete" ] && [ "$3" = "fail-vault" ]; then
+  echo "vault not found" >&2
   exit 1
 fi
 if [ "$1" = "item" ] && [ "$2" = "get" ] && [ "$3" = "otp-item" ]; then
@@ -146,7 +151,18 @@ func TestWrapperEndToEnd(t *testing.T) {
 		t.Fatalf("cache should have been invalidated after OP_NO_CACHE=1 item edit: count=%d out=%q", readCount(t, counterPath), outAfterEdit)
 	}
 
-	// 8. Mutating command STILL clears cache even when cfg.Enabled=false
+	// 8. Failed global mutation (exit != 0) MUST NOT wipe cached entries!
+	prevCount = readCount(t, counterPath)
+	code, _, _ = run([]string{"vault", "delete", "fail-vault"})
+	if code != 1 {
+		t.Fatalf("expected fail-vault exit 1, got %d", code)
+	}
+	code, outAfterFailMut, _ := run([]string{"item", "get", "gitlab", "--format", "json"})
+	if code != 0 || outAfterFailMut != outAfterEdit || readCount(t, counterPath) != prevCount+1 {
+		t.Fatalf("failed vault delete must NOT wipe cache: code=%d count=%d want=%d", code, readCount(t, counterPath), prevCount+1)
+	}
+
+	// 9. Mutating command STILL clears cache even when cfg.Enabled=false
 	disabledCfg := config.Default()
 	disabledCfg.Enabled = false
 	var outMut bytes.Buffer
@@ -166,5 +182,81 @@ func TestWrapperEndToEnd(t *testing.T) {
 	st, err := client.Status()
 	if err != nil || st.Entries != 0 {
 		t.Fatalf("mutate while disabled must clear cache, got entries=%d err=%v", st.Entries, err)
+	}
+}
+
+func TestWrapperCrossAccountListReconcilePreservesSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	realBin := filepath.Join(dir, "real-op")
+	script := `#!/bin/sh
+echo '[{"id":"foreign-1","title":"Foreign","vault":{"id":"vf","name":"ForeignVault"},"category":"LOGIN","version":1}]'
+`
+	if err := os.WriteFile(realBin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake op: %v", err)
+	}
+
+	sock := shortTempSock(t)
+	d := cache.NewDaemon(sock, 10*time.Minute)
+	if err := d.Start(); err != nil {
+		t.Fatalf("Start daemon: %v", err)
+	}
+	defer d.Stop()
+
+	client := cache.NewClient(sock)
+	cfg := config.Default()
+
+	item1 := []byte(`{"id":"i1","title":"Primary Secret","version":1,"vault":{"id":"v1","name":"Personal"},"category":"LOGIN","fields":[{"id":"password","label":"password","value":"top-secret"}]}`)
+	if _, err := client.PutSnapshot(&vaultindex.SnapshotPayload{
+		Scope:         "work",
+		ScopeLabel:    "工作与开发全量",
+		Categories:    []string{"Login"},
+		TTLSeconds:    3600,
+		KeepOnLock:    true,
+		VaultsRaw:     []byte(`[{"id":"v1","name":"Personal"}]`),
+		ItemSummaries: []vaultindex.ItemMeta{{ID: "i1", Title: "Primary Secret", VaultID: "v1", VaultName: "Personal", Category: "LOGIN", Version: 1}},
+		ItemFullJSONs: map[string][]byte{"i1": item1},
+	}); err != nil {
+		t.Fatalf("PutSnapshot: %v", err)
+	}
+
+	// 1. Running `op item list --account secondary --format json` must NOT wipe primary snapshot!
+	var out, errBuf bytes.Buffer
+	code := Run(Options{
+		RealBin: realBin,
+		Args:    []string{"item", "list", "--account", "secondary", "--format", "json"},
+		Env:     os.Environ(),
+		Stdout:  &out,
+		Stderr:  &errBuf,
+		Client:  client,
+		Config:  &cfg,
+		TTL:     10 * time.Minute,
+	})
+	if code != 0 {
+		t.Fatalf("cross-account item list failed: code=%d err=%q", code, errBuf.String())
+	}
+	st, err := client.Status()
+	if err != nil || st.Snapshot == nil || !st.Snapshot.Active || st.Snapshot.ItemCount != 1 {
+		t.Fatalf("cross-account item list wiped primary snapshot! snap=%+v err=%v", st.Snapshot, err)
+	}
+
+	// 2. Running `op item list --config /tmp/alt-op --format json` must also skip reconciliation!
+	out.Reset()
+	errBuf.Reset()
+	code = Run(Options{
+		RealBin: realBin,
+		Args:    []string{"item", "list", "--config", "/tmp/alt-op", "--format", "json"},
+		Env:     os.Environ(),
+		Stdout:  &out,
+		Stderr:  &errBuf,
+		Client:  client,
+		Config:  &cfg,
+		TTL:     10 * time.Minute,
+	})
+	if code != 0 {
+		t.Fatalf("--config item list failed: code=%d err=%q", code, errBuf.String())
+	}
+	st, err = client.Status()
+	if err != nil || st.Snapshot == nil || !st.Snapshot.Active || st.Snapshot.ItemCount != 1 {
+		t.Fatalf("--config item list wiped primary snapshot! snap=%+v err=%v", st.Snapshot, err)
 	}
 }

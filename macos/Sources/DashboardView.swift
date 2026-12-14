@@ -149,14 +149,12 @@ struct DashboardView: View {
         }
         .sheet(item: $inspectedEvent) { ev in
             eventDetailSheet(ev)
-                .preferredColorScheme(service.appearanceMode.preferredColorScheme)
         }
         .sheet(item: $inspectedCacheItem) { item in
             cacheItemDetailSheet(item)
-                .preferredColorScheme(service.appearanceMode.preferredColorScheme)
         }
-        .preferredColorScheme(service.appearanceMode.preferredColorScheme)
         .onAppear {
+            service.applyAppearance()
             onTitleChange?(selectedTab.title(en: service.isEnglish))
         }
         .onChange(of: service.languageMode) { _ in
@@ -438,11 +436,15 @@ struct DashboardView: View {
         let snap = service.status?.snapshot
         let isExpiring = snap?.active == true && (snap?.remainingSeconds ?? 0) > 0 && (snap?.remainingSeconds ?? 0) <= 900
         let hasNewItems = snap?.active == true && (snap?.newItemsDetected ?? 0) > 0
+        let snapshotEnded = service.snapshotUnexpectedEnd
+        let sshUnloaded = snapshotEnded == nil && service.sshNeedsPreauth
         let sshRuleMissing = service.config.sshAgentEnabled && service.status?.running == true && service.status?.sshConfigManaged == false
         let opConflict = !(service.status?.opPathConflict ?? "").isEmpty
         let hasNotice = service.status?.preauthProgress?.running == true
             || isExpiring
             || hasNewItems
+            || snapshotEnded != nil
+            || sshUnloaded
             || service.status?.opVersionChanged == true
             || sshRuleMissing
             || opConflict
@@ -455,6 +457,10 @@ struct DashboardView: View {
                     expiringSoonStrip(snap)
                 } else if let snap, hasNewItems {
                     newItemsDetectedStrip(snap)
+                } else if let end = snapshotEnded {
+                    snapshotEndedStrip(end)
+                } else if sshUnloaded {
+                    sshKeysUnloadedStrip
                 }
                 if sshRuleMissing {
                     sshConfigMissingStrip
@@ -1044,6 +1050,10 @@ struct DashboardView: View {
                     insetDivider
                     sheetKeyValueRow(label: service.t("目标对象", "Target"), value: service.localizeDaemonText(ev.targetHint))
                 }
+                if ev.outcome == "miss" && !ev.missReason.isEmpty {
+                    insetDivider
+                    sheetKeyValueRow(label: service.t("未命中原因", "Miss Reason"), value: friendlyMissReason(ev.missReason))
+                }
                 if ev.sizeBytes > 0 {
                     insetDivider
                     sheetKeyValueRow(
@@ -1277,6 +1287,7 @@ struct DashboardView: View {
                                 }
                                 .labelsHidden()
                                 .pickerStyle(.menu)
+                                .id(service.isEnglish)
                                 .frame(width: service.isEnglish ? 216 : 184)
                             }
 
@@ -1469,6 +1480,7 @@ struct DashboardView: View {
                         }
                         .labelsHidden()
                         .pickerStyle(.menu)
+                        .id(service.isEnglish)
                         .frame(maxWidth: 280, alignment: .leading)
 
                         if !trimmedVault.isEmpty {
@@ -2745,6 +2757,62 @@ struct DashboardView: View {
         .help(msg)
     }
 
+    private func snapshotEndedStrip(_ end: SnapshotEndInfo) -> some View {
+        let t = CacheService.shortClockTime(end.endedAt)
+        let reasonText = service.localizeDaemonText(end.reason)
+        let msg: String = {
+            if end.kind == "expired" {
+                return t.isEmpty
+                    ? service.t("上次提前授权已到期自动销毁，当前 op 与 SSH 会重新弹指纹", "Previous Pre-Auth expired & shredded; op and SSH calls will prompt for Touch ID")
+                    : service.t("提前授权已于 \(t) 到期自动销毁，当前 op 与 SSH 会重新弹指纹", "Pre-Auth expired at \(t); op and SSH calls now prompt for Touch ID")
+            }
+            return t.isEmpty
+                ? service.t("提前授权已失效（\(reasonText)），当前 op 与 SSH 会重新弹指纹", "Pre-Auth invalidated (\(reasonText)); op and SSH calls will prompt for Touch ID")
+                : service.t("提前授权已于 \(t) 失效（\(reasonText)），当前 op 与 SSH 会重新弹指纹", "Pre-Auth invalidated at \(t) (\(reasonText)); op and SSH calls will prompt for Touch ID")
+        }()
+        return HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.orange)
+            Text(msg)
+                .font(.system(size: 12))
+                .monospacedDigit()
+            Spacer()
+            Button(service.t("一键重新授权", "Re-Authorize")) {
+                Task { await service.runPreauthWithSavedDefaults() }
+            }
+            .modifier(TahoeRegularButtonModifier())
+            .controlSize(.regular)
+            .disabled(service.isPreauthRunning || service.isBusy || !service.config.enabled)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .modifier(TahoeGlassPillSurface(cornerRadius: 14, tint: .orange))
+    }
+
+    private var sshKeysUnloadedStrip: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.orange)
+            Text(service.t(
+                "SSH / Git 代理已开启但当前未载入密钥（0 把），ssh / git 每次都会弹指纹",
+                "SSH / Git Agent is enabled with 0 cached keys — every ssh / git call will still prompt Touch ID"
+            ))
+            .font(.system(size: 12))
+            Spacer()
+            Button(service.t("一键提前授权", "Pre-Authorize")) {
+                Task { await service.runPreauthWithSavedDefaults() }
+            }
+            .modifier(TahoeRegularButtonModifier())
+            .controlSize(.regular)
+            .disabled(service.isPreauthRunning || service.isBusy || !service.config.enabled)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .modifier(TahoeGlassPillSurface(cornerRadius: 14, tint: .orange))
+    }
+
     private var sshConfigMissingStrip: some View {
         HStack(spacing: 10) {
             Image(systemName: "exclamationmark.triangle")
@@ -3107,8 +3175,8 @@ struct DashboardView: View {
                     )
                 }
                 return service.t(
-                    "已就绪 · 点「一键提前授权」载入 SSH 密钥后即可免弹窗",
-                    "Ready · click Pre-Authorize to load your SSH keys"
+                    "当前 0 把密钥（ssh / git 会继续弹指纹）· 点「一键提前授权」载入后即可免弹窗",
+                    "0 keys loaded (ssh / git will prompt) · click Pre-Authorize to load your SSH keys"
                 )
             }
             return service.t(
@@ -3148,6 +3216,7 @@ struct DashboardView: View {
 
     private var statusColor: Color {
         if !service.config.enabled { return .orange }
+        if service.snapshotUnexpectedEnd != nil || service.sshNeedsPreauth { return .orange }
         if service.status?.running == true { return .green }
         return .secondary
     }
@@ -3155,6 +3224,10 @@ struct DashboardView: View {
     private var statusShortText: String {
         if !service.config.enabled { return service.t("已暂停", "Paused") }
         if service.status?.snapshot?.active == true { return service.t("提前授权中", "Pre-Auth") }
+        if let end = service.snapshotUnexpectedEnd {
+            return end.kind == "expired" ? service.t("已过期", "Expired") : service.t("已失效", "Cleared")
+        }
+        if service.sshNeedsPreauth { return service.t("SSH 未载入", "SSH 0 keys") }
         if service.status?.running == true { return service.t("运行中", "Running") }
         return service.t("待机", "Standby")
     }
@@ -3208,6 +3281,37 @@ struct DashboardView: View {
         return geo[proxy.plotAreaFrame]
     }
 
+    private func friendlyMissReason(_ code: String) -> String {
+        switch code {
+        case "no_snapshot":
+            return service.t("尚未开启提前授权（或已过期/清空）", "Pre-Auth is not active (not loaded, expired, or cleared)")
+        case "cache_paused":
+            return service.t("缓存当前已暂停", "Cache is currently paused")
+        case "no_ssh_keys_in_snapshot":
+            return service.t("当前提前授权范围内没有 SSH 密钥", "No SSH keys in active Pre-Auth snapshot")
+        case "ssh_key_not_cached":
+            return service.t("该 SSH 密钥不在当前提前授权缓存中", "This SSH key is not in the active Pre-Auth snapshot")
+        case "item_not_found", "item_not_in_snapshot":
+            return service.t("条目不在当前缓存中（可能是新增条目或超出授权范围）", "Item not in active cache (newly added or outside Pre-Auth scope)")
+        case "account_scope_mismatch":
+            return service.t("请求账号与当前提前授权账号不一致", "Requested 1Password account differs from active Pre-Auth account")
+        case "vault_filter_mismatch", "tags_filter_mismatch", "unknown_vault":
+            return service.t("查询范围超出当前提前授权的保险库/标签筛选", "Query vault/tag falls outside active Pre-Auth filter")
+        case "excluded_or_uncovered_category":
+            return service.t("属于敏感分类（银行卡/证件等）或未包含在授权范围内", "Sensitive category (cards/IDs) or outside Pre-Auth categories")
+        case "incomplete_vault", "incomplete_category", "incomplete_snapshot":
+            return service.t("快照对应列表有变更或未完整加载，需回源刷新", "Snapshot list metadata is stale or partial; refreshed from 1Password")
+        case "bypass_env":
+            return service.t("使用了特殊环境变量（如归档/时间戳格式），按需回源", "Special env option (archive/timestamps/encoding) bypassed snapshot")
+        case "include_archive", "long_list", "unsupported_format", "unsupported_command_or_flag":
+            return service.t("命令包含特殊参数或格式，安全交由官方 op 处理", "Command uses special flags/format; handled directly by official op")
+        case "ambiguous_item":
+            return service.t("存在同名条目，交由官方 op 精确解析", "Multiple matching items; delegated to official op")
+        default:
+            return code
+        }
+    }
+
     private func outcomeDetailDescription(_ outcome: String) -> String {
         switch outcome {
         case "hit": return service.t("已直接从加密内存返回，未触发 1Password 指纹弹窗", "Served directly from encrypted RAM without triggering Touch ID")
@@ -3252,18 +3356,6 @@ struct DashboardView: View {
             return String(format: "%.1f KB", Double(bytes) / 1024.0)
         }
         return String(format: "%.1f MB", Double(bytes) / (1024.0 * 1024.0))
-    }
-}
-
-// MARK: - Appearance Mapping
-
-extension AppAppearanceMode {
-    var preferredColorScheme: ColorScheme? {
-        switch self {
-        case .system: return nil
-        case .light: return .light
-        case .dark: return .dark
-        }
     }
 }
 

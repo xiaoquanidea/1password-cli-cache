@@ -9,6 +9,7 @@ private let reopenDashboardNotification = NSNotification.Name("com.xiaoquanidea.
 
 enum MenuBarIconState: Hashable {
     case opVersionChanged
+    case attentionNeeded
     case paused
     case preauthActive
     case running
@@ -23,6 +24,7 @@ enum MenuBarIconRenderer {
         if service.status?.opVersionChanged == true { return .opVersionChanged }
         if !service.config.enabled { return .paused }
         if service.status?.snapshot?.active == true { return .preauthActive }
+        if service.needsPreauthAttention { return .attentionNeeded }
         if service.status?.running == true { return .running }
         return .standby
     }
@@ -149,8 +151,8 @@ enum MenuBarIconRenderer {
                 ctx.addLine(to: CGPoint(x: 14.9, y: 3.1))
                 ctx.strokePath()
 
-            case .opVersionChanged:
-                // Outline shield + keyhole + crisp top-right update dot
+            case .opVersionChanged, .attentionNeeded:
+                // Outline shield + keyhole + crisp top-right notification/attention dot
                 ctx.setStrokeColor(black.cgColor)
                 ctx.setLineWidth(1.55)
                 ctx.setLineJoin(.round)
@@ -190,6 +192,7 @@ final class DashboardWindowManager: NSObject, NSWindowDelegate {
 
     func show(service: CacheService) {
         if let existing = window {
+            existing.appearance = service.appearanceMode.nsAppearance
             NSApp.setActivationPolicy(.regular)
             Task { await service.refresh() }
             DispatchQueue.main.async {
@@ -352,7 +355,6 @@ struct CLICacheApp: App {
             PopoverView(service: service) {
                 DashboardWindowManager.shared.show(service: service)
             }
-            .preferredColorScheme(service.appearanceMode.preferredColorScheme)
         } label: {
             Image(nsImage: MenuBarIconRenderer.image(for: MenuBarIconRenderer.state(for: service)))
                 .accessibilityLabel("1Password CLI Cache")

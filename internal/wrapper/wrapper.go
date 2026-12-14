@@ -69,9 +69,14 @@ func Run(opts Options) int {
 
 	// Even when caching is paused (cfg.Enabled == false), mutating commands MUST still
 	// invalidate affected daemon entries so stale secrets never resurrect on re-enable.
+	// Guard against accidental snapshot wipes when a command fails (non-zero exit code),
+	// while still invalidating on signout or batch item delete where partial changes may occur.
 	if decision.Action == classify.ActionMutate {
 		code := runSubprocess(opts, opts.Stdout)
-		if opts.Client != nil {
+		shouldInvalidate := code == 0 ||
+			decision.CmdKey == "signout" ||
+			(decision.CmdKey == "item delete" && decision.MutateKind == "full")
+		if shouldInvalidate && opts.Client != nil {
 			_, _ = opts.Client.InvalidateMutation(
 				decision.MutateKind,
 				decision.MutateTarget,
@@ -81,6 +86,8 @@ func Run(opts Options) int {
 			if opts.Debug {
 				fmt.Fprintf(opts.Stderr, "[1password-cli-cache] invalidated cache after mutating command (kind=%s target=%q)\n", decision.MutateKind, decision.MutateTarget)
 			}
+		} else if !shouldInvalidate && opts.Debug {
+			fmt.Fprintf(opts.Stderr, "[1password-cli-cache] skipped invalidation for failed mutating command (exit=%d cmd=%q)\n", code, decision.Summary)
 		}
 		return code
 	}
@@ -331,7 +338,8 @@ func maybeReconcileItemList(opts Options, stdout []byte) {
 		if arg == "--" {
 			break
 		}
-		if arg == "--include-archive" || strings.HasPrefix(arg, "--include-archive=") {
+		if arg == "--include-archive" || strings.HasPrefix(arg, "--include-archive=") ||
+			arg == "--config" || strings.HasPrefix(arg, "--config=") {
 			return
 		}
 		if arg == "--favorite" || strings.HasPrefix(arg, "--favorite=") ||
@@ -362,7 +370,8 @@ func maybeReconcileItemList(opts Options, stdout []byte) {
 	if !hasNarrowFilter && vaultFilter != "" {
 		reconcileVault = vaultFilter
 	}
-	_, _ = opts.Client.ReconcileList(slim, reconcileVault, isFull)
+	acctScope := vaultindex.AccountScopeKey(opts.Args, opts.Env)
+	_, _ = opts.Client.ReconcileListWithScope(slim, reconcileVault, acctScope, isFull)
 }
 
 func effectiveTTL(opts Options, cfg config.Config, decision classify.Decision) time.Duration {

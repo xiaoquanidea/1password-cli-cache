@@ -196,6 +196,18 @@ func TestSurgicalInvalidationAndPassiveReconcile(t *testing.T) {
 		t.Fatalf("expected 2 items remaining after editing GitLab, got %d", st.Snapshot.ItemCount)
 	}
 
+	// 2b. Cross-account passive reconcile MUST NOT evict primary-account snapshot items!
+	otherAcctList := []vaultindex.ItemMeta{
+		{ID: "x99", Title: "Foreign Account Secret", VaultID: "v-foreign", VaultName: "Foreign", Category: "LOGIN", Version: 1},
+	}
+	if evicted, err := client.ReconcileListWithScope(otherAcctList, "", "acct:foreign", true); err != nil || evicted != 0 {
+		t.Fatalf("cross-account ReconcileListWithScope = (%d, %v), want (0, nil)", evicted, err)
+	}
+	st, _ = client.Status()
+	if st.Snapshot == nil || !st.Snapshot.Active || st.Snapshot.ItemCount != 2 {
+		t.Fatalf("cross-account reconcile must keep both primary snapshot items intact, got %+v", st.Snapshot)
+	}
+
 	// 3. Passive list reconcile detects remotely bumped version on Prod DB + remote deletion of Staging API + 1 new item!
 	freshList := []vaultindex.ItemMeta{
 		{ID: "i2", Title: "Prod DB", VaultID: "v1", VaultName: "Personal", Category: "DATABASE", Version: 3, UpdatedAt: "2026-01-05T00:00:00Z"},
@@ -222,5 +234,108 @@ func TestSurgicalInvalidationAndPassiveReconcile(t *testing.T) {
 	stAfter, _ := client.Status()
 	if len(stAfter.RecentEvents) != evBefore {
 		t.Fatalf("empty mutations polluted audit log: before=%d after=%d", evBefore, len(stAfter.RecentEvents))
+	}
+}
+
+func TestSleepSafeDualClockExpiryAndLastSnapshotEnd(t *testing.T) {
+	// 1. Unit-test dual-clock semantics directly:
+	//    a) Normal awake: not expired
+	base := time.Now()
+	expWall := wallClock(base).Add(10 * time.Minute)
+	expMono := base.Add(10 * time.Minute)
+	if isExpired(base.Add(5*time.Minute), expWall, expMono) {
+		t.Fatal("should not be expired at +5m")
+	}
+	//    b) Simulated macOS sleep: wall clock advanced +15m (past expWall), while monotonic clock only advanced +2m!
+	//       Construct a time.Time whose monotonic part is +2m and wall part is +15m by comparing against an older expWall.
+	sleepExpWall := wallClock(base).Add(-5 * time.Minute) // wall deadline already 5m in the past
+	sleepExpMono := base.Add(8 * time.Minute)             // monotonic deadline still 8m in the future (paused during sleep)
+	if !isExpired(base, sleepExpWall, sleepExpMono) {
+		t.Fatal("secret MUST expire when wall clock passes expiresAt across macOS sleep")
+	}
+	if rem := remainingDuration(base, sleepExpWall, sleepExpMono); rem != 0 {
+		t.Fatalf("remainingDuration across expired sleep must be 0, got %v", rem)
+	}
+	//    c) Partial sleep: wall remaining 3m, mono remaining 8m -> remainingDuration must return min (3m) matching expires_at!
+	partialWall := wallClock(base).Add(3 * time.Minute)
+	if rem := remainingDuration(base, partialWall, sleepExpMono); rem < 2*time.Minute+59*time.Second || rem > 3*time.Minute+time.Second {
+		t.Fatalf("expected ~3m wall remaining after partial sleep, got %v", rem)
+	}
+	//    d) Backward system clock jump: wall deadline looks 2h in the future, monotonic already passed -> MUST still expire!
+	rollbackWall := wallClock(base).Add(2 * time.Hour)
+	rollbackMono := base.Add(-1 * time.Second)
+	if !isExpired(base, rollbackWall, rollbackMono) {
+		t.Fatal("backward clock jump must NEVER extend TTL past monotonic deadline")
+	}
+	if rem := remainingDuration(base, rollbackWall, rollbackMono); rem != 0 {
+		t.Fatalf("remainingDuration after monotonic expiry must be 0, got %v", rem)
+	}
+
+	// 2. Verify daemon records LastSnapshotEnd across expiration, mutation full-clear, list_only preservation, and clears on re-preauth!
+	dir, err := os.MkdirTemp("/tmp", "opcs-end-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "d.sock")
+	d := NewDaemonWithConfig(sock, config.Default())
+	if err := d.Start(); err != nil {
+		t.Fatalf("start daemon: %v", err)
+	}
+	defer d.Stop()
+	client := NewClient(sock)
+
+	putOne := func(ttlSecs int64) {
+		t.Helper()
+		item1 := []byte(`{"id":"i1","title":"GitLab","vault":{"id":"v1","name":"Personal"},"category":"LOGIN","fields":[{"id":"password","label":"password","value":"pw1"}]}`)
+		_, err := client.PutSnapshot(&vaultindex.SnapshotPayload{
+			Scope:         "work",
+			ScopeLabel:    "工作与开发全量",
+			Categories:    []string{"Login"},
+			TTLSeconds:    ttlSecs,
+			KeepOnLock:    true,
+			VaultsRaw:     []byte(`[{"id":"v1","name":"Personal"}]`),
+			ItemSummaries: []vaultindex.ItemMeta{{ID: "i1", Title: "GitLab", VaultID: "v1", VaultName: "Personal", Category: "LOGIN"}},
+			ItemFullJSONs: map[string][]byte{"i1": item1},
+		})
+		if err != nil {
+			t.Fatalf("PutSnapshot: %v", err)
+		}
+	}
+
+	putOne(3600)
+	// list_only (e.g. op document edit) MUST preserve snapshot!
+	if _, err := client.InvalidateMutation("list_only", "", "Personal", "写操作自动失效 (op document edit)"); err != nil {
+		t.Fatalf("list_only invalidate: %v", err)
+	}
+	st, _ := client.Status()
+	if st.Snapshot == nil || !st.Snapshot.Active || st.LastSnapshotEnd != nil {
+		t.Fatalf("list_only must preserve snapshot and keep LastSnapshotEnd nil: snap=%+v end=%+v", st.Snapshot, st.LastSnapshotEnd)
+	}
+
+	// Simulate wall-clock sleep past expiry on the live daemon snapshot!
+	d.mu.Lock()
+	d.snapshot.expiresAt = wallClock(time.Now()).Add(-2 * time.Second)
+	d.mu.Unlock()
+	stExp, _ := client.Status()
+	if stExp.Snapshot != nil && stExp.Snapshot.Active {
+		t.Fatalf("snapshot should have expired after wall clock passed expiresAt")
+	}
+	if stExp.LastSnapshotEnd == nil || stExp.LastSnapshotEnd.Kind != "expired" || stExp.LastSnapshotEnd.ItemCount != 1 {
+		t.Fatalf("expected LastSnapshotEnd(kind=expired, items=1), got %+v", stExp.LastSnapshotEnd)
+	}
+
+	// Re-preauth clears LastSnapshotEnd; global mutation sets LastSnapshotEnd(kind=mutation)!
+	putOne(3600)
+	stActive, _ := client.Status()
+	if stActive.LastSnapshotEnd != nil {
+		t.Fatalf("expected LastSnapshotEnd cleared once new snapshot is active, got %+v", stActive.LastSnapshotEnd)
+	}
+	if _, err := client.InvalidateMutation("full", "", "", "写操作自动失效 (op vault delete)"); err != nil {
+		t.Fatalf("full mutation: %v", err)
+	}
+	stMut, _ := client.Status()
+	if stMut.LastSnapshotEnd == nil || stMut.LastSnapshotEnd.Kind != "mutation" || !strings.Contains(stMut.LastSnapshotEnd.Reason, "vault delete") {
+		t.Fatalf("expected LastSnapshotEnd(kind=mutation), got %+v", stMut.LastSnapshotEnd)
 	}
 }

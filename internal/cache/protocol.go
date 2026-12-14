@@ -13,7 +13,7 @@ import (
 	"github.com/xiaoquanidea/1password-cli-cache/internal/vaultindex"
 )
 
-var DaemonVersion = "0.9.13"
+var DaemonVersion = "0.9.14"
 
 const (
 	ProtocolVersion = 4
@@ -22,7 +22,7 @@ const (
 	MaxEntryBytes = 2 * 1024 * 1024 // 2 MiB per cached entry
 	MaxEntries    = 512
 	InflightTTL   = 180 * time.Second
-	MaxEvents     = 100
+	MaxEvents     = 300
 )
 
 // DefaultSocketPath returns the standard production daemon socket path (ignoring OP_CACHE_SOCK).
@@ -172,6 +172,15 @@ type ActivityEvent struct {
 	MissReason string `json:"miss_reason,omitempty"`
 }
 
+// SnapshotEndInfo records why and when the most recent pre-auth snapshot ended,
+// preserved across event-ring rollovers so the UI can clearly explain why Touch ID resumed.
+type SnapshotEndInfo struct {
+	Kind      string `json:"kind"` // "expired", "cleared", "mutation", "screen_lock", "emptied"
+	Reason    string `json:"reason"`
+	EndedAt   string `json:"ended_at"`
+	ItemCount int    `json:"item_count,omitempty"`
+}
+
 // HourlyBucket aggregates hits and misses per local hour for the dashboard chart.
 type HourlyBucket struct {
 	Hour   string `json:"hour"`
@@ -201,6 +210,7 @@ type DaemonStats struct {
 	SSHConfigMode     string                      `json:"ssh_config_mode,omitempty"`
 	Config            config.Config               `json:"config"`
 	Snapshot          *vaultindex.SnapshotSummary `json:"snapshot,omitempty"`
+	LastSnapshotEnd   *SnapshotEndInfo            `json:"last_snapshot_end,omitempty"`
 	Catalog           *CatalogInfo                `json:"catalog,omitempty"`
 	PreauthProgress   *PreauthProgress            `json:"preauth_progress,omitempty"`
 	Items             []CachedItemSummary         `json:"items"`
