@@ -132,3 +132,64 @@ func TestFilteredItemListWithPartialStep3AndGranularDelete(t *testing.T) {
 		t.Fatalf("AccountScopeKey leaked raw secret token: %q", tokScope)
 	}
 }
+
+func TestDottedTopLevelFieldAndEncodingFlag(t *testing.T) {
+	itemMeta := ItemMeta{
+		ID:          "it-dot",
+		Title:       "ServiceConfig",
+		VaultID:     "v1",
+		VaultName:   "Personal",
+		Category:    "LOGIN",
+		SummaryJSON: json.RawMessage(`{"id":"it-dot","title":"ServiceConfig","vault":{"id":"v1","name":"Personal"},"category":"LOGIN"}`),
+	}
+	idx := &IndexState{
+		Categories: PresetCategories(ScopeWork),
+		Vaults:     []Vault{{ID: "v1", Name: "Personal"}},
+		Items:      []ItemMeta{itemMeta},
+		ListItems:  []ItemMeta{itemMeta},
+	}
+	decrypt := func(id string) ([]byte, error) {
+		return []byte(`{
+			"id":"it-dot",
+			"title":"ServiceConfig",
+			"category":"LOGIN",
+			"fields":[
+				{"id":"f1","type":"STRING","label":"api.key","value":"top-level-dotted-val"},
+				{"id":"f2","type":"STRING","label":"token","value":"sec-token-val","section":{"id":"s1","label":"prod"}}
+			]
+		}`), nil
+	}
+
+	// 1. Dotted top-level field name (`--fields api.key`) MUST hit snapshot!
+	resDot := idx.Resolve(QueryInput{
+		Args: []string{"item", "get", "ServiceConfig", "--fields", "api.key"},
+	}, decrypt)
+	if !resDot.Matched || strings.TrimSpace(string(resDot.Output)) != "top-level-dotted-val" {
+		t.Fatalf("expected dotted top-level field hit, got matched=%v miss=%q out=%q", resDot.Matched, resDot.MissReason, string(resDot.Output))
+	}
+
+	// 2. Sectioned field (`--fields prod.token`) still works as expected.
+	resSec := idx.Resolve(QueryInput{
+		Args: []string{"item", "get", "ServiceConfig", "--fields", "prod.token"},
+	}, decrypt)
+	if !resSec.Matched || strings.TrimSpace(string(resSec.Output)) != "sec-token-val" {
+		t.Fatalf("expected sectioned field hit, got matched=%v miss=%q out=%q", resSec.Matched, resSec.MissReason, string(resSec.Output))
+	}
+
+	// 3. Explicit `--encoding utf-8` / `--encoding=utf8` hits snapshot; non-UTF-8 encoding misses safely.
+	for _, encArgs := range [][]string{
+		{"item", "get", "ServiceConfig", "--fields", "api.key", "--encoding", "utf-8"},
+		{"item", "get", "ServiceConfig", "--fields", "api.key", "--encoding=UTF8"},
+	} {
+		r := idx.Resolve(QueryInput{Args: encArgs}, decrypt)
+		if !r.Matched || strings.TrimSpace(string(r.Output)) != "top-level-dotted-val" {
+			t.Fatalf("expected utf-8 encoding %v to hit, got matched=%v miss=%q", encArgs, r.Matched, r.MissReason)
+		}
+	}
+	resLatin := idx.Resolve(QueryInput{
+		Args: []string{"item", "get", "ServiceConfig", "--fields", "api.key", "--encoding", "latin1"},
+	}, decrypt)
+	if resLatin.Matched || resLatin.MissReason != "unsupported_command_or_flag" {
+		t.Fatalf("expected non-utf-8 encoding to miss safely, got matched=%v miss=%q", resLatin.Matched, resLatin.MissReason)
+	}
+}

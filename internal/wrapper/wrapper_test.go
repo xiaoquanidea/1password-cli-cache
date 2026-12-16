@@ -260,3 +260,200 @@ echo '[{"id":"foreign-1","title":"Foreign","vault":{"id":"vf","name":"ForeignVau
 		t.Fatalf("--config item list wiped primary snapshot! snap=%+v err=%v", st.Snapshot, err)
 	}
 }
+
+func TestWrapperPassiveReconcileSelfHealsListAndBypassReadPreservesList(t *testing.T) {
+	dir := t.TempDir()
+	counterFile := filepath.Join(dir, "op-calls.log")
+	realBin := filepath.Join(dir, "real-op")
+	script := `#!/bin/sh
+echo "$*" >> "` + counterFile + `"
+case "$1 $2" in
+  "item create")
+    echo '{"id":"i3","title":"Created Item"}'
+    ;;
+  "item list")
+    if [ "$OP_INCLUDE_ARCHIVE" = "true" ]; then
+      echo '[{"id":"i1","title":"Stable App","vault":{"id":"v1","name":"Personal"},"category":"LOGIN","version":1},{"id":"i-arch","title":"Archived Item","vault":{"id":"v1","name":"Personal"},"category":"LOGIN","version":1}]'
+    else
+      echo '[{"id":"i1","title":"Stable App","vault":{"id":"v1","name":"Personal"},"category":"LOGIN","version":1},{"id":"i2","title":"Rotated App","vault":{"id":"v1","name":"Personal"},"category":"LOGIN","version":2},{"id":"i3","title":"Created Item","vault":{"id":"v1","name":"Personal"},"category":"LOGIN","version":1},{"id":"i4","title":"Other App","vault":{"id":"v1","name":"Personal"},"category":"LOGIN","version":1},{"id":"cc1","title":"Corp Visa","vault":{"id":"v1","name":"Personal"},"category":"CREDIT_CARD","version":1}]'
+    fi
+    ;;
+  "item get")
+    case "$3" in
+      i2|"Rotated App")
+        echo '{"id":"i2","title":"Rotated App","version":2,"vault":{"id":"v1","name":"Personal"},"category":"LOGIN","fields":[{"id":"password","label":"password","value":"new-rotated-pass"}]}'
+        ;;
+      i1|"Stable App")
+        echo '{"id":"i1","title":"Stable App","version":1,"vault":{"id":"v1","name":"Personal"},"category":"LOGIN","fields":[{"id":"password","label":"password","value":"fresh-stable-pass"}]}'
+        ;;
+      *)
+        echo '{"id":"i3","title":"Created Item","version":1,"vault":{"id":"v1","name":"Personal"},"category":"LOGIN","fields":[{"id":"password","label":"password","value":"created-pass"}]}'
+        ;;
+    esac
+    ;;
+  *)
+    echo '{}'
+    ;;
+esac
+`
+	if err := os.WriteFile(realBin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake op: %v", err)
+	}
+	countCalls := func() int {
+		b, err := os.ReadFile(counterFile)
+		if err != nil {
+			return 0
+		}
+		lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+		if len(lines) == 1 && lines[0] == "" {
+			return 0
+		}
+		return len(lines)
+	}
+
+	sock := shortTempSock(t)
+	d := cache.NewDaemon(sock, 10*time.Minute)
+	if err := d.Start(); err != nil {
+		t.Fatalf("Start daemon: %v", err)
+	}
+	defer d.Stop()
+
+	client := cache.NewClient(sock)
+	cfg := config.Default()
+
+	item1 := []byte(`{"id":"i1","title":"Stable App","version":1,"vault":{"id":"v1","name":"Personal"},"category":"LOGIN","fields":[{"id":"password","label":"password","value":"old-stable-pass"}]}`)
+	item2 := []byte(`{"id":"i2","title":"Rotated App","version":1,"vault":{"id":"v1","name":"Personal"},"category":"LOGIN","fields":[{"id":"password","label":"password","value":"old-rotated-pass"}]}`)
+	item4 := []byte(`{"id":"i4","title":"Other App","version":1,"vault":{"id":"v1","name":"Personal"},"category":"LOGIN","fields":[{"id":"password","label":"password","value":"other-pass"}]}`)
+	if _, err := client.PutSnapshot(&vaultindex.SnapshotPayload{
+		Scope:      "work",
+		ScopeLabel: "工作与开发全量",
+		Categories: []string{"Login"},
+		TTLSeconds: 3600,
+		KeepOnLock: true,
+		VaultsRaw:  []byte(`[{"id":"v1","name":"Personal"}]`),
+		ItemSummaries: []vaultindex.ItemMeta{
+			{ID: "i1", Title: "Stable App", VaultID: "v1", VaultName: "Personal", Category: "LOGIN", Version: 1, SummaryJSON: []byte(`{"id":"i1","title":"Stable App","vault":{"id":"v1","name":"Personal"},"category":"LOGIN","version":1}`)},
+			{ID: "i2", Title: "Rotated App", VaultID: "v1", VaultName: "Personal", Category: "LOGIN", Version: 1, SummaryJSON: []byte(`{"id":"i2","title":"Rotated App","vault":{"id":"v1","name":"Personal"},"category":"LOGIN","version":1}`)},
+			{ID: "i4", Title: "Other App", VaultID: "v1", VaultName: "Personal", Category: "LOGIN", Version: 1, SummaryJSON: []byte(`{"id":"i4","title":"Other App","vault":{"id":"v1","name":"Personal"},"category":"LOGIN","version":1}`)},
+		},
+		ItemFullJSONs: map[string][]byte{"i1": item1, "i2": item2, "i4": item4},
+	}); err != nil {
+		t.Fatalf("PutSnapshot: %v", err)
+	}
+
+	runOp := func(args []string, extraEnv ...string) (int, string) {
+		t.Helper()
+		var out, errBuf bytes.Buffer
+		env := append(os.Environ(), extraEnv...)
+		code := Run(Options{
+			RealBin: realBin,
+			Args:    args,
+			Env:     env,
+			Stdout:  &out,
+			Stderr:  &errBuf,
+			Client:  client,
+			Config:  &cfg,
+			TTL:     10 * time.Minute,
+		})
+		return code, out.String()
+	}
+
+	// 1. `op item create --vault Personal` marks Personal list stale (1 upstream call).
+	if code, _ := runOp([]string{"item", "create", "--vault", "Personal", "--category", "Login", "--title", "Created Item"}); code != 0 {
+		t.Fatalf("item create failed: code=%d", code)
+	}
+	if got := countCalls(); got != 1 {
+		t.Fatalf("expected 1 upstream call after item create, got %d", got)
+	}
+
+	// 2. First `op item list --format json` misses once (incomplete_vault), returns full list including
+	//    a CREDIT_CARD (refused from on-demand cache!), passively reconciles & self-heals snapshot ListItems!
+	code, out1 := runOp([]string{"item", "list", "--format", "json"})
+	if code != 0 || !strings.Contains(out1, "Created Item") {
+		t.Fatalf("first item list failed: code=%d out=%q", code, out1)
+	}
+	if got := countCalls(); got != 2 {
+		t.Fatalf("expected 2 upstream calls after first item list, got %d", got)
+	}
+
+	// 3. Second & third `op item list --format json` MUST hit healed snapshot with 0 upstream calls,
+	//    include Created Item & Rotated App, and NEVER contain Corp Visa (CREDIT_CARD)!
+	for i := 0; i < 2; i++ {
+		code, outHit := runOp([]string{"item", "list", "--format", "json"})
+		if code != 0 {
+			t.Fatalf("repeat item list #%d failed: code=%d", i+1, code)
+		}
+		if !strings.Contains(outHit, "Created Item") || !strings.Contains(outHit, "Rotated App") || !strings.Contains(outHit, "Stable App") {
+			t.Fatalf("healed snapshot list missing expected items: %q", outHit)
+		}
+		if strings.Contains(outHit, "Corp Visa") || strings.Contains(outHit, "CREDIT_CARD") {
+			t.Fatalf("excluded CREDIT_CARD leaked into healed snapshot ListItems: %q", outHit)
+		}
+	}
+	if got := countCalls(); got != 2 {
+		t.Fatalf("repeat item list calls should hit healed snapshot with 0 extra upstream calls, got total=%d", got)
+	}
+
+	// 4. Unchanged Stable App STILL hits snapshot (0 upstream calls), while remotely rotated Rotated App
+	//    misses snapshot once and fetches fresh secret!
+	code, stableOut := runOp([]string{"item", "get", "Stable App", "--format", "json"})
+	if code != 0 || !strings.Contains(stableOut, "old-stable-pass") {
+		t.Fatalf("Stable App should hit snapshot: code=%d out=%q", code, stableOut)
+	}
+	if got := countCalls(); got != 2 {
+		t.Fatalf("Stable App should not hit upstream, got total=%d", got)
+	}
+	code, rotatedOut := runOp([]string{"item", "get", "Rotated App", "--format", "json"})
+	if code != 0 || !strings.Contains(rotatedOut, "new-rotated-pass") {
+		t.Fatalf("Rotated App should fetch fresh secret: code=%d out=%q", code, rotatedOut)
+	}
+	if got := countCalls(); got != 3 {
+		t.Fatalf("Rotated App should trigger exactly 1 upstream fetch, got total=%d", got)
+	}
+
+	// 5. OP_NO_CACHE=1 bypass read of Stable App evicts ONLY its secret (not ListItems / MissingScopes!):
+	//    next `op item list` MUST still hit snapshot (0 upstream calls), while next `op item get Stable App` fetches fresh!
+	code, bypassOut := runOp([]string{"item", "get", "Stable App", "--format", "json"}, "OP_NO_CACHE=1")
+	if code != 0 || !strings.Contains(bypassOut, "fresh-stable-pass") {
+		t.Fatalf("bypass read Stable App failed: code=%d out=%q", code, bypassOut)
+	}
+	if got := countCalls(); got != 4 {
+		t.Fatalf("bypass read should hit upstream once, got total=%d", got)
+	}
+	code, listAfterBypass := runOp([]string{"item", "list", "--format", "json"})
+	if code != 0 || !strings.Contains(listAfterBypass, "Stable App") || !strings.Contains(listAfterBypass, "Other App") {
+		t.Fatalf("item list after bypass_read must hit snapshot & keep Stable App: code=%d out=%q", code, listAfterBypass)
+	}
+	if got := countCalls(); got != 4 {
+		t.Fatalf("item list after bypass_read must NOT hit upstream, got total=%d", got)
+	}
+	// Normal `op item get Stable App` after bypass_read must fetch fresh secret (no stale snapshot secret!),
+	// while unrelated Other App still hits snapshot with 0 upstream calls!
+	code, stableFresh := runOp([]string{"item", "get", "Stable App", "--format", "json"})
+	if code != 0 || !strings.Contains(stableFresh, "fresh-stable-pass") {
+		t.Fatalf("Stable App after bypass_read must return fresh secret: code=%d out=%q", code, stableFresh)
+	}
+	if got := countCalls(); got != 5 {
+		t.Fatalf("Stable App after bypass_read should fetch once from upstream, got total=%d", got)
+	}
+	code, otherHit := runOp([]string{"item", "get", "Other App", "--format", "json"})
+	if code != 0 || !strings.Contains(otherHit, "other-pass") {
+		t.Fatalf("Other App should still hit snapshot: code=%d out=%q", code, otherHit)
+	}
+	if got := countCalls(); got != 5 {
+		t.Fatalf("Other App should hit snapshot with 0 upstream calls, got total=%d", got)
+	}
+
+	// 6. OP_INCLUDE_ARCHIVE=true item list MUST NOT pollute ListItems with archived items!
+	code, archOut := runOp([]string{"item", "list", "--format", "json"}, "OP_INCLUDE_ARCHIVE=true")
+	if code != 0 || !strings.Contains(archOut, "Archived Item") {
+		t.Fatalf("archive item list failed: code=%d out=%q", code, archOut)
+	}
+	code, listAfterArch := runOp([]string{"item", "list", "--format", "json"})
+	if code != 0 || strings.Contains(listAfterArch, "Archived Item") {
+		t.Fatalf("OP_INCLUDE_ARCHIVE=true polluted snapshot ListItems: %q", listAfterArch)
+	}
+	if got := countCalls(); got != 6 {
+		t.Fatalf("normal item list after archive list should still hit snapshot (total=6), got %d", got)
+	}
+}

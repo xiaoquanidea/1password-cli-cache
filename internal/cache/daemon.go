@@ -1409,6 +1409,10 @@ func (d *Daemon) handlePutSnapshot(payload *vaultindex.SnapshotPayload, caller s
 }
 
 func (d *Daemon) evictSnapshotItemLocked(itemID string, markMissingScope bool) (string, bool) {
+	return d.evictSnapshotItemOptsLocked(itemID, true, markMissingScope)
+}
+
+func (d *Daemon) evictSnapshotItemOptsLocked(itemID string, removeFromList bool, markMissingScope bool) (string, bool) {
 	if d.snapshot == nil || itemID == "" {
 		return "", false
 	}
@@ -1416,6 +1420,12 @@ func (d *Daemon) evictSnapshotItemLocked(itemID string, markMissingScope bool) (
 	if !exists {
 		return "", false
 	}
+	// If keeping the item in ListItems (e.g. bypass_read secret-only eviction) on a snapshot
+	// whose ListItems was not populated separately, copy Items first so listSource() stays intact.
+	if !removeFromList && len(d.snapshot.index.ListItems) == 0 && len(d.snapshot.index.Items) > 0 {
+		d.snapshot.index.ListItems = append([]vaultindex.ItemMeta(nil), d.snapshot.index.Items...)
+	}
+
 	d.snapshot.totalBytes -= int64(si.plainSize)
 	if d.snapshot.totalBytes < 0 {
 		d.snapshot.totalBytes = 0
@@ -1447,7 +1457,7 @@ func (d *Daemon) evictSnapshotItemLocked(itemID string, markMissingScope bool) (
 		nextItems = append(nextItems, it)
 	}
 	d.snapshot.index.Items = nextItems
-	if len(d.snapshot.index.ListItems) > 0 {
+	if removeFromList && len(d.snapshot.index.ListItems) > 0 {
 		nextList := make([]vaultindex.ItemMeta, 0, len(d.snapshot.index.ListItems))
 		for _, it := range d.snapshot.index.ListItems {
 			if it.ID == itemID {
@@ -1663,13 +1673,16 @@ func (d *Daemon) handleInvalidateMutation(req Request, caller string) int {
 				}
 			}
 		}
-		markListStale := true
+		// Forced bypass reads (`OP_NO_CACHE=1 op item get/read`) only evict cached secret bodies so
+		// the next read fetches a fresh value, without dropping list metadata or poisoning MissingScopes.
+		removeFromList := kind != "bypass_read"
+		markListStale := kind != "bypass_read"
 		if kind == "item_delete" && len(matchedIDs) == 1 && exactIDMatch {
 			// Exact single-ID deletion removes the item cleanly from ListItems without needing list fallback.
 			markListStale = false
 		}
 		for _, id := range matchedIDs {
-			if lbl, ok := d.evictSnapshotItemLocked(id, markListStale); ok {
+			if lbl, ok := d.evictSnapshotItemOptsLocked(id, removeFromList, markListStale); ok {
 				affected++
 				evictedLabels = append(evictedLabels, lbl)
 			}
@@ -1731,7 +1744,7 @@ func (d *Daemon) handleInvalidateMutation(req Request, caller string) int {
 // run against the active in-memory snapshot (0 extra Touch ID prompts!), auto-evicting any item
 // modified or deleted in 1Password Desktop/Web/Mobile and flagging newly added items.
 func (d *Daemon) handleReconcileList(req Request, caller string) int {
-	if len(req.ReconcileItems) == 0 && !req.ReconcileFull {
+	if len(req.ReconcileItems) == 0 && !req.ReconcileFull && strings.TrimSpace(req.ReconcileVault) == "" {
 		return 0
 	}
 	now := time.Now()
@@ -1741,7 +1754,7 @@ func (d *Daemon) handleReconcileList(req Request, caller string) int {
 	// Never reconcile items from a different 1Password account against this snapshot (would falsely
 	// treat every item in the snapshot as remotely deleted!).
 	d.expireSnapshotLocked(now)
-	if d.snapshot != nil && d.snapshot.index != nil && req.AccountScope != d.snapshot.index.AccountScope {
+	if d.snapshot != nil && d.snapshot.index != nil && !d.snapshot.index.AccountScopeMatches(req.AccountScope) {
 		return 0
 	}
 
@@ -1760,6 +1773,18 @@ func (d *Daemon) handleReconcileList(req Request, caller string) int {
 	}
 
 	scopeVault := strings.TrimSpace(req.ReconcileVault)
+	// Refresh snapshot ListItems & heal MissingScopes only when the fresh list covers the full
+	// account or a known vault AND every item carries its non-sensitive SummaryJSON.
+	canRefreshList := req.ReconcileFull || (scopeVault != "" && (len(d.snapshot.index.Vaults) == 0 || d.snapshot.index.MatchingVaultCount(scopeVault) == 1))
+	if canRefreshList {
+		for _, it := range req.ReconcileItems {
+			if len(bytes.TrimSpace(it.SummaryJSON)) == 0 {
+				canRefreshList = false
+				break
+			}
+		}
+	}
+
 	var updatedIDs []string
 	var deletedIDs []string
 	var updatedTitles []string
@@ -1781,7 +1806,7 @@ func (d *Daemon) handleReconcileList(req Request, caller string) int {
 			continue
 		}
 		// Item missing from fresh list -> deleted remotely (only conclude deletion if the list covered its scope).
-		if req.ReconcileFull || (scopeVault != "" && (old.VaultID == scopeVault || strings.EqualFold(old.VaultName, scopeVault))) {
+		if req.ReconcileFull || (scopeVault != "" && snapshotItemInVault(d.snapshot.index, old, scopeVault)) {
 			deletedIDs = append(deletedIDs, old.ID)
 			if old.Title != "" {
 				deletedTitles = append(deletedTitles, old.Title)
@@ -1792,7 +1817,8 @@ func (d *Daemon) handleReconcileList(req Request, caller string) int {
 	evicted := 0
 	var evictedLabels []string
 	for _, id := range updatedIDs {
-		if lbl, ok := d.evictSnapshotItemLocked(id, true); ok {
+		// When we are refreshing ListItems from this fresh list below, do not re-poison MissingScopes.
+		if lbl, ok := d.evictSnapshotItemOptsLocked(id, true, !canRefreshList); ok {
 			evicted++
 			evictedLabels = append(evictedLabels, lbl)
 		}
@@ -1822,50 +1848,24 @@ func (d *Daemon) handleReconcileList(req Request, caller string) int {
 		}
 	}
 
-	// Detect newly added items matching the active snapshot's scope so the App displays its sync strip.
+	// Refresh non-sensitive ListItems + heal covered MissingScopes AND detect new/modified items
+	// matching the active snapshot's scope so the App displays its incremental sync strip.
 	if d.snapshot != nil && d.snapshot.index != nil {
-		allowedCats := make(map[string]bool, len(d.snapshot.categories))
-		for _, c := range d.snapshot.categories {
-			allowedCats[strings.ToLower(strings.ReplaceAll(strings.TrimSpace(c), "_", " "))] = true
-		}
+		scopedFresh := make([]vaultindex.ItemMeta, 0, len(req.ReconcileItems))
+		seenFresh := make(map[string]struct{}, len(req.ReconcileItems))
 		var newHints []string
 		for _, fresh := range req.ReconcileItems {
-			if fresh.ID == "" {
+			if !itemMatchesSnapshotScope(d.snapshot, fresh) {
 				continue
 			}
-			if _, inSnap := d.snapshot.cipherItems[fresh.ID]; inSnap {
+			if _, dup := seenFresh[fresh.ID]; dup {
 				continue
 			}
-			if classify.IsExcludedCategory(fresh.Category) {
-				continue
+			seenFresh[fresh.ID] = struct{}{}
+			scopedFresh = append(scopedFresh, fresh)
+			if _, inSnap := d.snapshot.cipherItems[fresh.ID]; !inSnap {
+				newHints = append(newHints, fresh.ID)
 			}
-			if len(allowedCats) > 0 {
-				normCat := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(fresh.Category), "_", " "))
-				if !allowedCats[normCat] {
-					continue
-				}
-			}
-			if d.snapshot.vaultFilter != "" && fresh.VaultID != d.snapshot.vaultFilter && !strings.EqualFold(fresh.VaultName, d.snapshot.vaultFilter) {
-				continue
-			}
-			if len(d.snapshot.tagsFilter) > 0 {
-				tagMatched := false
-				for _, wantTag := range d.snapshot.tagsFilter {
-					for _, hasTag := range fresh.Tags {
-						if strings.EqualFold(strings.TrimSpace(wantTag), strings.TrimSpace(hasTag)) {
-							tagMatched = true
-							break
-						}
-					}
-					if tagMatched {
-						break
-					}
-				}
-				if !tagMatched {
-					continue
-				}
-			}
-			newHints = append(newHints, fresh.ID)
 		}
 		if len(newHints) > 0 {
 			if d.snapshot.newItemHints == nil {
@@ -1873,6 +1873,62 @@ func (d *Daemon) handleReconcileList(req Request, caller string) int {
 			}
 			for _, id := range newHints {
 				d.snapshot.newItemHints[id] = struct{}{}
+			}
+		}
+
+		if canRefreshList {
+			if req.ReconcileFull {
+				d.snapshot.index.ListItems = scopedFresh
+				d.snapshot.index.MissingScopes = nil
+				d.snapshot.index.Incomplete = false
+				d.snapshot.incompleteVaults = nil
+			} else if scopeVault != "" {
+				baseList := d.snapshot.index.ListItems
+				if len(baseList) == 0 {
+					baseList = d.snapshot.index.Items
+				}
+				nextList := make([]vaultindex.ItemMeta, 0, len(baseList)+len(scopedFresh))
+				for _, existing := range baseList {
+					if !snapshotItemInVault(d.snapshot.index, existing, scopeVault) {
+						nextList = append(nextList, existing)
+					}
+				}
+				for _, fresh := range scopedFresh {
+					if snapshotItemInVault(d.snapshot.index, fresh, scopeVault) {
+						nextList = append(nextList, fresh)
+					}
+				}
+				d.snapshot.index.ListItems = nextList
+
+				// Heal MissingScopes covered by this vault (and global wildcards if this is the only vault).
+				coversAllVaults := (len(d.snapshot.index.Vaults) == 1 && d.snapshot.index.MatchingVaultCount(scopeVault) == 1) ||
+					(d.snapshot.vaultFilter != "" && d.snapshot.index.SameVaultRef(d.snapshot.vaultFilter, scopeVault))
+				if len(d.snapshot.index.MissingScopes) > 0 {
+					keptScopes := make([]vaultindex.IncompleteScope, 0, len(d.snapshot.index.MissingScopes))
+					for _, ms := range d.snapshot.index.MissingScopes {
+						isWildcard := ms.VaultID == "" && ms.VaultName == ""
+						matchesVaultScope := (ms.VaultID != "" && d.snapshot.index.SameVaultRef(ms.VaultID, scopeVault)) ||
+							(ms.VaultName != "" && d.snapshot.index.SameVaultRef(ms.VaultName, scopeVault))
+						if matchesVaultScope || (isWildcard && coversAllVaults) {
+							continue
+						}
+						keptScopes = append(keptScopes, ms)
+					}
+					d.snapshot.index.MissingScopes = keptScopes
+				}
+				if coversAllVaults {
+					d.snapshot.index.Incomplete = false
+				}
+				if len(d.snapshot.incompleteVaults) > 0 {
+					keptNames := make([]string, 0, len(d.snapshot.incompleteVaults))
+					for _, vn := range d.snapshot.incompleteVaults {
+						if d.snapshot.index.SameVaultRef(vn, scopeVault) {
+							continue
+						}
+						keptNames = append(keptNames, vn)
+					}
+					d.snapshot.incompleteVaults = keptNames
+				}
 			}
 		}
 	}
@@ -1891,6 +1947,43 @@ func (d *Daemon) handleReconcileList(req Request, caller string) int {
 		d.appendEventLocked(now, caller, label, hint, "delete", 0)
 	}
 	return evicted
+}
+
+func snapshotItemInVault(idx *vaultindex.IndexState, it vaultindex.ItemMeta, vaultRef string) bool {
+	if vaultRef == "" {
+		return false
+	}
+	if vaultindex.MatchesVault(it, vaultRef) {
+		return true
+	}
+	if idx != nil {
+		if it.VaultID != "" && idx.SameVaultRef(it.VaultID, vaultRef) {
+			return true
+		}
+		if it.VaultName != "" && idx.SameVaultRef(it.VaultName, vaultRef) {
+			return true
+		}
+	}
+	return false
+}
+
+func itemMatchesSnapshotScope(snap *encryptedSnapshot, it vaultindex.ItemMeta) bool {
+	if snap == nil || it.ID == "" {
+		return false
+	}
+	if classify.IsExcludedCategory(it.Category) {
+		return false
+	}
+	if len(snap.categories) > 0 && !vaultindex.MatchesAnyCategory(it.Category, snap.categories) {
+		return false
+	}
+	if snap.vaultFilter != "" && !snapshotItemInVault(snap.index, it, snap.vaultFilter) {
+		return false
+	}
+	if len(snap.tagsFilter) > 0 && !vaultindex.MatchesAnyTag(it.Tags, snap.tagsFilter) {
+		return false
+	}
+	return true
 }
 
 func (d *Daemon) snapshotSummaryLocked(now time.Time) *vaultindex.SnapshotSummary {

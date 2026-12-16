@@ -339,3 +339,88 @@ func TestSleepSafeDualClockExpiryAndLastSnapshotEnd(t *testing.T) {
 		t.Fatalf("expected LastSnapshotEnd(kind=mutation), got %+v", stMut.LastSnapshotEnd)
 	}
 }
+
+func TestReconcileVaultHealAccountScopeAndNestedTags(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "opcs-heal-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "d.sock")
+	d := NewDaemonWithConfig(sock, config.Default())
+	if err := d.Start(); err != nil {
+		t.Fatalf("start daemon: %v", err)
+	}
+	defer d.Stop()
+	client := NewClient(sock)
+
+	i1JSON := []byte(`{"id":"i1","title":"Personal App","vault":{"id":"v1","name":"Personal"},"category":"LOGIN","fields":[{"id":"password","label":"password","value":"pw1"}]}`)
+	i2JSON := []byte(`{"id":"i2","title":"Work App","vault":{"id":"v2","name":"Work"},"category":"LOGIN","fields":[{"id":"password","label":"password","value":"pw2"}]}`)
+	_, err = client.PutSnapshot(&vaultindex.SnapshotPayload{
+		Scope:       "work",
+		ScopeLabel:  "工作与开发全量",
+		Categories:  []string{"Login"},
+		TagsFilter:  []string{"work"},
+		TTLSeconds:  3600,
+		KeepOnLock:  true,
+		VaultsRaw:   []byte(`[{"id":"v1","name":"Personal"},{"id":"v2","name":"Work"}]`),
+		WhoamiRaw:   []byte(`{"url":"https://my.1password.com","email":"alice@example.com","user_uuid":"u-1","account_uuid":"acc-1"}`),
+		AccountsRaw: []byte(`[{"url":"https://my.1password.com","email":"alice@example.com","user_uuid":"u-1","account_uuid":"acc-1","shorthand":"my"}]`),
+		IncompleteVaults: []vaultindex.IncompleteScope{
+			{VaultID: "v1", VaultName: "Personal"},
+			{VaultID: "v2", VaultName: "Work"},
+		},
+		ItemSummaries: []vaultindex.ItemMeta{
+			{ID: "i1", Title: "Personal App", VaultID: "v1", VaultName: "Personal", Category: "LOGIN", Tags: []string{"work"}, Version: 1, SummaryJSON: []byte(`{"id":"i1","title":"Personal App","vault":{"id":"v1","name":"Personal"},"category":"LOGIN","tags":["work"]}`)},
+			{ID: "i2", Title: "Work App", VaultID: "v2", VaultName: "Work", Category: "LOGIN", Tags: []string{"work"}, Version: 1, SummaryJSON: []byte(`{"id":"i2","title":"Work App","vault":{"id":"v2","name":"Work"},"category":"LOGIN","tags":["work"]}`)},
+		},
+		ItemFullJSONs: map[string][]byte{"i1": i1JSON, "i2": i2JSON},
+	})
+	if err != nil {
+		t.Fatalf("PutSnapshot: %v", err)
+	}
+
+	// Single-vault reconcile on Personal using explicit same-account shorthand ("my") heals ONLY Personal
+	// and detects a new item with nested tag "work/ai"!
+	personalFresh := []vaultindex.ItemMeta{
+		{ID: "i1", Title: "Personal App", VaultID: "v1", VaultName: "Personal", Category: "LOGIN", Tags: []string{"work"}, Version: 1, SummaryJSON: []byte(`{"id":"i1","title":"Personal App","vault":{"id":"v1","name":"Personal"},"category":"LOGIN","tags":["work"]}`)},
+		{ID: "i3", Title: "Nested Tag App", VaultID: "v1", VaultName: "Personal", Category: "LOGIN", Tags: []string{"work/ai"}, Version: 1, SummaryJSON: []byte(`{"id":"i3","title":"Nested Tag App","vault":{"id":"v1","name":"Personal"},"category":"LOGIN","tags":["work/ai"]}`)},
+	}
+	sameAcctScope := vaultindex.AccountScopeKey([]string{"--account", "my"}, nil)
+	if _, err := client.ReconcileListWithScope(personalFresh, "Personal", sameAcctScope, false); err != nil {
+		t.Fatalf("ReconcileListWithScope(Personal): %v", err)
+	}
+
+	// Personal list MUST now hit snapshot (healed!) and include Nested Tag App.
+	resPersonal, dataPersonal, _, _, missPersonal, err := client.AcquireWithQueryEx(
+		"k-list-personal",
+		[]string{"item", "list", "--vault", "Personal", "--tags", "work", "--format", "json"},
+		"", "", "", 5*time.Second,
+	)
+	if err != nil || resPersonal != AcquireHit || !strings.Contains(string(dataPersonal), "Nested Tag App") {
+		t.Fatalf("expected Personal list hit with Nested Tag App, got res=%v miss=%q err=%v data=%q", resPersonal, missPersonal, err, string(dataPersonal))
+	}
+
+	// Work list MUST still miss (Work vault was not reconciled yet!).
+	resWork, _, tokWork, _, missWork, err := client.AcquireWithQueryEx(
+		"k-list-work",
+		[]string{"item", "list", "--vault", "Work", "--tags", "work", "--format", "json"},
+		"", "", "", 5*time.Second,
+	)
+	if err != nil || resWork != AcquireMiss || missWork != "incomplete_vault" {
+		t.Fatalf("expected Work list to remain incomplete_vault, got res=%v miss=%q err=%v", resWork, missWork, err)
+	}
+	client.Abort("k-list-work", tokWork)
+
+	// NewItemsDetected should include the nested-tag item i3, and IncompleteVaults should only have Work.
+	st, err := client.Status()
+	if err != nil || st.Snapshot == nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if st.Snapshot.NewItemsDetected != 1 {
+		t.Fatalf("expected NewItemsDetected=1 (nested tag work/ai), got %d", st.Snapshot.NewItemsDetected)
+	}
+	if len(st.Snapshot.IncompleteVaults) != 1 || st.Snapshot.IncompleteVaults[0] != "Work" {
+		t.Fatalf("expected IncompleteVaults=[Work], got %v", st.Snapshot.IncompleteVaults)
+	}
+}

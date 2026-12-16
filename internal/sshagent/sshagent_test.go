@@ -445,3 +445,120 @@ func TestServerCacheHitMissAndStopFailoverSymlink(t *testing.T) {
 		t.Fatalf("expected failover sign to hit upstream directly (count=2), got %d", upstreamSignCalls.Load())
 	}
 }
+
+func TestServerIdentitiesFallbackWhenUpstreamLockedOrEmpty(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "op-ssh-lock-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	upstreamSock := filepath.Join(dir, "up.sock")
+	proxySock := filepath.Join(dir, "agent.sock")
+
+	_, edPriv, _ := ed25519.GenerateKey(rand.Reader)
+	cachedBlob, _ := PublicKeyBlobFromPrivate(edPriv)
+	_, otherPriv, _ := ed25519.GenerateKey(rand.Reader)
+	otherBlob, _ := PublicKeyBlobFromPrivate(otherPriv)
+
+	// mode: 0 = msgFailure (locked), 1 = 0 keys (locked/hidden), 2 = 1 upstream key (unlocked, respects agent.toml)
+	var mode atomic.Int32
+	upLn, err := net.Listen("unix", upstreamSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upLn.Close()
+
+	go func() {
+		for {
+			c, err := upLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				for {
+					msg, err := readAgentMessage(conn)
+					if err != nil {
+						return
+					}
+					if msg[0] == msgRequestIdentities {
+						switch mode.Load() {
+						case 0:
+							_ = writeAgentMessage(conn, []byte{msgFailure})
+						case 1:
+							_ = writeAgentMessage(conn, encodeIdentitiesAnswer(nil))
+						case 2:
+							_ = writeAgentMessage(conn, encodeIdentitiesAnswer([]PublicKeyEntry{
+								{Blob: otherBlob, Comment: "AgentTomlOnly"},
+							}))
+						}
+					}
+				}
+			}(c)
+		}
+	}()
+
+	prov := &mockProvider{cachedBlob: cachedBlob, cachedPriv: edPriv}
+	srv := NewServer(proxySock, upstreamSock, prov)
+	if err := srv.Start(); err != nil {
+		t.Fatalf("server start: %v", err)
+	}
+	defer srv.Stop()
+
+	listKeys := func() []byte {
+		t.Helper()
+		c, err := net.Dial("unix", proxySock)
+		if err != nil {
+			t.Fatalf("dial proxy: %v", err)
+		}
+		defer c.Close()
+		if err := writeAgentMessage(c, []byte{msgRequestIdentities}); err != nil {
+			t.Fatalf("write identities req: %v", err)
+		}
+		resp, err := readAgentMessage(c)
+		if err != nil {
+			t.Fatalf("read identities resp: %v", err)
+		}
+		return resp
+	}
+
+	// 1. Upstream returns msgFailure (locked) -> MUST fall back to cached RAM public key!
+	mode.Store(0)
+	resp0 := listKeys()
+	if cnt, ok := identitiesAnswerCount(resp0); !ok || cnt != 1 || !bytes.Contains(resp0, cachedBlob) {
+		t.Fatalf("expected fallback to 1 cached key on upstream msgFailure, got ok=%v cnt=%d resp=%x", ok, cnt, resp0)
+	}
+
+	// 2. Upstream returns 0 keys (locked) -> MUST fall back to cached RAM public key!
+	mode.Store(1)
+	resp1 := listKeys()
+	if cnt, ok := identitiesAnswerCount(resp1); !ok || cnt != 1 || !bytes.Contains(resp1, cachedBlob) {
+		t.Fatalf("expected fallback to 1 cached key on upstream 0 keys, got ok=%v cnt=%d resp=%x", ok, cnt, resp1)
+	}
+
+	// 3. Upstream returns >=1 key (unlocked with agent.toml filter) -> MUST preserve upstream response verbatim!
+	mode.Store(2)
+	resp2 := listKeys()
+	if cnt, ok := identitiesAnswerCount(resp2); !ok || cnt != 1 || !bytes.Contains(resp2, otherBlob) || bytes.Contains(resp2, cachedBlob) {
+		t.Fatalf("expected verbatim upstream key list when unlocked, got ok=%v cnt=%d", ok, cnt)
+	}
+
+	// 4. Upstream returns msgFailure AND no cached keys -> MUST forward msgFailure verbatim.
+	srvNoCache := NewServer(filepath.Join(dir, "agent-empty.sock"), upstreamSock, nil)
+	if err := srvNoCache.Start(); err != nil {
+		t.Fatalf("start empty-provider server: %v", err)
+	}
+	defer srvNoCache.Stop()
+	mode.Store(0)
+	c, err := net.Dial("unix", srvNoCache.SocketPath())
+	if err != nil {
+		t.Fatalf("dial empty-provider proxy: %v", err)
+	}
+	defer c.Close()
+	_ = writeAgentMessage(c, []byte{msgRequestIdentities})
+	respFail, err := readAgentMessage(c)
+	if err != nil || len(respFail) != 1 || respFail[0] != msgFailure {
+		t.Fatalf("expected msgFailure passthrough with no cached keys, got resp=%v err=%v", respFail, err)
+	}
+}
