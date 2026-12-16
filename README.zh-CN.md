@@ -7,7 +7,7 @@
 **纯内存 AES-256-GCM 加密的 1Password CLI (`op`) & SSH Agent 缓存层 + 原生 macOS 液态玻璃 App**
 
 [![Release](https://img.shields.io/github/v/release/xiaoquanidea/1password-cli-cache?style=flat-square&logo=github)](https://github.com/xiaoquanidea/1password-cli-cache/releases)
-[![Build](https://img.shields.io/github/actions/workflow/status/xiaoquanidea/1password-cli-cache/release.yml?branch=main&style=flat-square&label=build)](https://github.com/xiaoquanidea/1password-cli-cache/actions/workflows/release.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/xiaoquanidea/1password-cli-cache/ci.yml?style=flat-square&label=CI)](https://github.com/xiaoquanidea/1password-cli-cache/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/platform-macOS%2013%2B%20(Universal)-000000?style=flat-square&logo=apple)](https://github.com/xiaoquanidea/1password-cli-cache/releases)
 [![License](https://img.shields.io/github/license/xiaoquanidea/1password-cli-cache?style=flat-square)](LICENSE)
 
@@ -40,7 +40,7 @@
 
 ## 快速开始（Homebrew，推荐）
 
-本仓库已配置 GitHub Actions：每次推送代码到 `main` 分支都会自动跑全量测试、编译 macOS Universal 安装包（同时包含 CLI 与 App）、发布 GitHub Release 并自动更新仓库内的 Homebrew Cask，安装、配置、升级与卸载均可一键自动完成。
+本仓库已配置 GitHub Actions：所有 PR 自动运行全量 CI 校验，按需通过 tag 或手动触发发版流水线（`release.yml`）即可自动完成测试、编译 macOS Universal 安装包（同时包含 CLI 与 App）、发布 GitHub Release 并发起 PR 更新仓库内的 Homebrew Cask，安装、配置、升级与卸载均可一键自动完成。
 
 ```bash
 # 一键安装并自动完成全部配置（仅信任这单个 cask；安装 CLI + macOS App + 专用 op shim + PATH + 解除自签名隔离）
@@ -72,7 +72,7 @@ brew uninstall --cask 1password-cli-cache
 
 - **对所有终端、脚本与 AI 工具 100% 透明**：在专用目录 `~/.local/share/1password-cli-cache/bin/op` 建立软链接（仅含 `op` 零副作用，并写入 `~/.zshenv`、`~/.zprofile` 与 `~/.zshrc` 末尾，确保交互终端、`zsh -c`、`zsh -lc` 与 AI Agent 均优先命中缓存）。
 - **内置纯内存 SSH Agent 缓存代理（`ssh` / `git` 免弹指纹）**：
-  - 直接复用内存加密缓存中的 1Password SSH Key（支持 Ed25519 / RSA / ECDSA，私钥绝不落盘、签名后立即内存清零、零第三方 Go 依赖）。
+  - 直接复用内存加密缓存中的 1Password SSH Key（支持 Ed25519 / RSA / ECDSA，私钥绝不落盘、签名后立即内存清零、零第三方 Go 依赖）；开启锁屏保留时，即使 1Password Desktop 已锁定，列举公钥也会自动回退到内存缓存公钥，保障无人值守 `ssh` / `git` 持续畅通。
   - 提供两种无损 `~/.ssh/config` 路由模式，**完全不动你原本的 1Password `IdentityAgent` 配置**：
     - **`match`（默认，OpenSSH 动态）**：使用 OpenSSH 原生 `Match exec`，应用未启动、退出或崩溃时 0ms 自动回退 1Password。
     - **`direct`（可选，兼容 `tssh`）**：使用标准 `Host *`，兼容 `trzsz-ssh` (`tssh`) 等不支持 `Match exec` 的客户端；停服务时自动还原配置并挂 failover 软链接回退 1Password。
@@ -87,7 +87,7 @@ brew uninstall --cask 1password-cli-cache
 - **严格安全边界与官方 CLI 全功能兼容**：
   - **绝不落盘**：禁用 core dump（`RLIMIT_CORE=0`），按需缓存与提前授权使用独立 32 字节 `Mlock` 随机密钥，到期/清空/停止时立即碎纸清零；目录 `0700` + Socket `0600` + 内核 `LOCAL_PEERCRED` 同 UID 校验。
   - **高危资产与实时 2FA 绝不进缓存**：信用卡、银行卡、护照、驾照、SSN、身份证明及所有 OTP/TOTP 查询（无论提前授权还是按需查询）均强制直通官方 `op`。
-  - **双白名单向前兼容**：仅白名单内的只读命令与已知安全参数才走缓存；任何官方未来新增命令/参数，以及 `op run`、`op inject`、`op document get`、`op plugin run`、`-o/--out-file`、`--otp` 一律原样透传；写操作自动清空缓存。
+  - **双白名单向前兼容与精准失效**：仅白名单内的只读命令与已知安全参数才走缓存；任何官方未来新增命令/参数，以及 `op run`、`op inject`、`op document get`、`op plugin run`、`-o/--out-file`、`--otp` 一律原样透传；条目级编辑/删除仅精准驱逐受影响条目，`op item create` 或远端变更会在下次 `op item list` 自动完成列表自愈（仍严格排除银行卡/证件等敏感类别），Vault 级结构变更则安全清空缓存。
 
 ## 安全模型与权衡说明
 
@@ -105,7 +105,7 @@ brew uninstall --cask 1password-cli-cache
 1password-cli-cache delete-index <item-id>     # 从提前授权缓存中移出单条凭据
 1password-cli-cache delete <entry-id>          # 移出单条按需缓存
 1password-cli-cache clear                      # 立即碎纸清空全部缓存并轮换内存密钥
-1password-cli-cache shim install|uninstall|status  # 安装/卸载透明 ~/.local/bin/op 软链接
+1password-cli-cache shim install|uninstall|status  # 管理专用 ~/.local/share/1password-cli-cache/bin/op 软链接与 Shell PATH
 1password-cli-cache ssh-agent [enable [--mode=match|direct]|disable|mode <match|direct>|restore|status]  # 管理内置 SSH Agent 缓存代理与 ~/.ssh/config
 1password-cli-cache doctor                     # 一键自检 PATH、官方 op、守护进程、SSH 代理与 App 状态
 1password-cli-cache config show|set|reset|ack-op-version
@@ -120,7 +120,7 @@ brew uninstall --cask 1password-cli-cache
 |---|---|---|
 | `OP_CACHE_TTL` | 取配置文件（默认 `4h`） | 覆盖按需缓存时长（支持 `2h`、`30m` 或秒数） |
 | `OP_CACHE_CONFIG` | `~/.config/1password-cli-cache/config.json` | 覆盖配置文件路径 |
-| `OP_NO_CACHE=1` | 未设置 | 单次命令绕过缓存 |
+| `OP_NO_CACHE=1` | 未设置 | 单次命令绕过缓存（单条读取时仅驱逐该条密文，不破坏列表缓存） |
 | `OP_CACHE_DISABLE=1` | 未设置 | `OP_NO_CACHE=1` 的别名 |
 | `OP_CACHE_DEBUG=1` | 未设置 | 向 `stderr` 输出命中/未命中/透传诊断信息 |
 | `OP_REAL_BIN` | 自动探测 | 指定底层官方 `op` 路径 |
