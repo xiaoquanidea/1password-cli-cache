@@ -317,11 +317,11 @@ func parseSignRequest(payload []byte) (keyBlob []byte, data []byte, flags uint32
 	return keyBlob, data, flags, nil
 }
 
-func identitiesAnswerCount(resp []byte) (int, bool) {
+func identitiesAnswerCount(resp []byte) (uint32, bool) {
 	if len(resp) < 5 || resp[0] != msgIdentitiesAnswer {
 		return 0, false
 	}
-	return int(binary.BigEndian.Uint32(resp[1:5])), true
+	return binary.BigEndian.Uint32(resp[1:5]), true
 }
 
 func encodeIdentitiesAnswer(keys []PublicKeyEntry) []byte {

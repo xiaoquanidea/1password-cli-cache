@@ -1778,7 +1778,8 @@ func (d *Daemon) handleReconcileList(req Request, caller string) int {
 	canRefreshList := req.ReconcileFull || (scopeVault != "" && (len(d.snapshot.index.Vaults) == 0 || d.snapshot.index.MatchingVaultCount(scopeVault) == 1))
 	if canRefreshList {
 		for _, it := range req.ReconcileItems {
-			if len(bytes.TrimSpace(it.SummaryJSON)) == 0 {
+			trimmed := bytes.TrimSpace(it.SummaryJSON)
+			if len(trimmed) == 0 || trimmed[0] != '{' {
 				canRefreshList = false
 				break
 			}
@@ -1888,15 +1889,32 @@ func (d *Daemon) handleReconcileList(req Request, caller string) int {
 					baseList = d.snapshot.index.Items
 				}
 				nextList := make([]vaultindex.ItemMeta, 0, len(baseList)+len(scopedFresh))
+				seenNext := make(map[string]struct{}, len(baseList)+len(scopedFresh))
 				for _, existing := range baseList {
-					if !snapshotItemInVault(d.snapshot.index, existing, scopeVault) {
-						nextList = append(nextList, existing)
+					if snapshotItemInVault(d.snapshot.index, existing, scopeVault) {
+						continue
 					}
+					// If an item moved from another vault into scopeVault (including ListItems-only items
+					// not present in Items/cipherItems), drop its stale entry from the old vault so
+					// ListItems never holds duplicate IDs or ghost entries across vaults.
+					if fresh, inFresh := freshByID[existing.ID]; inFresh && snapshotItemInVault(d.snapshot.index, fresh, scopeVault) {
+						continue
+					}
+					if _, dup := seenNext[existing.ID]; dup {
+						continue
+					}
+					seenNext[existing.ID] = struct{}{}
+					nextList = append(nextList, existing)
 				}
 				for _, fresh := range scopedFresh {
-					if snapshotItemInVault(d.snapshot.index, fresh, scopeVault) {
-						nextList = append(nextList, fresh)
+					if !snapshotItemInVault(d.snapshot.index, fresh, scopeVault) {
+						continue
 					}
+					if _, dup := seenNext[fresh.ID]; dup {
+						continue
+					}
+					seenNext[fresh.ID] = struct{}{}
+					nextList = append(nextList, fresh)
 				}
 				d.snapshot.index.ListItems = nextList
 

@@ -107,7 +107,7 @@ type ItemMeta struct {
 	UpdatedAt   string          `json:"updated_at,omitempty"`
 	Tags        []string        `json:"tags,omitempty"`
 	Favorite    bool            `json:"favorite,omitempty"`
-	SummaryJSON json.RawMessage `json:"summary_json"`
+	SummaryJSON json.RawMessage `json:"summary_json,omitempty"`
 }
 
 // SnapshotItemFingerprint holds strictly non-sensitive version metadata for incremental sync diffing.
@@ -826,7 +826,7 @@ func parseReadCommand(args []string) (parsedCmd, bool) {
 				}
 				i = next
 				enc := strings.ToLower(strings.TrimSpace(v))
-				if enc != "" && enc != "utf-8" && enc != "utf8" {
+				if enc != "utf-8" && enc != "utf8" {
 					p.hasUnsupported = true
 				}
 			case "--account", "--config", "--session":
@@ -836,7 +836,7 @@ func parseReadCommand(args []string) (parsedCmd, bool) {
 				}
 				i = next
 			default:
-				// Any other flag (--group, --user, --permission, --encoding, --iso-timestamps, etc.)
+				// Any other flag (--group, --user, --permission, --iso-timestamps, etc.)
 				// falls back to real op.
 				p.hasUnsupported = true
 			}

@@ -423,4 +423,65 @@ func TestReconcileVaultHealAccountScopeAndNestedTags(t *testing.T) {
 	if len(st.Snapshot.IncompleteVaults) != 1 || st.Snapshot.IncompleteVaults[0] != "Work" {
 		t.Fatalf("expected IncompleteVaults=[Work], got %v", st.Snapshot.IncompleteVaults)
 	}
+
+	// Conservative no-SummaryJSON compatibility: reconciling Work WITHOUT SummaryJSON MUST NOT
+	// heal Work's MissingScopes or overwrite ListItems with empty SummaryJSON!
+	workNoSummary := []vaultindex.ItemMeta{
+		{ID: "i2", Title: "Work App", VaultID: "v2", VaultName: "Work", Category: "LOGIN", Tags: []string{"work"}, Version: 1},
+	}
+	if _, err := client.ReconcileListWithScope(workNoSummary, "Work", sameAcctScope, false); err != nil {
+		t.Fatalf("ReconcileListWithScope(Work without SummaryJSON): %v", err)
+	}
+	resWorkStillMiss, _, tokWork2, _, missWork2, err := client.AcquireWithQueryEx(
+		"k-list-work-nosum",
+		[]string{"item", "list", "--vault", "Work", "--tags", "work", "--format", "json"},
+		"", "", "", 5*time.Second,
+	)
+	if err != nil || resWorkStillMiss != AcquireMiss || missWork2 != "incomplete_vault" {
+		t.Fatalf("no-SummaryJSON reconcile must stay conservative (incomplete_vault), got res=%v miss=%q err=%v", resWorkStillMiss, missWork2, err)
+	}
+	client.Abort("k-list-work-nosum", tokWork2)
+
+	// Cross-vault move of a ListItems-only item (i3 was only in ListItems under Personal, NOT in cipherItems):
+	// move i3 from Personal -> Work and reconcile Work ONLY -> MUST deduplicate by ID (no ghost in Personal,
+	// no duplicate in unfiltered list, and `op item get i3` returns item_not_in_snapshot, NOT ambiguous_item!).
+	workMovedFresh := []vaultindex.ItemMeta{
+		{ID: "i2", Title: "Work App", VaultID: "v2", VaultName: "Work", Category: "LOGIN", Tags: []string{"work"}, Version: 1, SummaryJSON: []byte(`{"id":"i2","title":"Work App","vault":{"id":"v2","name":"Work"},"category":"LOGIN","tags":["work"]}`)},
+		{ID: "i3", Title: "Nested Tag App", VaultID: "v2", VaultName: "Work", Category: "LOGIN", Tags: []string{"work/ai"}, Version: 2, SummaryJSON: []byte(`{"id":"i3","title":"Nested Tag App","vault":{"id":"v2","name":"Work"},"category":"LOGIN","tags":["work/ai"]}`)},
+	}
+	if _, err := client.ReconcileListWithScope(workMovedFresh, "Work", sameAcctScope, false); err != nil {
+		t.Fatalf("ReconcileListWithScope(Work moved i3): %v", err)
+	}
+
+	// Personal list must NO LONGER contain moved item i3.
+	resPersonalAfterMove, dataPersonalAfterMove, _, _, missPAfter, err := client.AcquireWithQueryEx(
+		"k-list-personal-after-move",
+		[]string{"item", "list", "--vault", "Personal", "--tags", "work", "--format", "json"},
+		"", "", "", 5*time.Second,
+	)
+	if err != nil || resPersonalAfterMove != AcquireHit || strings.Contains(string(dataPersonalAfterMove), `"i3"`) {
+		t.Fatalf("Personal list must drop moved item i3, got res=%v miss=%q data=%q", resPersonalAfterMove, missPAfter, string(dataPersonalAfterMove))
+	}
+
+	// Unfiltered list must now hit (both vaults healed!) and contain i3 EXACTLY ONCE (under Work).
+	resAllAfterMove, dataAllAfterMove, _, _, missAllAfter, err := client.AcquireWithQueryEx(
+		"k-list-all-after-move",
+		[]string{"item", "list", "--tags", "work", "--format", "json"},
+		"", "", "", 5*time.Second,
+	)
+	if err != nil || resAllAfterMove != AcquireHit || strings.Count(string(dataAllAfterMove), `"i3"`) != 1 {
+		t.Fatalf("unfiltered list must hit with exactly one i3, got res=%v miss=%q count=%d data=%q",
+			resAllAfterMove, missAllAfter, strings.Count(string(dataAllAfterMove), `"i3"`), string(dataAllAfterMove))
+	}
+
+	// `op item get i3` without --vault must resolve uniquely to item_not_in_snapshot (NOT ambiguous_item!).
+	resGetMoved, _, tokGetMoved, _, missGetMoved, err := client.AcquireWithQueryEx(
+		"k-get-moved-i3",
+		[]string{"item", "get", "i3", "--format", "json"},
+		"", "", "", 5*time.Second,
+	)
+	if err != nil || resGetMoved != AcquireMiss || missGetMoved != "item_not_in_snapshot" {
+		t.Fatalf("expected item_not_in_snapshot (not ambiguous_item) for moved i3, got res=%v miss=%q err=%v", resGetMoved, missGetMoved, err)
+	}
+	client.Abort("k-get-moved-i3", tokGetMoved)
 }

@@ -186,10 +186,13 @@ func TestDottedTopLevelFieldAndEncodingFlag(t *testing.T) {
 			t.Fatalf("expected utf-8 encoding %v to hit, got matched=%v miss=%q", encArgs, r.Matched, r.MissReason)
 		}
 	}
-	resLatin := idx.Resolve(QueryInput{
-		Args: []string{"item", "get", "ServiceConfig", "--fields", "api.key", "--encoding", "latin1"},
-	}, decrypt)
-	if resLatin.Matched || resLatin.MissReason != "unsupported_command_or_flag" {
-		t.Fatalf("expected non-utf-8 encoding to miss safely, got matched=%v miss=%q", resLatin.Matched, resLatin.MissReason)
+	for _, badEncArgs := range [][]string{
+		{"item", "get", "ServiceConfig", "--fields", "api.key", "--encoding", "latin1"},
+		{"item", "get", "ServiceConfig", "--fields", "api.key", "--encoding="},
+	} {
+		resBad := idx.Resolve(QueryInput{Args: badEncArgs}, decrypt)
+		if resBad.Matched || resBad.MissReason != "unsupported_command_or_flag" {
+			t.Fatalf("expected non-utf-8/empty encoding %v to miss safely, got matched=%v miss=%q", badEncArgs, resBad.Matched, resBad.MissReason)
+		}
 	}
 }
