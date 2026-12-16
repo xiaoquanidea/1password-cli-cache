@@ -7,7 +7,7 @@
 **Pure in-memory AES-256-GCM cache for 1Password CLI (`op`) & SSH Agent + Native macOS Tahoe Liquid Glass App**
 
 [![Release](https://img.shields.io/github/v/release/xiaoquanidea/1password-cli-cache?style=flat-square&logo=github)](https://github.com/xiaoquanidea/1password-cli-cache/releases)
-[![Build](https://img.shields.io/github/actions/workflow/status/xiaoquanidea/1password-cli-cache/release.yml?branch=main&style=flat-square&label=build)](https://github.com/xiaoquanidea/1password-cli-cache/actions/workflows/release.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/xiaoquanidea/1password-cli-cache/ci.yml?style=flat-square&label=CI)](https://github.com/xiaoquanidea/1password-cli-cache/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/platform-macOS%2013%2B%20(Universal)-000000?style=flat-square&logo=apple)](https://github.com/xiaoquanidea/1password-cli-cache/releases)
 [![License](https://img.shields.io/github/license/xiaoquanidea/1password-cli-cache?style=flat-square)](LICENSE)
 
@@ -40,7 +40,7 @@ Eliminate repetitive Touch ID prompts when terminals, scripts, `ssh`/`git`, and 
 
 ## Quick Start (Homebrew)
 
-Every push to `main` automatically builds Universal macOS binaries (both CLI & App), publishes a GitHub Release, and updates the Homebrew Cask in this repository.
+Pull requests run automated CI tests, and each tagged or manual release (`release.yml`) builds Universal macOS binaries (both CLI & App), publishes a GitHub Release, and opens a PR to update the Homebrew Cask in this repository.
 
 ```bash
 # One-command install & auto-setup (trusts ONLY this cask; installs CLI + macOS App + dedicated op shim + PATH + Gatekeeper)
@@ -72,7 +72,7 @@ brew uninstall --cask 1password-cli-cache
 
 - **100% Transparent to Terminals, Scripts & AI Agents**: Installs a dedicated `op`-only shim at `~/.local/share/1password-cli-cache/bin/op` (prepended at the end of `~/.zshenv`, `~/.zprofile`, and `~/.zshrc` so interactive terminals, non-interactive `zsh -c`, `zsh -lc`, and AI agents all hit the cache with zero side effects on other binaries).
 - **Integrated In-Memory SSH Agent Cache Proxy (Zero-Popup `ssh` / `git`)**:
-  - Signs Ed25519, RSA, and ECDSA SSH requests directly from encrypted RAM using your pre-authorized 1Password SSH keys (zero private keys ever touch disk, zero extra Go dependencies).
+  - Signs Ed25519, RSA, and ECDSA SSH requests directly from encrypted RAM using your pre-authorized 1Password SSH keys (zero private keys ever touch disk, zero extra Go dependencies), and automatically falls back to cached RAM public keys when 1Password Desktop locks under keep-on-lock mode.
   - Supports two lossless `~/.ssh/config` routing modes **without touching your original 1Password `IdentityAgent` line**:
     - **`match` (default, OpenSSH)**: Native OpenSSH `Match exec`—automatically falls back to 1Password whenever the App is stopped, quits, or crashes.
     - **`direct` (opt-in, `tssh` / non-OpenSSH)**: Plain `Host *` rule compatible with clients like `trzsz-ssh` (`tssh`) that skip `Match exec`; clean stop restores `~/.ssh/config` and installs a failover symlink to 1Password.
@@ -87,7 +87,7 @@ brew uninstall --cask 1password-cli-cache
 - **Strict Security & Official CLI Compatibility**:
   - **Pure RAM only**: `RLIMIT_CORE=0`, separate `Mlock`-backed 32-byte AES-256-GCM keys for on-demand entries & pre-auth snapshot, explicit zeroing on clear/expiry/stop, `0700` dir + `0600` socket + `LOCAL_PEERCRED` same-UID auth.
   - **Never caches sensitive categories or live 2FA**: `Credit Card`, `Bank Account`, `Passport`, `Driver License`, `Social Security Number`, `Identity`, and all OTP/TOTP queries always fall through to official `op` (both in pre-auth and on-demand paths).
-  - **Dual-whitelist forward compatibility**: Only known read-only commands and safe flags are cached. Any unknown future `op` command/flag, `op run`, `op inject`, `op document get`, `op plugin run`, `-o/--out-file`, or `--otp` transparently executes official `op`. Mutating commands automatically invalidate the cache.
+  - **Dual-whitelist forward compatibility & surgical invalidation**: Only known read-only commands and safe flags are cached. Any unknown future `op` command/flag, `op run`, `op inject`, `op document get`, `op plugin run`, `-o/--out-file`, or `--otp` transparently executes official `op`. Item edits/deletes surgically evict only the affected item, `op item create` / remote changes self-heal automatically on the next `op item list` (still excluding financial/identity categories), and vault-level mutations clear the cache safely.
 
 ## Security Model & Trade-offs
 
@@ -106,7 +106,7 @@ Like `ssh-agent` or `sudo` timestamp caching, any **non-sandboxed local process 
 1password-cli-cache delete-index <item-id>     # Evict a single item from the pre-auth encrypted index
 1password-cli-cache delete <entry-id>          # Evict a single on-demand cached entry
 1password-cli-cache clear                      # Shred RAM keys and wipe all cached secrets immediately
-1password-cli-cache shim install|uninstall|status
+1password-cli-cache shim install|uninstall|status  # Manage dedicated ~/.local/share/1password-cli-cache/bin/op shim & shell PATH
 1password-cli-cache ssh-agent [enable [--mode=match|direct]|disable|mode <match|direct>|restore|status]  # Manage SSH Agent cache proxy & ~/.ssh/config
 1password-cli-cache doctor                     # Diagnose PATH, official op, daemon, SSH Agent, and App status
 1password-cli-cache config show|set|reset|ack-op-version
@@ -121,7 +121,7 @@ Like `ssh-agent` or `sudo` timestamp caching, any **non-sandboxed local process 
 |---|---|---|
 | `OP_CACHE_TTL` | config (`4h`) | Override on-demand cache lifetime (`2h`, `30m`, or seconds) |
 | `OP_CACHE_CONFIG` | `~/.config/1password-cli-cache/config.json` | Override config file path |
-| `OP_NO_CACHE=1` | unset | Bypass cache for a single command |
+| `OP_NO_CACHE=1` | unset | Bypass cache for a single command (single-item reads evict only that item's secret without clearing list cache) |
 | `OP_CACHE_DISABLE=1` | unset | Alias for `OP_NO_CACHE=1` |
 | `OP_CACHE_DEBUG=1` | unset | Print cache hit/miss/action diagnostics to stderr |
 | `OP_REAL_BIN` | auto-detected | Explicit path to the official `op` binary |
