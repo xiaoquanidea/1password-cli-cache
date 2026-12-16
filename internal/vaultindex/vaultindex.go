@@ -107,7 +107,7 @@ type ItemMeta struct {
 	UpdatedAt   string          `json:"updated_at,omitempty"`
 	Tags        []string        `json:"tags,omitempty"`
 	Favorite    bool            `json:"favorite,omitempty"`
-	SummaryJSON json.RawMessage `json:"summary_json"`
+	SummaryJSON json.RawMessage `json:"summary_json,omitempty"`
 }
 
 // SnapshotItemFingerprint holds strictly non-sensitive version metadata for incremental sync diffing.
@@ -518,7 +518,9 @@ func (idx *IndexState) listSource() []ItemMeta {
 	return idx.Items
 }
 
-func (idx *IndexState) accountScopeMatches(inScope string) bool {
+// AccountScopeMatches reports whether an incoming query's account scope refers to the
+// same 1Password account and configuration as this snapshot.
+func (idx *IndexState) AccountScopeMatches(inScope string) bool {
 	if inScope == idx.AccountScope {
 		return true
 	}
@@ -622,7 +624,7 @@ func (idx *IndexState) Resolve(in QueryInput, decrypt DecryptItemFunc) ResolveRe
 	if idx == nil || len(in.Args) == 0 {
 		return ResolveResult{MissReason: "no_snapshot"}
 	}
-	if !idx.accountScopeMatches(in.AccountScope) {
+	if !idx.AccountScopeMatches(in.AccountScope) {
 		return ResolveResult{MissReason: "account_scope_mismatch"}
 	}
 
@@ -651,6 +653,8 @@ func (idx *IndexState) Resolve(in QueryInput, decrypt DecryptItemFunc) ResolveRe
 	case "read":
 		return idx.resolveRead(parsed, decrypt)
 	default:
+		// Note: `op vault get` is intentionally handled by on-demand cache rather than VaultsRaw
+		// so full official vault schema fields (description, items, type, etc.) are preserved.
 		return ResolveResult{MissReason: "unsupported_command_or_flag"}
 	}
 }
@@ -815,6 +819,16 @@ func parseReadCommand(args []string) (parsedCmd, bool) {
 				}
 			case "-f", "--force", "--cache", "--no-color":
 				// Safe no-op flags for snapshot resolution
+			case "--encoding":
+				v, next, ok := takeVal(args, i, val, hasEq)
+				if !ok {
+					return p, false
+				}
+				i = next
+				enc := strings.ToLower(strings.TrimSpace(v))
+				if enc != "utf-8" && enc != "utf8" {
+					p.hasUnsupported = true
+				}
 			case "--account", "--config", "--session":
 				_, next, ok := takeVal(args, i, val, hasEq)
 				if !ok {
@@ -822,7 +836,7 @@ func parseReadCommand(args []string) (parsedCmd, bool) {
 				}
 				i = next
 			default:
-				// Any other flag (--group, --user, --permission, --encoding, --iso-timestamps, etc.)
+				// Any other flag (--group, --user, --permission, --iso-timestamps, etc.)
 				// falls back to real op.
 				p.hasUnsupported = true
 			}
@@ -885,11 +899,7 @@ func parseReadCommand(args []string) (parsedCmd, bool) {
 			p.cmdKey = "vault list"
 			return p, true
 		}
-		if sub == "get" && len(positional) == 3 {
-			p.cmdKey = "vault get"
-			p.targets = positional[2:]
-			return p, true
-		}
+		// `op vault get` is intentionally resolved via on-demand cache to preserve full vault schema.
 		return p, false
 	}
 	return p, false
@@ -993,25 +1003,8 @@ func (idx *IndexState) resolveVaultList(p parsedCmd) ResolveResult {
 	return ResolveResult{}
 }
 
-func (idx *IndexState) resolveVaultGet(p parsedCmd) ResolveResult {
-	if len(p.targets) != 1 || p.format != "json" {
-		return ResolveResult{}
-	}
-	target := p.targets[0]
-	var matches []Vault
-	for _, v := range idx.Vaults {
-		if v.ID == target || strings.EqualFold(v.Name, target) {
-			matches = append(matches, v)
-		}
-	}
-	if len(matches) != 1 || len(matches[0].Raw) == 0 {
-		return ResolveResult{}
-	}
-	out := append(append([]byte(nil), bytes.TrimSpace(matches[0].Raw)...), '\n')
-	return ResolveResult{Matched: true, Output: out, Summary: "op vault get", TargetHint: target}
-}
-
-func (idx *IndexState) matchingVaultCount(vaultRef string) int {
+// MatchingVaultCount returns how many vaults in the snapshot match vaultRef by ID or name.
+func (idx *IndexState) MatchingVaultCount(vaultRef string) int {
 	n := 0
 	for _, v := range idx.Vaults {
 		if v.ID == vaultRef || strings.EqualFold(v.Name, vaultRef) {
@@ -1023,12 +1016,12 @@ func (idx *IndexState) matchingVaultCount(vaultRef string) int {
 
 func (idx *IndexState) missingScopeIntersects(ms IncompleteScope, p parsedCmd) bool {
 	vaultIntersects := (ms.VaultID == "" && ms.VaultName == "") || p.vault == "" ||
-		(ms.VaultID != "" && (ms.VaultID == p.vault || idx.sameVaultRef(ms.VaultID, p.vault))) ||
-		(ms.VaultName != "" && (strings.EqualFold(ms.VaultName, p.vault) || idx.sameVaultRef(ms.VaultName, p.vault)))
+		(ms.VaultID != "" && (ms.VaultID == p.vault || idx.SameVaultRef(ms.VaultID, p.vault))) ||
+		(ms.VaultName != "" && (strings.EqualFold(ms.VaultName, p.vault) || idx.SameVaultRef(ms.VaultName, p.vault)))
 	if !vaultIntersects {
 		return false
 	}
-	catIntersects := ms.Category == "" || len(p.categories) == 0 || matchesAnyCategory(ms.Category, p.categories)
+	catIntersects := ms.Category == "" || len(p.categories) == 0 || MatchesAnyCategory(ms.Category, p.categories)
 	return catIntersects
 }
 
@@ -1041,7 +1034,7 @@ func (idx *IndexState) resolveItemList(p parsedCmd) ResolveResult {
 	}
 	// If snapshot was narrowed to a specific vault or tag set, only serve matching subsets.
 	if idx.VaultFilter != "" {
-		if p.vault == "" || !idx.sameVaultRef(p.vault, idx.VaultFilter) {
+		if p.vault == "" || !idx.SameVaultRef(p.vault, idx.VaultFilter) {
 			return ResolveResult{MissReason: "vault_filter_mismatch"}
 		}
 	}
@@ -1058,7 +1051,7 @@ func (idx *IndexState) resolveItemList(p parsedCmd) ResolveResult {
 		}
 	}
 	// If user filters by a vault unknown (or ambiguous) in our Vaults metadata, fall back to real op.
-	if p.vault != "" && len(idx.Vaults) > 0 && idx.matchingVaultCount(p.vault) != 1 {
+	if p.vault != "" && len(idx.Vaults) > 0 && idx.MatchingVaultCount(p.vault) != 1 {
 		return ResolveResult{MissReason: "unknown_vault"}
 	}
 	// Check granular missing scopes (Step-2 vault failures or surgically evicted items via delete-index).
@@ -1078,16 +1071,16 @@ func (idx *IndexState) resolveItemList(p parsedCmd) ResolveResult {
 	source := idx.listSource()
 	filtered := make([]ItemMeta, 0, len(source))
 	for _, it := range source {
-		if p.vault != "" && !matchesVault(it, p.vault) {
+		if p.vault != "" && !MatchesVault(it, p.vault) {
 			continue
 		}
 		if p.favorite && !it.Favorite {
 			continue
 		}
-		if len(p.categories) > 0 && !matchesAnyCategory(it.Category, p.categories) {
+		if len(p.categories) > 0 && !MatchesAnyCategory(it.Category, p.categories) {
 			continue
 		}
-		if len(p.tags) > 0 && !matchesAnyTag(it.Tags, p.tags) {
+		if len(p.tags) > 0 && !MatchesAnyTag(it.Tags, p.tags) {
 			continue
 		}
 		filtered = append(filtered, it)
@@ -1135,7 +1128,7 @@ func (idx *IndexState) resolveItemGet(p parsedCmd, decrypt DecryptItemFunc) Reso
 	// failed Step-3 cannot silently disappear and cause us to return the wrong item.
 	var matches []ItemMeta
 	for _, it := range idx.listSource() {
-		if p.vault != "" && !matchesVault(it, p.vault) {
+		if p.vault != "" && !MatchesVault(it, p.vault) {
 			continue
 		}
 		if it.ID == target || strings.EqualFold(it.Title, target) {
@@ -1314,7 +1307,7 @@ func (idx *IndexState) resolveRead(p parsedCmd, decrypt DecryptItemFunc) Resolve
 
 	var matches []ItemMeta
 	for _, it := range idx.listSource() {
-		if !matchesVault(it, vaultRef) {
+		if !MatchesVault(it, vaultRef) {
 			continue
 		}
 		if it.ID == itemRef || strings.EqualFold(it.Title, itemRef) {
@@ -1447,7 +1440,8 @@ func isConcealedFieldType(t string) bool {
 	return strings.EqualFold(t, "CONCEALED") || strings.EqualFold(t, "SSHKEY")
 }
 
-func (idx *IndexState) sameVaultRef(a, b string) bool {
+// SameVaultRef reports whether two vault identifiers (name or ID) refer to the same vault.
+func (idx *IndexState) SameVaultRef(a, b string) bool {
 	if strings.EqualFold(a, b) {
 		return true
 	}
@@ -1520,14 +1514,20 @@ func selectFields(item *opFullItem, specs []string) ([]opField, bool) {
 				return nil, false
 			}
 		} else {
-			// Supports `section.field` or bare `label`/`id`.
+			// Supports `section.field` or bare `label`/`id` (including dotted top-level field names like `api.key`).
 			if sec, fld, hasDot := strings.Cut(spec, "."); hasDot {
-				if strings.TrimSpace(sec) == "" || strings.TrimSpace(fld) == "" {
-					return nil, false
+				if strings.TrimSpace(sec) != "" && strings.TrimSpace(fld) != "" {
+					for _, f := range item.Fields {
+						if f.Section != nil && (strings.EqualFold(f.Section.Label, sec) || f.Section.ID == sec) && fieldMatchesName(&f, fld) {
+							matched = append(matched, f)
+						}
+					}
 				}
-				for _, f := range item.Fields {
-					if f.Section != nil && (strings.EqualFold(f.Section.Label, sec) || f.Section.ID == sec) && fieldMatchesName(&f, fld) {
-						matched = append(matched, f)
+				if len(matched) == 0 {
+					for _, f := range item.Fields {
+						if (f.Section == nil || f.Section.Label == "") && fieldMatchesName(&f, spec) {
+							matched = append(matched, f)
+						}
 					}
 				}
 			} else {
@@ -1556,11 +1556,13 @@ func (idx *IndexState) hasCategory(cat string) bool {
 	return false
 }
 
-func matchesVault(it ItemMeta, vault string) bool {
+// MatchesVault reports whether it belongs to the specified vault ID or name.
+func MatchesVault(it ItemMeta, vault string) bool {
 	return it.VaultID == vault || strings.EqualFold(it.VaultName, vault)
 }
 
-func matchesAnyCategory(itemCat string, cats []string) bool {
+// MatchesAnyCategory reports whether itemCat matches any category in cats (case/delimiter insensitive).
+func MatchesAnyCategory(itemCat string, cats []string) bool {
 	nc := normalizeCategory(itemCat)
 	for _, c := range cats {
 		if normalizeCategory(c) == nc {
@@ -1570,7 +1572,8 @@ func matchesAnyCategory(itemCat string, cats []string) bool {
 	return false
 }
 
-func matchesAnyTag(itemTags []string, wanted []string) bool {
+// MatchesAnyTag reports whether itemTags satisfies any tag in wanted using 1Password's nested tag rule.
+func MatchesAnyTag(itemTags []string, wanted []string) bool {
 	for _, w := range wanted {
 		wl := strings.ToLower(strings.TrimSpace(w))
 		if wl == "" {

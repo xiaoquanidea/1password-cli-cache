@@ -223,17 +223,28 @@ func (s *Server) handleConn(conn net.Conn) {
 
 		switch msg[0] {
 		case msgRequestIdentities:
-			// Forward to upstream 1Password first (never prompts Touch ID) so full key list
-			// and agent.toml ordering stay 100% faithful. Fall back to RAM keys if upstream is down.
-			if resp, err := forwardUpstream(msg); err == nil {
-				if err := writeAgentMessage(conn, resp); err != nil {
-					return
+			// Forward to upstream 1Password first (never prompts Touch ID when unlocked) so full
+			// key list and agent.toml ordering stay 100% faithful. Fall back to RAM cached keys if
+			// upstream is unreachable OR returns failure / 0 keys (e.g. 1Password Desktop is locked
+			// during unattended keep_on_lock mode).
+			resp, err := forwardUpstream(msg)
+			if err == nil {
+				if count, ok := identitiesAnswerCount(resp); ok && count > 0 {
+					if err := writeAgentMessage(conn, resp); err != nil {
+						return
+					}
+					continue
 				}
-				continue
 			}
 			var keys []PublicKeyEntry
 			if s.provider != nil {
 				keys = s.provider.CachedPublicKeys()
+			}
+			if err == nil && len(keys) == 0 {
+				if err := writeAgentMessage(conn, resp); err != nil {
+					return
+				}
+				continue
 			}
 			if err := writeAgentMessage(conn, encodeIdentitiesAnswer(keys)); err != nil {
 				return
@@ -304,6 +315,13 @@ func parseSignRequest(payload []byte) (keyBlob []byte, data []byte, flags uint32
 	}
 	flags = binary.BigEndian.Uint32(rest[:4])
 	return keyBlob, data, flags, nil
+}
+
+func identitiesAnswerCount(resp []byte) (uint32, bool) {
+	if len(resp) < 5 || resp[0] != msgIdentitiesAnswer {
+		return 0, false
+	}
+	return binary.BigEndian.Uint32(resp[1:5]), true
 }
 
 func encodeIdentitiesAnswer(keys []PublicKeyEntry) []byte {

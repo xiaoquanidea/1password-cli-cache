@@ -319,11 +319,15 @@ func enrichTargetHint(cmdKey, fallbackHint string, stdout []byte) string {
 	return fallbackHint
 }
 
-// maybeReconcileItemList passively extracts non-sensitive item metadata (ID, version, updated_at)
-// from a completed real `op item list --format json` run and sends it to the daemon so remotely
-// edited/deleted items in 1Password Desktop/Web/Mobile are auto-evicted with zero extra prompts.
+// maybeReconcileItemList passively extracts non-sensitive item metadata (ID, version, updated_at,
+// and SummaryJSON when output uses standard UTF-8/non-ISO format) from a completed real
+// `op item list --format json` run and sends it to the daemon so remotely edited/deleted items
+// are auto-evicted and stale list scopes can self-heal with zero extra Touch ID prompts.
 func maybeReconcileItemList(opts Options, stdout []byte) {
 	if opts.Client == nil {
+		return
+	}
+	if isTruthyEnv(opts.Env, "OP_INCLUDE_ARCHIVE") {
 		return
 	}
 	trimmed := bytes.TrimSpace(stdout)
@@ -333,6 +337,12 @@ func maybeReconcileItemList(opts Options, stdout []byte) {
 	// Never reconcile archived lists or filtered-by-category/tags/favorite lists as full deletions.
 	vaultFilter := strings.TrimSpace(envValue(opts.Env, "OP_VAULT"))
 	hasNarrowFilter := false
+	preserveSummaryJSON := !isTruthyEnv(opts.Env, "OP_ISO_TIMESTAMPS")
+	envEnc := strings.ToLower(strings.TrimSpace(envValue(opts.Env, "OP_ENCODING")))
+	if envEnc != "" && envEnc != "utf-8" && envEnc != "utf8" {
+		preserveSummaryJSON = false
+	}
+	hasVaultFlag := false
 	for i := 0; i < len(opts.Args); i++ {
 		arg := opts.Args[i]
 		if arg == "--" {
@@ -348,30 +358,68 @@ func maybeReconcileItemList(opts Options, stdout []byte) {
 			hasNarrowFilter = true
 			continue
 		}
+		if arg == "--iso-timestamps" {
+			preserveSummaryJSON = false
+			continue
+		}
+		if strings.HasPrefix(arg, "--iso-timestamps=") {
+			v := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(arg, "--iso-timestamps=")))
+			if v != "false" && v != "0" {
+				preserveSummaryJSON = false
+			}
+			continue
+		}
+		if arg == "--encoding" && i+1 < len(opts.Args) {
+			i++
+			enc := strings.ToLower(strings.TrimSpace(opts.Args[i]))
+			if enc != "" && enc != "utf-8" && enc != "utf8" {
+				preserveSummaryJSON = false
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "--encoding=") {
+			enc := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(arg, "--encoding=")))
+			if enc != "" && enc != "utf-8" && enc != "utf8" {
+				preserveSummaryJSON = false
+			}
+			continue
+		}
 		if arg == "--vault" && i+1 < len(opts.Args) {
 			i++
-			vaultFilter = strings.TrimSpace(opts.Args[i])
+			v := strings.TrimSpace(opts.Args[i])
+			if hasVaultFlag && !strings.EqualFold(vaultFilter, v) {
+				hasNarrowFilter = true
+			}
+			vaultFilter = v
+			hasVaultFlag = true
 		} else if strings.HasPrefix(arg, "--vault=") {
-			vaultFilter = strings.TrimSpace(strings.TrimPrefix(arg, "--vault="))
+			v := strings.TrimSpace(strings.TrimPrefix(arg, "--vault="))
+			if hasVaultFlag && !strings.EqualFold(vaultFilter, v) {
+				hasNarrowFilter = true
+			}
+			vaultFilter = v
+			hasVaultFlag = true
 		}
 	}
 	summaries, err := vaultindex.ParseItemSummaries(trimmed)
 	if err != nil {
 		return
 	}
-	// Strip SummaryJSON before sending over IPC so payload stays tiny and strictly metadata-only.
-	slim := make([]vaultindex.ItemMeta, 0, len(summaries))
-	for _, s := range summaries {
-		s.SummaryJSON = nil
-		slim = append(slim, s)
-	}
 	isFull := !hasNarrowFilter && vaultFilter == ""
 	reconcileVault := ""
 	if !hasNarrowFilter && vaultFilter != "" {
 		reconcileVault = vaultFilter
 	}
+	keepSummaryJSON := preserveSummaryJSON && (isFull || reconcileVault != "")
+	payload := make([]vaultindex.ItemMeta, 0, len(summaries))
+	for _, s := range summaries {
+		if !keepSummaryJSON {
+			s.SummaryJSON = nil
+		}
+		payload = append(payload, s)
+	}
 	acctScope := vaultindex.AccountScopeKey(opts.Args, opts.Env)
-	_, _ = opts.Client.ReconcileListWithScope(slim, reconcileVault, acctScope, isFull)
+	_, _ = opts.Client.ReconcileListWithScope(payload, reconcileVault, acctScope, isFull)
 }
 
 func effectiveTTL(opts Options, cfg config.Config, decision classify.Decision) time.Duration {
