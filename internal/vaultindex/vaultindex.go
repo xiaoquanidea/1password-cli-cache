@@ -309,6 +309,104 @@ func ParseItemStream(raw []byte) (map[string][]byte, error) {
 	return result, nil
 }
 
+// ParseSingleItem parses a single full item JSON object (e.g. from `op item create --format json`
+// or `op item edit --format json`), strips live OTP secrets/codes, rejects excluded sensitive
+// categories, and builds a strictly non-sensitive ItemMeta whose SummaryJSON whitelists only
+// list-level metadata fields (never `fields`, `files`, or `sections`).
+func ParseSingleItem(raw []byte) (ItemMeta, []byte, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ItemMeta{}, nil, false
+	}
+
+	// Ensure the payload is a single JSON object with no trailing garbage.
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	var singleObj json.RawMessage
+	if err := dec.Decode(&singleObj); err != nil {
+		return ItemMeta{}, nil, false
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return ItemMeta{}, nil, false
+	}
+
+	id, cat, sanitized, ok := sanitizeItemJSON(singleObj)
+	if !ok || id == "" || isExcludedCategory(cat) {
+		zeroSlice(sanitized)
+		return ItemMeta{}, nil, false
+	}
+
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(sanitized, &rawMap); err != nil {
+		zeroSlice(sanitized)
+		return ItemMeta{}, nil, false
+	}
+
+	var parsed struct {
+		ID        string   `json:"id"`
+		Title     string   `json:"title"`
+		Category  string   `json:"category"`
+		Version   int      `json:"version"`
+		UpdatedAt string   `json:"updated_at"`
+		Tags      []string `json:"tags"`
+		Favorite  bool     `json:"favorite"`
+		Vault     struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"vault"`
+	}
+	if err := json.Unmarshal(sanitized, &parsed); err != nil ||
+		strings.TrimSpace(parsed.ID) == "" ||
+		strings.TrimSpace(parsed.Title) == "" ||
+		strings.TrimSpace(parsed.Category) == "" ||
+		strings.TrimSpace(parsed.Vault.ID) == "" {
+		zeroSlice(sanitized)
+		return ItemMeta{}, nil, false
+	}
+
+	// Strictly whitelist non-sensitive summary keys matching `op item list --format json`
+	// so secret `fields`/`files`/`sections` can NEVER leak into SummaryJSON.
+	summaryAllowedKeys := []string{
+		"id",
+		"title",
+		"version",
+		"vault",
+		"category",
+		"last_edited_by",
+		"created_at",
+		"updated_at",
+		"additional_information",
+		"tags",
+		"favorite",
+		"urls",
+	}
+	summaryObj := make(map[string]json.RawMessage, len(summaryAllowedKeys))
+	for _, k := range summaryAllowedKeys {
+		if v, exists := rawMap[k]; exists {
+			summaryObj[k] = v
+		}
+	}
+	summaryBytes, err := json.Marshal(summaryObj)
+	if err != nil {
+		zeroSlice(sanitized)
+		return ItemMeta{}, nil, false
+	}
+
+	meta := ItemMeta{
+		ID:          parsed.ID,
+		Title:       parsed.Title,
+		VaultID:     parsed.Vault.ID,
+		VaultName:   parsed.Vault.Name,
+		Category:    parsed.Category,
+		Version:     parsed.Version,
+		UpdatedAt:   parsed.UpdatedAt,
+		Tags:        parsed.Tags,
+		Favorite:    parsed.Favorite,
+		SummaryJSON: summaryBytes,
+	}
+	return meta, sanitized, true
+}
+
 // sanitizeItemJSON strips live TOTP codes and otpauth:// seeds from OTP fields so
 // neither stale codes nor TOTP seeds are held in the snapshot, while preserving all
 // other item fields (username, password, API keys, notes, custom fields).

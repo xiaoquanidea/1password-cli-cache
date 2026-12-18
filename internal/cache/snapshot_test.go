@@ -485,3 +485,270 @@ func TestReconcileVaultHealAccountScopeAndNestedTags(t *testing.T) {
 	}
 	client.Abort("k-get-moved-i3", tokGetMoved)
 }
+
+func TestConcurrentIncrementalSyncDuringInflightMiss(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "opcs-race-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "d.sock")
+
+	cfg := config.Default()
+	d := NewDaemonWithConfig(sock, cfg)
+	if err := d.Start(); err != nil {
+		t.Fatalf("start daemon: %v", err)
+	}
+	defer d.Stop()
+
+	client := NewClient(sock)
+	vaultsRaw := []byte(`[{"id":"v1","name":"Personal"}]`)
+	existingJSON := []byte(`{"id":"i1","title":"Existing App","version":1,"vault":{"id":"v1","name":"Personal"},"category":"LOGIN","fields":[{"id":"password","label":"password","value":"old-pass"}]}`)
+	newDBJSON := []byte(`{"id":"i2","title":"Example DB","version":1,"vault":{"id":"v1","name":"Personal"},"category":"DATABASE","tags":["work/ops"],"fields":[{"id":"password","label":"password","value":"db-pass"}]}`)
+
+	// Initial snapshot has only Existing App.
+	if _, err := client.PutSnapshot(&vaultindex.SnapshotPayload{
+		Scope:      vaultindex.ScopeWork,
+		ScopeLabel: vaultindex.ScopeDisplayName(vaultindex.ScopeWork),
+		CallerHint: "本应用 · 预授权",
+		Categories: vaultindex.PresetCategories(vaultindex.ScopeWork),
+		TTLSeconds: 600,
+		KeepOnLock: true,
+		VaultsRaw:  vaultsRaw,
+		ItemSummaries: []vaultindex.ItemMeta{
+			{ID: "i1", Title: "Existing App", VaultID: "v1", VaultName: "Personal", Category: "LOGIN", Version: 1, SummaryJSON: []byte(`{"id":"i1","title":"Existing App","vault":{"id":"v1","name":"Personal"},"category":"LOGIN"}`)},
+		},
+		ItemFullJSONs: map[string][]byte{"i1": existingJSON},
+	}); err != nil {
+		t.Fatalf("initial PutSnapshot: %v", err)
+	}
+
+	// Step 1: Client queries Example DB before incremental sync -> misses with item_not_found and blocks waiting for real op.
+	res, _, tok, _, missReason, err := client.AcquireWithQueryEx(
+		"k-get-example-db",
+		[]string{"item", "get", "Example DB", "--format", "json"},
+		"", "", "", 10*time.Second,
+	)
+	if err != nil || res != AcquireMiss || missReason != "item_not_found" {
+		t.Fatalf("expected item_not_found miss before sync, got res=%v reason=%q err=%v", res, missReason, err)
+	}
+
+	// Cross a 1s RFC3339 boundary so event timestamps are strictly distinct.
+	time.Sleep(1100 * time.Millisecond)
+
+	// Step 2: Incremental sync completes and includes Example DB (reusing i1).
+	if _, err := client.PutSnapshot(&vaultindex.SnapshotPayload{
+		Scope:      vaultindex.ScopeWork,
+		ScopeLabel: vaultindex.ScopeDisplayName(vaultindex.ScopeWork),
+		CallerHint: "本应用 · 预授权",
+		Categories: vaultindex.PresetCategories(vaultindex.ScopeWork),
+		TTLSeconds: 600,
+		KeepOnLock: true,
+		VaultsRaw:  vaultsRaw,
+		ItemSummaries: []vaultindex.ItemMeta{
+			{ID: "i1", Title: "Existing App", VaultID: "v1", VaultName: "Personal", Category: "LOGIN", Version: 1, SummaryJSON: []byte(`{"id":"i1","title":"Existing App","vault":{"id":"v1","name":"Personal"},"category":"LOGIN"}`)},
+			{ID: "i2", Title: "Example DB", VaultID: "v1", VaultName: "Personal", Category: "DATABASE", Version: 1, Tags: []string{"work/ops"}, SummaryJSON: []byte(`{"id":"i2","title":"Example DB","vault":{"id":"v1","name":"Personal"},"category":"DATABASE","tags":["work/ops"]}`)},
+		},
+		ItemFullJSONs: map[string][]byte{"i2": newDBJSON},
+		ReuseIDs:      []string{"i1"},
+	}); err != nil {
+		t.Fatalf("incremental PutSnapshot: %v", err)
+	}
+
+	time.Sleep(1100 * time.Millisecond)
+
+	// Step 3: Late real op from Step 1 finishes and submits PutWithHint.
+	if err := client.PutWithHint("k-get-example-db", tok, 600*time.Second, newDBJSON, "op item get", "Example DB (Personal)"); err != nil {
+		t.Fatalf("late PutWithHint: %v", err)
+	}
+
+	stats, err := client.Status()
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if stats.Snapshot == nil || !stats.Snapshot.Active || stats.Snapshot.ItemCount != 2 {
+		t.Fatalf("expected active snapshot with 2 items, got %+v", stats.Snapshot)
+	}
+	if stats.Snapshot.NewItemsDetected != 0 {
+		t.Fatalf("expected NewItemsDetected=0 after incremental sync already loaded Example DB, got %d", stats.Snapshot.NewItemsDetected)
+	}
+	if stats.Entries != 0 {
+		t.Fatalf("expected 0 redundant on-demand entries when Example DB is already in newer snapshot, got %d (%+v)", stats.Entries, stats.Items)
+	}
+
+	// Verify event timeline order (recent_events is newest-first):
+	// incremental sync (preauth) MUST appear BEFORE (newer than) the earlier item_not_found miss.
+	syncIdx, missIdx := -1, -1
+	for i, ev := range stats.RecentEvents {
+		if ev.Outcome == "preauth" && ev.Command == "增量同步" && syncIdx == -1 {
+			syncIdx = i
+		}
+		if ev.Outcome == "miss" && ev.Command == "op item get" && missIdx == -1 {
+			missIdx = i
+		}
+	}
+	if syncIdx == -1 || missIdx == -1 {
+		t.Fatalf("expected both incremental sync and miss events, got %+v", stats.RecentEvents)
+	}
+	if syncIdx >= missIdx {
+		t.Fatalf("timeline inverted: incremental sync (idx=%d ts=%s) must be newer than earlier miss (idx=%d ts=%s)",
+			syncIdx, stats.RecentEvents[syncIdx].Timestamp, missIdx, stats.RecentEvents[missIdx].Timestamp)
+	}
+	if stats.RecentEvents[missIdx].Timestamp >= stats.RecentEvents[syncIdx].Timestamp {
+		t.Fatalf("miss timestamp (%s) must be strictly earlier than incremental sync timestamp (%s)",
+			stats.RecentEvents[missIdx].Timestamp, stats.RecentEvents[syncIdx].Timestamp)
+	}
+}
+
+func TestNonMissingMissReasonDoesNotFlagNewItemsDetected(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "opcs-nonmiss-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "d.sock")
+
+	d := NewDaemonWithConfig(sock, config.Default())
+	if err := d.Start(); err != nil {
+		t.Fatalf("start daemon: %v", err)
+	}
+	defer d.Stop()
+
+	client := NewClient(sock)
+	vaultsRaw := []byte(`[{"id":"v1","name":"Personal"}]`)
+	itemJSON := []byte(`{"id":"i1","title":"GitLab","version":1,"vault":{"id":"v1","name":"Personal"},"category":"LOGIN","fields":[{"id":"password","label":"password","value":"tok-1"}]}`)
+
+	if _, err := client.PutSnapshot(&vaultindex.SnapshotPayload{
+		Scope:      vaultindex.ScopeWork,
+		ScopeLabel: vaultindex.ScopeDisplayName(vaultindex.ScopeWork),
+		Categories: vaultindex.PresetCategories(vaultindex.ScopeWork),
+		TTLSeconds: 600,
+		VaultsRaw:  vaultsRaw,
+		ItemSummaries: []vaultindex.ItemMeta{
+			{ID: "i1", Title: "GitLab", VaultID: "v1", VaultName: "Personal", Category: "LOGIN", Version: 1, SummaryJSON: []byte(`{"id":"i1","title":"GitLab","vault":{"id":"v1","name":"Personal"},"category":"LOGIN"}`)},
+		},
+		ItemFullJSONs: map[string][]byte{"i1": itemJSON},
+	}); err != nil {
+		t.Fatalf("PutSnapshot: %v", err)
+	}
+
+	// 1. Unsupported flag (e.g. --iso-timestamps) misses snapshot even though item exists -> MUST NOT flag new_items_detected.
+	res, _, tok, _, reason, err := client.AcquireWithQueryEx(
+		"k-iso",
+		[]string{"item", "get", "GitLab", "--format", "json", "--iso-timestamps"},
+		"", "", "", 5*time.Second,
+	)
+	if err != nil || res != AcquireMiss || reason != "unsupported_command_or_flag" {
+		t.Fatalf("expected unsupported_command_or_flag miss, got res=%v reason=%q err=%v", res, reason, err)
+	}
+	if err := client.PutWithHint("k-iso", tok, 60*time.Second, itemJSON, "op item get", "GitLab (Personal)"); err != nil {
+		t.Fatalf("PutWithHint: %v", err)
+	}
+
+	// 2. bypass_env (empty args) misses snapshot -> MUST NOT flag new_items_detected.
+	res2, _, tok2, _, reason2, err := client.AcquireWithQueryEx("k-bypass-env", nil, "", "", "", 5*time.Second)
+	if err != nil || res2 != AcquireMiss || reason2 != "bypass_env" {
+		t.Fatalf("expected bypass_env miss, got res=%v reason=%q err=%v", res2, reason2, err)
+	}
+	if err := client.PutWithHint("k-bypass-env", tok2, 60*time.Second, itemJSON, "op item get", "GitLab (Personal)"); err != nil {
+		t.Fatalf("PutWithHint bypass_env: %v", err)
+	}
+
+	stats, err := client.Status()
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if stats.Snapshot == nil || stats.Snapshot.NewItemsDetected != 0 {
+		t.Fatalf("non-missing miss reasons must not flag NewItemsDetected, got %+v", stats.Snapshot)
+	}
+}
+
+func TestItemEditOutOfScopeAndBudgetGuard(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "opcs-scope-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "d.sock")
+
+	cfg := config.Default()
+	d := NewDaemonWithConfig(sock, cfg)
+	d.mu.Lock()
+	d.cfg.MaxTotalBytes = 1024 // tight budget to exercise budget guard
+	d.mu.Unlock()
+	if err := d.Start(); err != nil {
+		t.Fatalf("start daemon: %v", err)
+	}
+	defer d.Stop()
+
+	client := NewClient(sock)
+	vaultsRaw := []byte(`[{"id":"v1","name":"Personal"}]`)
+	item1 := []byte(`{"id":"i1","title":"Work DB","version":1,"vault":{"id":"v1","name":"Personal"},"category":"DATABASE","tags":["work"],"fields":[{"id":"password","label":"password","value":"old-work-pw"}]}`)
+
+	if _, err := client.PutSnapshot(&vaultindex.SnapshotPayload{
+		Scope:      vaultindex.ScopeWork,
+		ScopeLabel: vaultindex.ScopeDisplayName(vaultindex.ScopeWork),
+		Categories: vaultindex.PresetCategories(vaultindex.ScopeWork),
+		TagsFilter: []string{"work"},
+		TTLSeconds: 600,
+		VaultsRaw:  vaultsRaw,
+		ItemSummaries: []vaultindex.ItemMeta{
+			{ID: "i1", Title: "Work DB", VaultID: "v1", VaultName: "Personal", Category: "DATABASE", Tags: []string{"work"}, Version: 1, SummaryJSON: []byte(`{"id":"i1","title":"Work DB","vault":{"id":"v1","name":"Personal"},"category":"DATABASE","tags":["work"]}`)},
+		},
+		ItemFullJSONs: map[string][]byte{"i1": item1},
+	}); err != nil {
+		t.Fatalf("PutSnapshot: %v", err)
+	}
+
+	// 1. Editing i1 so its tags no longer match snapshot TagsFilter=["work"] MUST evict old i1 instead of leaving stale data.
+	outOfScopeJSON := []byte(`{"id":"i1","title":"Work DB","version":2,"vault":{"id":"v1","name":"Personal"},"category":"DATABASE","tags":["personal"],"fields":[{"id":"password","label":"password","value":"new-personal-pw"}]}`)
+	metaOut, sanitizedOut, ok := vaultindex.ParseSingleItem(outOfScopeJSON)
+	if !ok {
+		t.Fatalf("ParseSingleItem failed")
+	}
+	if _, err := client.InvalidateMutationWithUpsert("item_edit", "Work DB", "Personal", "写操作自动失效 (op item edit)", "", &metaOut, sanitizedOut); err != nil {
+		t.Fatalf("InvalidateMutationWithUpsert out-of-scope edit: %v", err)
+	}
+	resAfterEdit, _, tokAfterEdit, _, _, err := client.AcquireWithQueryEx("k-after-out-of-scope-edit", []string{"item", "get", "Work DB", "--format", "json"}, "", "", "", 5*time.Second)
+	if err != nil || resAfterEdit != AcquireMiss {
+		t.Fatalf("out-of-scope edited item must be evicted from snapshot, got res=%v err=%v", resAfterEdit, err)
+	}
+	client.Abort("k-after-out-of-scope-edit", tokAfterEdit)
+
+	// 2. Re-populate snapshot and verify oversized create payload respects MaxTotalBytes and falls back cleanly.
+	if _, err := client.PutSnapshot(&vaultindex.SnapshotPayload{
+		Scope:      vaultindex.ScopeWork,
+		ScopeLabel: vaultindex.ScopeDisplayName(vaultindex.ScopeWork),
+		Categories: vaultindex.PresetCategories(vaultindex.ScopeWork),
+		TTLSeconds: 600,
+		VaultsRaw:  vaultsRaw,
+		ItemSummaries: []vaultindex.ItemMeta{
+			{ID: "i1", Title: "Work DB", VaultID: "v1", VaultName: "Personal", Category: "DATABASE", Tags: []string{"work"}, Version: 1, SummaryJSON: []byte(`{"id":"i1","title":"Work DB","vault":{"id":"v1","name":"Personal"},"category":"DATABASE","tags":["work"]}`)},
+		},
+		ItemFullJSONs: map[string][]byte{"i1": item1},
+	}); err != nil {
+		t.Fatalf("PutSnapshot 2: %v", err)
+	}
+
+	hugeVal := strings.Repeat("A", 1200)
+	hugeJSON := []byte(`{"id":"i2","title":"Huge DB","version":1,"vault":{"id":"v1","name":"Personal"},"category":"DATABASE","fields":[{"id":"notes","label":"notes","value":"` + hugeVal + `"}]}`)
+	metaHuge, sanitizedHuge, ok := vaultindex.ParseSingleItem(hugeJSON)
+	if !ok {
+		t.Fatalf("ParseSingleItem huge failed")
+	}
+	if _, err := client.InvalidateMutationWithUpsert("item_create", "", "Personal", "写操作自动失效 (op item create)", "", &metaHuge, sanitizedHuge); err != nil {
+		t.Fatalf("InvalidateMutationWithUpsert huge create: %v", err)
+	}
+	st, err := client.Status()
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if st.Snapshot == nil || st.Snapshot.ItemCount != 1 {
+		t.Fatalf("oversized create must not exceed budget or corrupt snapshot, got %+v", st.Snapshot)
+	}
+	resList, _, tokList, _, missList, err := client.AcquireWithQueryEx("k-list-after-huge", []string{"item", "list", "--vault", "Personal", "--format", "json"}, "", "", "", 5*time.Second)
+	if err != nil || resList != AcquireMiss || missList != "incomplete_vault" {
+		t.Fatalf("rejected budget upsert should fall back to incomplete_vault, got res=%v miss=%q err=%v", resList, missList, err)
+	}
+	client.Abort("k-list-after-huge", tokList)
+}

@@ -457,3 +457,207 @@ esac
 		t.Fatalf("normal item list after archive list should still hit snapshot (total=6), got %d", got)
 	}
 }
+
+func TestWrapperCreateAndEditWriteThroughToSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	counterPath := filepath.Join(dir, "count")
+	fakeOp := filepath.Join(dir, "real-op")
+	script := `#!/bin/sh
+COUNT_FILE="` + counterPath + `"
+n=0
+if [ -f "$COUNT_FILE" ]; then n=$(cat "$COUNT_FILE"); fi
+n=$((n + 1))
+echo "$n" > "$COUNT_FILE"
+
+case "$*" in
+  *"item create"*"--category"*"Credit Card"*)
+    printf '%s\n' '{"id":"cc1","title":"Corp Card","version":1,"vault":{"id":"v1","name":"Personal"},"category":"CREDIT_CARD","fields":[{"id":"ccnum","type":"CONCEALED","label":"number","value":"4111-1111"}]}'
+    exit 0
+    ;;
+  *"item create"*"--format"*"json"*"Example DB"*|*"item create"*"Example DB"*"--format"*"json"*)
+    printf '%s\n' '{"id":"db1","title":"Example DB","version":1,"updated_at":"2026-12-18T16:03:13Z","vault":{"id":"v1","name":"Personal"},"category":"DATABASE","tags":["work/ops"],"fields":[{"id":"password","type":"CONCEALED","label":"password","value":"secret-db-1","reference":"op://Personal/Example DB/password"},{"id":"otp1","type":"OTP","label":"one-time password","value":"otpauth://totp/ExampleDB?secret=SEED123","totp":"654321"}]}'
+    exit 0
+    ;;
+  *"item create"*"--format"*"json"*"Bypass DB"*)
+    printf '%s\n' '{"id":"db-bypass","title":"Bypass DB","version":1,"vault":{"id":"v1","name":"Personal"},"category":"DATABASE","fields":[{"id":"password","type":"CONCEALED","label":"password","value":"secret-bypass"}]}'
+    exit 0
+    ;;
+  *"item create"*"--format"*"json"*"Other Acct DB"*)
+    printf '%s\n' '{"id":"db-other","title":"Other Acct DB","version":1,"vault":{"id":"v1","name":"Personal"},"category":"DATABASE","fields":[{"id":"password","type":"CONCEALED","label":"password","value":"secret-other"}]}'
+    exit 0
+    ;;
+  *"item create"*"Plain Text DB"*)
+    printf 'ID: db-plain\nTitle: Plain Text DB\n'
+    exit 0
+    ;;
+  *"item edit"*"db1"*"--format"*"json"*)
+    printf '%s\n' '{"id":"db1","title":"Example DB Renamed","version":2,"updated_at":"2026-12-18T16:05:00Z","vault":{"id":"v1","name":"Personal"},"category":"DATABASE","tags":["work/ops"],"fields":[{"id":"password","type":"CONCEALED","label":"password","value":"secret-db-2","reference":"op://Personal/Example DB Renamed/password"}]}'
+    exit 0
+    ;;
+  *)
+    printf '%s\n' '{"id":"fallback","title":"Fallback"}'
+    exit 0
+    ;;
+esac
+`
+	if err := os.WriteFile(fakeOp, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake op: %v", err)
+	}
+
+	sock := shortTempSock(t)
+	cfg := config.Default()
+	d := cache.NewDaemonWithConfig(sock, cfg)
+	if err := d.Start(); err != nil {
+		t.Fatalf("start daemon: %v", err)
+	}
+	defer d.Stop()
+
+	client := cache.NewClient(sock)
+	vaultsRaw := []byte(`[{"id":"v1","name":"Personal"}]`)
+	whoamiRaw := []byte(`{"url":"https://my.1password.com","email":"dev@example.com","user_uuid":"u1","account_uuid":"acct-1"}`)
+	accountsRaw := []byte(`[{"url":"https://my.1password.com","email":"dev@example.com","user_uuid":"u1","account_uuid":"acct-1","shorthand":"my"}]`)
+	existingJSON := []byte(`{"id":"i1","title":"Existing App","version":1,"vault":{"id":"v1","name":"Personal"},"category":"LOGIN","fields":[{"id":"password","type":"CONCEALED","label":"password","value":"existing-pass"}]}`)
+
+	if _, err := client.PutSnapshot(&vaultindex.SnapshotPayload{
+		Scope:        vaultindex.ScopeWork,
+		ScopeLabel:   vaultindex.ScopeDisplayName(vaultindex.ScopeWork),
+		AccountScope: "",
+		Categories:   vaultindex.PresetCategories(vaultindex.ScopeWork),
+		TTLSeconds:   600,
+		KeepOnLock:   true,
+		VaultsRaw:    vaultsRaw,
+		WhoamiRaw:    whoamiRaw,
+		AccountsRaw:  accountsRaw,
+		ItemSummaries: []vaultindex.ItemMeta{
+			{ID: "i1", Title: "Existing App", VaultID: "v1", VaultName: "Personal", Category: "LOGIN", Version: 1, SummaryJSON: []byte(`{"id":"i1","title":"Existing App","vault":{"id":"v1","name":"Personal"},"category":"LOGIN"}`)},
+		},
+		ItemFullJSONs: map[string][]byte{"i1": existingJSON},
+	}); err != nil {
+		t.Fatalf("PutSnapshot: %v", err)
+	}
+
+	runOp := func(c config.Config, args []string, extraEnv ...string) (int, string) {
+		var out, errBuf bytes.Buffer
+		env := append([]string{"PATH=" + os.Getenv("PATH")}, extraEnv...)
+		code := Run(Options{
+			RealBin: fakeOp,
+			Args:    args,
+			Env:     env,
+			Stdout:  &out,
+			Stderr:  &errBuf,
+			Client:  client,
+			Config:  &c,
+			UseExec: false,
+		})
+		return code, out.String()
+	}
+
+	// 1. op item create --format json writes through into active snapshot.
+	code, createOut := runOp(cfg, []string{"item", "create", "--category", "Database", "--vault", "Personal", "--title", "Example DB", "--format", "json"})
+	if code != 0 || !strings.Contains(createOut, `"id":"db1"`) {
+		t.Fatalf("item create failed: code=%d out=%q", code, createOut)
+	}
+	if got := readCount(t, counterPath); got != 1 {
+		t.Fatalf("expected 1 real op call after create, got %d", got)
+	}
+
+	// 2. Immediate `op item get`, `op read`, and `op item list` MUST ALL hit snapshot with 0 extra real op calls!
+	code, getOut := runOp(cfg, []string{"item", "get", "Example DB", "--format", "json"})
+	if code != 0 || !strings.Contains(getOut, `"secret-db-1"`) {
+		t.Fatalf("immediate item get after create should hit snapshot: code=%d out=%q", code, getOut)
+	}
+	if strings.Contains(getOut, "SEED123") || strings.Contains(getOut, "654321") {
+		t.Fatalf("write-through MUST strip OTP seed and live totp code: %q", getOut)
+	}
+	if got := readCount(t, counterPath); got != 1 {
+		t.Fatalf("immediate item get triggered extra real op call (count=%d)", got)
+	}
+
+	code, readOut := runOp(cfg, []string{"read", "op://Personal/Example DB/password"})
+	if code != 0 || readOut != "secret-db-1\n" {
+		t.Fatalf("immediate op read after create failed: code=%d out=%q", code, readOut)
+	}
+	if got := readCount(t, counterPath); got != 1 {
+		t.Fatalf("immediate op read triggered extra real op call (count=%d)", got)
+	}
+
+	code, listOut := runOp(cfg, []string{"item", "list", "--vault", "Personal", "--format", "json"})
+	if code != 0 || !strings.Contains(listOut, `"Example DB"`) || !strings.Contains(listOut, `"Existing App"`) {
+		t.Fatalf("immediate item list after create failed: code=%d out=%q", code, listOut)
+	}
+	if strings.Contains(listOut, "secret-db-1") || strings.Contains(listOut, `"fields"`) {
+		t.Fatalf("SummaryJSON in item list MUST NOT leak secret values or fields: %q", listOut)
+	}
+	if got := readCount(t, counterPath); got != 1 {
+		t.Fatalf("immediate item list triggered extra real op call (count=%d)", got)
+	}
+
+	// 3. op item edit --format json updates snapshot in-place (including title rename) with 0 extra reads!
+	code, editOut := runOp(cfg, []string{"item", "edit", "db1", "--title", "Example DB Renamed", "--format", "json"})
+	if code != 0 || !strings.Contains(editOut, `"secret-db-2"`) {
+		t.Fatalf("item edit failed: code=%d out=%q", code, editOut)
+	}
+	if got := readCount(t, counterPath); got != 2 {
+		t.Fatalf("expected 2 real op calls after edit, got %d", got)
+	}
+
+	code, getRenamed := runOp(cfg, []string{"item", "get", "Example DB Renamed", "--format", "json"})
+	if code != 0 || !strings.Contains(getRenamed, `"secret-db-2"`) {
+		t.Fatalf("immediate item get after edit should hit snapshot with new value: code=%d out=%q", code, getRenamed)
+	}
+	if got := readCount(t, counterPath); got != 2 {
+		t.Fatalf("immediate item get after edit triggered extra real op call (count=%d)", got)
+	}
+
+	// Old title must no longer resolve from snapshot.
+	resOld, _, tokOld, _, missOld, err := client.AcquireWithQueryEx("k-old-title", []string{"item", "get", "Example DB", "--format", "json"}, "", "", "", 5*time.Second)
+	if err != nil || resOld != cache.AcquireMiss || missOld != "item_not_found" {
+		t.Fatalf("old title after rename must miss with item_not_found, got res=%v miss=%q err=%v", resOld, missOld, err)
+	}
+	client.Abort("k-old-title", tokOld)
+
+	// 4. Safety guards: Excluded category, OP_NO_CACHE=1, paused config, cross-account MUST NOT write through.
+	code, _ = runOp(cfg, []string{"item", "create", "--category", "Credit Card", "--vault", "Personal", "--title", "Corp Card", "--format", "json"})
+	if code != 0 {
+		t.Fatalf("credit card create failed: %d", code)
+	}
+	code, _ = runOp(cfg, []string{"item", "create", "--category", "Database", "--vault", "Personal", "--title", "Bypass DB", "--format", "json"}, "OP_NO_CACHE=1")
+	if code != 0 {
+		t.Fatalf("bypass create failed: %d", code)
+	}
+	pausedCfg := cfg
+	pausedCfg.Enabled = false
+	code, _ = runOp(pausedCfg, []string{"item", "create", "--category", "Database", "--vault", "Personal", "--title", "Bypass DB", "--format", "json"})
+	if code != 0 {
+		t.Fatalf("paused create failed: %d", code)
+	}
+	code, _ = runOp(cfg, []string{"item", "create", "--account", "other.1password.com", "--category", "Database", "--vault", "Personal", "--title", "Other Acct DB", "--format", "json"})
+	if code != 0 {
+		t.Fatalf("cross-account create failed: %d", code)
+	}
+
+	st, err := client.Status()
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	for _, it := range st.Snapshot.Items {
+		if it.ID == "cc1" || it.ID == "db-bypass" || it.ID == "db-other" {
+			t.Fatalf("forbidden item %+v must NOT be written into snapshot", it)
+		}
+	}
+
+	// 5. Plain-text (non-JSON) item create still falls back gracefully and marks vault list stale.
+	code, _ = runOp(cfg, []string{"item", "create", "--category", "Database", "--vault", "Personal", "--title", "Plain Text DB"})
+	if code != 0 {
+		t.Fatalf("plain create failed: %d", code)
+	}
+	resListAfterPlain, _, tokListAfterPlain, _, missListAfterPlain, err := client.AcquireWithQueryEx(
+		"k-list-after-plain-create",
+		[]string{"item", "list", "--vault", "Personal", "--format", "json"},
+		"", "", "", 5*time.Second,
+	)
+	if err != nil || resListAfterPlain != cache.AcquireMiss || missListAfterPlain != "incomplete_vault" {
+		t.Fatalf("non-JSON create should still mark vault list incomplete_vault, got res=%v miss=%q err=%v", resListAfterPlain, missListAfterPlain, err)
+	}
+	client.Abort("k-list-after-plain-create", tokListAfterPlain)
+}

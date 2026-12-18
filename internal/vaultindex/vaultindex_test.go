@@ -185,3 +185,70 @@ func TestVaultIndexResolve(t *testing.T) {
 		t.Fatalf("account list json failed: matched=%v out=%s", res.Matched, string(res.Output))
 	}
 }
+
+func TestParseSingleItemSanitizesAndWhitelistsSummary(t *testing.T) {
+	raw := []byte(`{
+		"id": "db1",
+		"title": "Example DB",
+		"version": 2,
+		"updated_at": "2026-12-18T16:03:13Z",
+		"vault": {"id": "v1", "name": "Personal"},
+		"category": "DATABASE",
+		"tags": ["work/ops"],
+		"favorite": true,
+		"urls": [{"primary": true, "href": "https://db.example.com"}],
+		"sections": [{"id": "s1", "label": "Secret Section"}],
+		"files": [{"id": "f1", "name": "key.pem"}],
+		"fields": [
+			{"id": "password", "type": "CONCEALED", "label": "password", "value": "super-secret-val"},
+			{"id": "otp1", "type": "OTP", "label": "one-time password", "value": "otpauth://totp/DB?secret=XYZ999", "totp": "123456"}
+		]
+	}`)
+
+	meta, sanitized, ok := ParseSingleItem(raw)
+	if !ok {
+		t.Fatalf("expected ParseSingleItem to succeed")
+	}
+	if meta.ID != "db1" || meta.Title != "Example DB" || meta.VaultID != "v1" || meta.VaultName != "Personal" || meta.Category != "DATABASE" || meta.Version != 2 || !meta.Favorite {
+		t.Fatalf("unexpected ItemMeta: %+v", meta)
+	}
+	if !strings.Contains(string(sanitized), "super-secret-val") {
+		t.Fatalf("sanitized full JSON should retain non-OTP secret fields")
+	}
+	if strings.Contains(string(sanitized), "XYZ999") || strings.Contains(string(sanitized), "123456") || strings.Contains(string(sanitized), "otpauth://") {
+		t.Fatalf("sanitized full JSON must strip OTP seed and totp: %s", string(sanitized))
+	}
+	sumStr := string(meta.SummaryJSON)
+	for _, forbidden := range []string{"super-secret-val", `"fields"`, `"files"`, `"sections"`, "XYZ999", "123456"} {
+		if strings.Contains(sumStr, forbidden) {
+			t.Fatalf("SummaryJSON must not contain %s: %s", forbidden, sumStr)
+		}
+	}
+	for _, want := range []string{`"id":"db1"`, `"title":"Example DB"`, `"tags":["work/ops"]`, `"urls"`} {
+		if !strings.Contains(sumStr, want) {
+			t.Fatalf("SummaryJSON missing expected metadata %s: %s", want, sumStr)
+		}
+	}
+
+	// Excluded sensitive categories must be rejected.
+	for _, cat := range []string{"CREDIT_CARD", "BANK_ACCOUNT", "PASSPORT", "DRIVER_LICENSE", "SOCIAL_SECURITY_NUMBER", "IDENTITY"} {
+		excluded := []byte(`{"id":"x1","title":"Sensitive","vault":{"id":"v1","name":"Personal"},"category":"` + cat + `"}`)
+		if _, _, ok := ParseSingleItem(excluded); ok {
+			t.Fatalf("category %s must be rejected by ParseSingleItem", cat)
+		}
+	}
+
+	// Non-JSON, trailing objects, or incomplete objects must be rejected.
+	invalidInputs := [][]byte{
+		[]byte("ID: db1\nTitle: Example DB\n"),
+		[]byte(`{"id":"a","title":"A","vault":{"id":"v1"},"category":"LOGIN"}{"id":"b"}`),
+		[]byte(`[{"id":"a","title":"A","vault":{"id":"v1"},"category":"LOGIN"}]`),
+		[]byte(`{"id":"a","title":"","vault":{"id":"v1"},"category":"LOGIN"}`),
+		[]byte(`{"id":"a","title":"A","vault":{},"category":"LOGIN"}`),
+	}
+	for _, in := range invalidInputs {
+		if _, _, ok := ParseSingleItem(in); ok {
+			t.Fatalf("expected invalid input to be rejected: %q", string(in))
+		}
+	}
+}
