@@ -600,8 +600,9 @@ func envValue(env []string, key string) string {
 	return ""
 }
 
-// canCaptureMutationJSON reports whether an `item create` / `item edit` invocation uses
-// standard UTF-8 non-ISO JSON formatting safe for write-through into the active snapshot.
+// canCaptureMutationJSON reports whether an `item create` / `item edit` invocation requests
+// standard UTF-8 non-ISO JSON output safe for write-through into the active snapshot.
+// Non-JSON invocations return false so stdout stays directly attached (preserving TTY behavior).
 func canCaptureMutationJSON(args []string, env []string) bool {
 	if isTruthyEnv(env, "OP_ISO_TIMESTAMPS") {
 		return false
@@ -610,6 +611,7 @@ func canCaptureMutationJSON(args []string, env []string) bool {
 	if envEnc != "" && envEnc != "utf-8" && envEnc != "utf8" {
 		return false
 	}
+	format := strings.ToLower(strings.TrimSpace(envValue(env, "OP_FORMAT")))
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
@@ -643,6 +645,15 @@ func canCaptureMutationJSON(args []string, env []string) bool {
 			}
 			continue
 		}
+		if arg == "--format" && i+1 < len(args) {
+			i++
+			format = strings.ToLower(strings.TrimSpace(args[i]))
+			continue
+		}
+		if strings.HasPrefix(arg, "--format=") {
+			format = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(arg, "--format=")))
+			continue
+		}
 	}
-	return true
+	return format == "json"
 }

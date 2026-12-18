@@ -224,4 +224,14 @@ func TestSurgicalMutationAndBypassClassification(t *testing.T) {
 	if dDocEdit.Action != ActionMutate || dDocEdit.MutateKind != "list_only" || dDocEdit.MutateVault != "Personal" {
 		t.Fatalf("document edit must be list_only, got %+v", dDocEdit)
 	}
+	// 7. Mutating commands with OP_NO_CACHE=1 or --cache=false MUST propagate BypassCache=true
+	// so wrapper invalidates stale entries WITHOUT writing through new secrets into RAM.
+	dCreateNoCache := Analyze([]string{"item", "create", "--category", "Database", "--vault", "Personal", "--title", "Secret", "--format", "json"}, []string{"OP_NO_CACHE=1"})
+	if dCreateNoCache.Action != ActionMutate || dCreateNoCache.MutateKind != "item_create" || !dCreateNoCache.BypassCache {
+		t.Fatalf("OP_NO_CACHE=1 item create must set ActionMutate + BypassCache=true, got %+v", dCreateNoCache)
+	}
+	dEditCacheFalse := Analyze([]string{"item", "edit", "db1", "--cache=false", "--format", "json", "password=new"}, nil)
+	if dEditCacheFalse.Action != ActionMutate || dEditCacheFalse.MutateKind != "item_edit" || dEditCacheFalse.MutateTarget != "db1" || !dEditCacheFalse.BypassCache {
+		t.Fatalf("--cache=false item edit must set ActionMutate + BypassCache=true, got %+v", dEditCacheFalse)
+	}
 }

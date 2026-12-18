@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -103,15 +104,16 @@ func remainingDuration(now, expiresAtWall, expiresAtMono time.Time) time.Duratio
 }
 
 type inflightCall struct {
-	token       string
-	done        chan struct{}
-	expiresAt   time.Time
-	startedAt   time.Time
-	gen         uint64
-	snapshotSeq uint64
-	peerPID     int
-	caller      string
-	missReason  string
+	token        string
+	done         chan struct{}
+	expiresAt    time.Time
+	startedAt    time.Time
+	gen          uint64
+	snapshotSeq  uint64
+	accountScope string
+	peerPID      int
+	caller       string
+	missReason   string
 }
 
 type hourStat struct {
@@ -735,15 +737,16 @@ func (d *Daemon) handleAcquire(key string, args []string, accountScope, defaultF
 			snapSeq = d.snapshot.seq
 		}
 		d.inflight[key] = &inflightCall{
-			token:       tok,
-			done:        make(chan struct{}),
-			expiresAt:   now.Add(waitTimeout),
-			startedAt:   now,
-			gen:         d.generation,
-			snapshotSeq: snapSeq,
-			peerPID:     callerPID,
-			caller:      caller,
-			missReason:  snapMissReason,
+			token:        tok,
+			done:         make(chan struct{}),
+			expiresAt:    now.Add(waitTimeout),
+			startedAt:    now,
+			gen:          d.generation,
+			snapshotSeq:  snapSeq,
+			accountScope: accountScope,
+			peerPID:      callerPID,
+			caller:       caller,
+			missReason:   snapMissReason,
 		}
 		d.recordMetricLocked(now, false)
 		d.mu.Unlock()
@@ -794,10 +797,13 @@ func (d *Daemon) handlePut(req Request) Response {
 	}
 
 	// If a newer snapshot was installed while this missing-item request waited on real op
-	// and that snapshot already contains the item, skip storing a duplicate on-demand entry
-	// and avoid falsely flagging new_items_detected.
+	// and that snapshot (in the matching account scope) already contains the item, skip storing
+	// a duplicate on-demand entry and avoid falsely flagging new_items_detected.
 	isMissingReason := in.missReason == "item_not_found" || in.missReason == "item_not_in_snapshot"
-	if isMissingReason && d.snapshot != nil && d.snapshot.seq != in.snapshotSeq && d.snapshotCoversPutLocked(req.Summary, req.TargetHint, req.Data) {
+	if isMissingReason && d.snapshot != nil && d.snapshot.index != nil &&
+		d.snapshot.seq != in.snapshotSeq &&
+		d.snapshot.index.AccountScopeMatches(in.accountScope) &&
+		d.snapshotCoversPutLocked(req.Summary, req.TargetHint, req.Data) {
 		d.appendEventWithReasonLocked(evTime, in.caller, req.Summary, req.TargetHint, "miss", len(req.Data), in.missReason)
 		return Response{Status: "ok"}
 	}
@@ -826,10 +832,10 @@ func (d *Daemon) handlePut(req Request) Response {
 			targetHint:    req.TargetHint,
 		}
 		d.totalBytes += int64(len(req.Data))
-		d.recordSnapshotNewItemLocked(now, req.Summary, req.TargetHint, req.Key, in.missReason, req.Data)
+		d.recordSnapshotNewItemLocked(now, req.Summary, req.TargetHint, req.Key, in.missReason, in.accountScope, req.Data)
 		d.appendEventWithReasonLocked(evTime, in.caller, req.Summary, req.TargetHint, "miss", len(req.Data), in.missReason)
 	} else {
-		d.recordSnapshotNewItemLocked(now, req.Summary, req.TargetHint, req.Key, in.missReason, req.Data)
+		d.recordSnapshotNewItemLocked(now, req.Summary, req.TargetHint, req.Key, in.missReason, in.accountScope, req.Data)
 		d.appendEventWithReasonLocked(evTime, in.caller, req.Summary, req.TargetHint, "miss", len(req.Data), in.missReason)
 	}
 
@@ -885,7 +891,15 @@ func parseTargetAndVaultHint(hint string) (target, vault string) {
 		}
 		parts := strings.Split(body, "/")
 		if len(parts) >= 2 {
-			return strings.TrimSpace(parts[1]), strings.TrimSpace(parts[0])
+			v, err := url.PathUnescape(parts[0])
+			if err != nil {
+				v = parts[0]
+			}
+			it, err := url.PathUnescape(parts[1])
+			if err != nil {
+				it = parts[1]
+			}
+			return strings.TrimSpace(it), strings.TrimSpace(v)
 		}
 		return "", ""
 	}
@@ -897,11 +911,14 @@ func parseTargetAndVaultHint(hint string) (target, vault string) {
 	return h, ""
 }
 
-func (d *Daemon) recordSnapshotNewItemLocked(now time.Time, summary, targetHint, key, missReason string, data []byte) {
-	if d.snapshot == nil || isExpired(now, d.snapshot.expiresAt, d.snapshot.expiresAtMono) {
+func (d *Daemon) recordSnapshotNewItemLocked(now time.Time, summary, targetHint, key, missReason, accountScope string, data []byte) {
+	if d.snapshot == nil || d.snapshot.index == nil || isExpired(now, d.snapshot.expiresAt, d.snapshot.expiresAtMono) {
 		return
 	}
 	if missReason != "item_not_found" && missReason != "item_not_in_snapshot" {
+		return
+	}
+	if !d.snapshot.index.AccountScopeMatches(accountScope) {
 		return
 	}
 	s := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(summary)), "op ")
@@ -1714,7 +1731,7 @@ func onDemandEntryMatchesTarget(e *cacheEntry, target, vault string) bool {
 }
 
 func (d *Daemon) upsertSnapshotItemLocked(now time.Time, meta vaultindex.ItemMeta, plain []byte, accountScope string) (string, bool) {
-	if d.snapshot == nil || d.snapshot.index == nil || meta.ID == "" || len(plain) == 0 {
+	if d.stopping || !d.cfg.Enabled || d.snapshot == nil || d.snapshot.index == nil || meta.ID == "" || len(plain) == 0 {
 		return "", false
 	}
 	if isExpired(now, d.snapshot.expiresAt, d.snapshot.expiresAtMono) {
@@ -1747,6 +1764,9 @@ func (d *Daemon) upsertSnapshotItemLocked(now time.Time, meta vaultindex.ItemMet
 	}
 	delta := int64(len(plain)) - oldSize
 	if delta > 0 {
+		if d.snapshot.totalBytes+delta > d.cfg.MaxTotalBytes {
+			return "", false
+		}
 		for d.totalBytes+d.snapshot.totalBytes+delta > d.cfg.MaxTotalBytes && len(d.entries) > 0 {
 			if !d.evictOldestLocked() {
 				break
@@ -1766,6 +1786,8 @@ func (d *Daemon) upsertSnapshotItemLocked(now time.Time, meta vaultindex.ItemMet
 		zeroBytes(oldItem.ciphertext)
 	}
 	d.snapshot.cipherItems[meta.ID] = snapshotItem{ciphertext: sealed, plainSize: len(plain)}
+	d.snapshotSeq++
+	d.snapshot.seq = d.snapshotSeq
 	d.snapshot.totalBytes += delta
 	if d.snapshot.totalBytes < 0 {
 		d.snapshot.totalBytes = 0

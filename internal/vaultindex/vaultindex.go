@@ -325,6 +325,7 @@ func ParseSingleItem(raw []byte) (ItemMeta, []byte, bool) {
 	if err := dec.Decode(&singleObj); err != nil {
 		return ItemMeta{}, nil, false
 	}
+	defer zeroSlice(singleObj)
 	var trailing any
 	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
 		return ItemMeta{}, nil, false

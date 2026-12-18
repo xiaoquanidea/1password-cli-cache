@@ -576,6 +576,31 @@ func TestConcurrentIncrementalSyncDuringInflightMiss(t *testing.T) {
 		t.Fatalf("expected 0 redundant on-demand entries when Example DB is already in newer snapshot, got %d (%+v)", stats.Entries, stats.Items)
 	}
 
+	// Also verify URL-encoded op:// target hints match the synced snapshot item.
+	if target, vault := parseTargetAndVaultHint("op://Personal/Example%20DB/password?attribute=label"); target != "Example DB" || vault != "Personal" {
+		t.Fatalf("parseTargetAndVaultHint failed to unescape op:// ref: target=%q vault=%q", target, vault)
+	}
+
+	// Verify cross-account PutWithHint never pollutes this snapshot's NewItemsDetected.
+	resCross, _, tokCross, _, _, err := client.AcquireWithQueryEx(
+		"k-cross-acct-get",
+		[]string{"item", "get", "Other Acct Secret", "--format", "json"},
+		"--account=other.1password.com", "", "", 5*time.Second,
+	)
+	if err != nil || resCross != AcquireMiss {
+		t.Fatalf("expected cross-account miss, got res=%v err=%v", resCross, err)
+	}
+	if err := client.PutWithHint("k-cross-acct-get", tokCross, 60*time.Second, []byte(`{"id":"other1","title":"Other Acct Secret"}`), "op item get", "Other Acct Secret (Personal)"); err != nil {
+		t.Fatalf("cross-account PutWithHint: %v", err)
+	}
+	statsAfterCross, err := client.Status()
+	if err != nil {
+		t.Fatalf("Status after cross-account put: %v", err)
+	}
+	if statsAfterCross.Snapshot == nil || statsAfterCross.Snapshot.NewItemsDetected != 0 {
+		t.Fatalf("cross-account put must not pollute NewItemsDetected, got %+v", statsAfterCross.Snapshot)
+	}
+
 	// Verify event timeline order (recent_events is newest-first):
 	// incremental sync (preauth) MUST appear BEFORE (newer than) the earlier item_not_found miss.
 	syncIdx, missIdx := -1, -1
@@ -583,7 +608,7 @@ func TestConcurrentIncrementalSyncDuringInflightMiss(t *testing.T) {
 		if ev.Outcome == "preauth" && ev.Command == "增量同步" && syncIdx == -1 {
 			syncIdx = i
 		}
-		if ev.Outcome == "miss" && ev.Command == "op item get" && missIdx == -1 {
+		if ev.Outcome == "miss" && ev.Command == "op item get" && strings.Contains(ev.TargetHint, "Example DB") && missIdx == -1 {
 			missIdx = i
 		}
 	}

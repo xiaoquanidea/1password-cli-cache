@@ -478,20 +478,36 @@ case "$*" in
     printf '%s\n' '{"id":"db1","title":"Example DB","version":1,"updated_at":"2026-12-18T16:03:13Z","vault":{"id":"v1","name":"Personal"},"category":"DATABASE","tags":["work/ops"],"fields":[{"id":"password","type":"CONCEALED","label":"password","value":"secret-db-1","reference":"op://Personal/Example DB/password"},{"id":"otp1","type":"OTP","label":"one-time password","value":"otpauth://totp/ExampleDB?secret=SEED123","totp":"654321"}]}'
     exit 0
     ;;
-  *"item create"*"--format"*"json"*"Bypass DB"*)
+  *"item create"*"Bypass DB"*)
     printf '%s\n' '{"id":"db-bypass","title":"Bypass DB","version":1,"vault":{"id":"v1","name":"Personal"},"category":"DATABASE","fields":[{"id":"password","type":"CONCEALED","label":"password","value":"secret-bypass"}]}'
     exit 0
     ;;
-  *"item create"*"--format"*"json"*"Other Acct DB"*)
+  *"item create"*"Paused DB"*)
+    printf '%s\n' '{"id":"db-paused","title":"Paused DB","version":1,"vault":{"id":"v1","name":"Personal"},"category":"DATABASE","fields":[{"id":"password","type":"CONCEALED","label":"password","value":"secret-paused"}]}'
+    exit 0
+    ;;
+  *"item create"*"Other Acct DB"*)
     printf '%s\n' '{"id":"db-other","title":"Other Acct DB","version":1,"vault":{"id":"v1","name":"Personal"},"category":"DATABASE","fields":[{"id":"password","type":"CONCEALED","label":"password","value":"secret-other"}]}'
+    exit 0
+    ;;
+  *"item create"*"Env Format DB"*)
+    printf '%s\n' '{"id":"db-envfmt","title":"Env Format DB","version":1,"vault":{"id":"v1","name":"Personal"},"category":"DATABASE","fields":[{"id":"password","type":"CONCEALED","label":"password","value":"secret-envfmt"}]}'
     exit 0
     ;;
   *"item create"*"Plain Text DB"*)
     printf 'ID: db-plain\nTitle: Plain Text DB\n'
     exit 0
     ;;
+  *"item edit"*"db1"*"--cache=false"*)
+    printf '%s\n' '{"id":"db1","title":"Example DB Renamed","version":3,"updated_at":"2026-12-18T16:06:00Z","vault":{"id":"v1","name":"Personal"},"category":"DATABASE","tags":["work/ops"],"fields":[{"id":"password","type":"CONCEALED","label":"password","value":"secret-db-bypass-edit"}]}'
+    exit 0
+    ;;
   *"item edit"*"db1"*"--format"*"json"*)
     printf '%s\n' '{"id":"db1","title":"Example DB Renamed","version":2,"updated_at":"2026-12-18T16:05:00Z","vault":{"id":"v1","name":"Personal"},"category":"DATABASE","tags":["work/ops"],"fields":[{"id":"password","type":"CONCEALED","label":"password","value":"secret-db-2","reference":"op://Personal/Example DB Renamed/password"}]}'
+    exit 0
+    ;;
+  *"item edit"*"db-envfmt"*)
+    printf '%s\n' '{"id":"db-envfmt","title":"Env Format DB","version":2,"vault":{"id":"v1","name":"Personal"},"category":"DATABASE","fields":[{"id":"password","type":"CONCEALED","label":"password","value":"secret-envfmt-bypass"}]}'
     exit 0
     ;;
   *)
@@ -616,24 +632,50 @@ esac
 	}
 	client.Abort("k-old-title", tokOld)
 
-	// 4. Safety guards: Excluded category, OP_NO_CACHE=1, paused config, cross-account MUST NOT write through.
-	code, _ = runOp(cfg, []string{"item", "create", "--category", "Credit Card", "--vault", "Personal", "--title", "Corp Card", "--format", "json"})
-	if code != 0 {
-		t.Fatalf("credit card create failed: %d", code)
+	// 3b. OP_FORMAT=json also enables write-through on item create.
+	code, envFmtOut := runOp(cfg, []string{"item", "create", "--category", "Database", "--vault", "Personal", "--title", "Env Format DB"}, "OP_FORMAT=json")
+	if code != 0 || !strings.Contains(envFmtOut, `"id":"db-envfmt"`) {
+		t.Fatalf("OP_FORMAT=json item create failed: code=%d out=%q", code, envFmtOut)
 	}
-	code, _ = runOp(cfg, []string{"item", "create", "--category", "Database", "--vault", "Personal", "--title", "Bypass DB", "--format", "json"}, "OP_NO_CACHE=1")
-	if code != 0 {
-		t.Fatalf("bypass create failed: %d", code)
+	callsBeforeEnvGet := readCount(t, counterPath)
+	code, getEnvFmt := runOp(cfg, []string{"item", "get", "Env Format DB", "--format", "json"})
+	if code != 0 || !strings.Contains(getEnvFmt, `"secret-envfmt"`) || readCount(t, counterPath) != callsBeforeEnvGet {
+		t.Fatalf("OP_FORMAT=json created item should hit snapshot with 0 extra calls: code=%d out=%q calls=%d/%d", code, getEnvFmt, readCount(t, counterPath), callsBeforeEnvGet)
+	}
+
+	// 4. Safety guards: Excluded category, OP_NO_CACHE=1, --cache=false, paused config, cross-account MUST NOT write through.
+	// Explicitly assert stdout contains each expected mock ID so stubs can never silently fall through to fallback!
+	code, ccOut := runOp(cfg, []string{"item", "create", "--category", "Credit Card", "--vault", "Personal", "--title", "Corp Card", "--format", "json"})
+	if code != 0 || !strings.Contains(ccOut, `"id":"cc1"`) {
+		t.Fatalf("credit card create unexpected: code=%d out=%q", code, ccOut)
+	}
+	code, bypassOut := runOp(cfg, []string{"item", "create", "--category", "Database", "--vault", "Personal", "--title", "Bypass DB", "--format", "json"}, "OP_NO_CACHE=1")
+	if code != 0 || !strings.Contains(bypassOut, `"id":"db-bypass"`) {
+		t.Fatalf("bypass create unexpected: code=%d out=%q", code, bypassOut)
+	}
+	code, cacheFalseOut := runOp(cfg, []string{"item", "create", "--category", "Database", "--vault", "Personal", "--title", "Bypass DB", "--cache=false", "--format", "json"})
+	if code != 0 || !strings.Contains(cacheFalseOut, `"id":"db-bypass"`) {
+		t.Fatalf("--cache=false create unexpected: code=%d out=%q", code, cacheFalseOut)
 	}
 	pausedCfg := cfg
 	pausedCfg.Enabled = false
-	code, _ = runOp(pausedCfg, []string{"item", "create", "--category", "Database", "--vault", "Personal", "--title", "Bypass DB", "--format", "json"})
-	if code != 0 {
-		t.Fatalf("paused create failed: %d", code)
+	code, pausedOut := runOp(pausedCfg, []string{"item", "create", "--category", "Database", "--vault", "Personal", "--title", "Paused DB", "--format", "json"})
+	if code != 0 || !strings.Contains(pausedOut, `"id":"db-paused"`) {
+		t.Fatalf("paused create unexpected: code=%d out=%q", code, pausedOut)
 	}
-	code, _ = runOp(cfg, []string{"item", "create", "--account", "other.1password.com", "--category", "Database", "--vault", "Personal", "--title", "Other Acct DB", "--format", "json"})
-	if code != 0 {
-		t.Fatalf("cross-account create failed: %d", code)
+	code, otherAcctOut := runOp(cfg, []string{"item", "create", "--account", "other.1password.com", "--category", "Database", "--vault", "Personal", "--title", "Other Acct DB", "--format", "json"})
+	if code != 0 || !strings.Contains(otherAcctOut, `"id":"db-other"`) {
+		t.Fatalf("cross-account create unexpected: code=%d out=%q", code, otherAcctOut)
+	}
+
+	// Bypassed `item edit` (--cache=false / OP_NO_CACHE=1) MUST evict old snapshot item WITHOUT writing through new secret!
+	code, editBypassOut := runOp(cfg, []string{"item", "edit", "db1", "--cache=false", "--format", "json"})
+	if code != 0 || !strings.Contains(editBypassOut, `"secret-db-bypass-edit"`) {
+		t.Fatalf("--cache=false edit unexpected: code=%d out=%q", code, editBypassOut)
+	}
+	code, editNoCacheOut := runOp(cfg, []string{"item", "edit", "db-envfmt", "--format", "json"}, "OP_NO_CACHE=1")
+	if code != 0 || !strings.Contains(editNoCacheOut, `"secret-envfmt-bypass"`) {
+		t.Fatalf("OP_NO_CACHE=1 edit unexpected: code=%d out=%q", code, editNoCacheOut)
 	}
 
 	st, err := client.Status()
@@ -641,8 +683,8 @@ esac
 		t.Fatalf("Status: %v", err)
 	}
 	for _, it := range st.Snapshot.Items {
-		if it.ID == "cc1" || it.ID == "db-bypass" || it.ID == "db-other" {
-			t.Fatalf("forbidden item %+v must NOT be written into snapshot", it)
+		if it.ID == "cc1" || it.ID == "db-bypass" || it.ID == "db-paused" || it.ID == "db-other" || it.ID == "db1" || it.ID == "db-envfmt" {
+			t.Fatalf("forbidden or bypass-edited item %+v must NOT be present in snapshot", it)
 		}
 	}
 
