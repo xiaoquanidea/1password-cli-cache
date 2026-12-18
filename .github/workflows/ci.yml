@@ -19,11 +19,154 @@ jobs:
   pr-hygiene:
     name: PR Hygiene & Traceability
     runs-on: ubuntu-latest
+    outputs:
+      needs_macos: ${{ steps.scope.outputs.needs_macos }}
+      fast_mode: ${{ steps.scope.outputs.fast_mode }}
     steps:
       - name: Checkout PR head
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Determine verification scope
+        id: scope
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          python3 - <<'PY'
+          import os, plistlib, re, subprocess
+
+          base_ref = os.environ["BASE_REF"]
+          merge_base = subprocess.check_output(
+              ["git", "merge-base", f"origin/{base_ref}", "HEAD"], text=True
+          ).strip()
+          raw_changed = subprocess.check_output(
+              ["git", "-c", "core.quotePath=false", "diff", "--name-only", "-z", merge_base, "HEAD"]
+          )
+          changed = [p.decode("utf-8", errors="surrogateescape") for p in raw_changed.split(b"\x00") if p]
+
+          docs_exact = {
+              "README.md",
+              "README.zh-CN.md",
+              "AGENTS.md",
+              "CLAUDE.md",
+              "LICENSE",
+              ".github/pull_request_template.md",
+          }
+          docs_prefixes = ("docs/", ".github/ISSUE_TEMPLATE/")
+
+          def git_head_mode(path):
+              out = subprocess.check_output(["git", "ls-tree", "HEAD", "--", path], text=True).strip()
+              if not out:
+                  return ""
+              return out.split()[0]
+
+          def strict_equal(a, b):
+              if type(a) is not type(b):
+                  return False
+              if isinstance(a, dict):
+                  if set(a.keys()) != set(b.keys()):
+                      return False
+                  return all(strict_equal(a[k], b[k]) for k in a)
+              if isinstance(a, list):
+                  return len(a) == len(b) and all(strict_equal(x, y) for x, y in zip(a, b))
+              return a == b
+
+          def is_version_bump_only(files):
+              if not files or not set(files).issubset({"internal/cache/protocol.go", "macos/Info.plist"}):
+                  return False
+              for f in files:
+                  if git_head_mode(f) != "100644":
+                      return False
+
+              sem_re = re.compile(r'^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$')
+              ver_decl_re = re.compile(r'^var DaemonVersion = "([0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?)"\r?\n?$')
+
+              if "internal/cache/protocol.go" in files:
+                  base_proto = subprocess.check_output(
+                      ["git", "show", f"{merge_base}:internal/cache/protocol.go"]
+                  ).decode("utf-8")
+                  with open("internal/cache/protocol.go", "r", encoding="utf-8", newline="") as f:
+                      head_proto = f.read()
+                  base_lines = base_proto.splitlines(keepends=True)
+                  head_lines = head_proto.splitlines(keepends=True)
+                  if len(base_lines) != len(head_lines):
+                      return False
+                  diff_idxs = [i for i, (bl, hl) in enumerate(zip(base_lines, head_lines)) if bl != hl]
+                  if len(diff_idxs) != 1:
+                      return False
+                  idx = diff_idxs[0]
+                  if not (ver_decl_re.match(base_lines[idx]) and ver_decl_re.match(head_lines[idx])):
+                      return False
+                  base_eol = "\r\n" if base_lines[idx].endswith("\r\n") else ("\n" if base_lines[idx].endswith("\n") else "")
+                  head_eol = "\r\n" if head_lines[idx].endswith("\r\n") else ("\n" if head_lines[idx].endswith("\n") else "")
+                  if base_eol != head_eol:
+                      return False
+                  # Ensure there is only a single DaemonVersion declaration in the entire file.
+                  if len(re.findall(r'(?m)^var\s+DaemonVersion\b', head_proto)) != 1:
+                      return False
+
+              if "macos/Info.plist" in files:
+                  try:
+                      base_plist = plistlib.loads(
+                          subprocess.check_output(["git", "show", f"{merge_base}:macos/Info.plist"]),
+                          fmt=plistlib.FMT_XML,
+                      )
+                      with open("macos/Info.plist", "rb") as f:
+                          head_plist = plistlib.loads(f.read(), fmt=plistlib.FMT_XML)
+                  except Exception:
+                      return False
+                  if not isinstance(base_plist, dict) or not isinstance(head_plist, dict):
+                      return False
+                  allowed = {"CFBundleShortVersionString", "CFBundleVersion"}
+                  if set(base_plist.keys()) != set(head_plist.keys()):
+                      return False
+                  for k in base_plist:
+                      if k not in allowed and not strict_equal(base_plist[k], head_plist[k]):
+                          return False
+
+              # Cross-check DaemonVersion matches Info.plist CFBundleShortVersionString and valid XML/types.
+              try:
+                  with open("internal/cache/protocol.go", "r", encoding="utf-8") as f:
+                      proto_src = f.read()
+                  matches = re.findall(r'(?m)^var DaemonVersion = "([^"]+)"$', proto_src)
+                  if len(matches) != 1 or not sem_re.match(matches[0]):
+                      return False
+                  daemon_ver = matches[0]
+                  with open("macos/Info.plist", "rb") as f:
+                      head_plist = plistlib.loads(f.read(), fmt=plistlib.FMT_XML)
+                  short_ver = head_plist.get("CFBundleShortVersionString")
+                  bundle_ver = head_plist.get("CFBundleVersion")
+                  if not isinstance(short_ver, str) or not isinstance(bundle_ver, str):
+                      return False
+                  if short_ver != daemon_ver or not re.fullmatch(r'[0-9]+', bundle_ver):
+                      return False
+              except Exception:
+                  return False
+
+              return True
+
+          needs_macos = True
+          fast_mode = "full"
+
+          if changed == ["Casks/1password-cli-cache.rb"] and git_head_mode("Casks/1password-cli-cache.rb") == "100644":
+              needs_macos = False
+              fast_mode = "cask"
+          elif changed and all(
+              (f in docs_exact or f.startswith(docs_prefixes)) and git_head_mode(f) in ("", "100644")
+              for f in changed
+          ):
+              needs_macos = False
+              fast_mode = "docs"
+          elif is_version_bump_only(changed):
+              needs_macos = False
+              fast_mode = "version"
+
+          print(f"Scope classification: needs_macos={str(needs_macos).lower()} fast_mode={fast_mode} files={changed}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"needs_macos={'true' if needs_macos else 'false'}\n")
+              out.write(f"fast_mode={fast_mode}\n")
+          PY
 
       - name: Validate PR traceability and linked Issue
         env:
@@ -89,43 +232,61 @@ jobs:
 
   test-and-contract:
     name: Test & Contract Verification
-    runs-on: macos-latest
+    needs: pr-hygiene
+    runs-on: ${{ needs.pr-hygiene.outputs.needs_macos == 'false' && 'ubuntu-latest' || 'macos-latest' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Detect Cask-only PR
-        id: scope
-        env:
-          BASE_REF: ${{ github.base_ref }}
+      - name: Guard fast-path mode
+        if: needs.pr-hygiene.outputs.needs_macos == 'false' && needs.pr-hygiene.outputs.fast_mode != 'cask' && needs.pr-hygiene.outputs.fast_mode != 'version' && needs.pr-hygiene.outputs.fast_mode != 'docs'
         run: |
-          CHANGED_FILES=$(git diff --name-only "origin/${BASE_REF}...HEAD")
-          if [ "$CHANGED_FILES" = "Casks/1password-cli-cache.rb" ]; then
-            echo "cask_only=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "cask_only=false" >> "$GITHUB_OUTPUT"
-          fi
+          echo "ERROR: Invalid fast_mode '${{ needs.pr-hygiene.outputs.fast_mode }}' when needs_macos=false." >&2
+          exit 1
 
-      - name: Validate Cask syntax (Cask-only fast path)
-        if: steps.scope.outputs.cask_only == 'true'
+      - name: Validate Cask syntax (fast path)
+        if: needs.pr-hygiene.outputs.needs_macos == 'false' && needs.pr-hygiene.outputs.fast_mode == 'cask'
         run: ruby -c Casks/1password-cli-cache.rb
 
+      - name: Validate version bump consistency (fast path)
+        if: needs.pr-hygiene.outputs.needs_macos == 'false' && needs.pr-hygiene.outputs.fast_mode == 'version'
+        run: |
+          python3 - <<'PY'
+          import plistlib, re
+          with open("internal/cache/protocol.go", "r", encoding="utf-8") as f:
+              matches = re.findall(r'(?m)^var DaemonVersion = "([^"]+)"$', f.read())
+          assert len(matches) == 1, f"expected single DaemonVersion declaration, got {len(matches)}"
+          ver = matches[0]
+          assert re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?', ver), f"invalid DaemonVersion={ver}"
+          with open("macos/Info.plist", "rb") as f:
+              pl = plistlib.loads(f.read(), fmt=plistlib.FMT_XML)
+          short_ver = pl.get("CFBundleShortVersionString")
+          bundle_ver = pl.get("CFBundleVersion")
+          assert isinstance(short_ver, str) and short_ver == ver, f"mismatch: Info.plist={short_ver!r} vs DaemonVersion={ver!r}"
+          assert isinstance(bundle_ver, str) and re.fullmatch(r'[0-9]+', bundle_ver), f"invalid CFBundleVersion={bundle_ver!r}"
+          print(f"Version bump verified: {ver} (build {bundle_ver}); full macOS test suite runs in release.yml.")
+          PY
+
+      - name: Confirm docs-only change (fast path)
+        if: needs.pr-hygiene.outputs.needs_macos == 'false' && needs.pr-hygiene.outputs.fast_mode == 'docs'
+        run: echo "Docs-only PR verified; skipping macOS build/test queue."
+
       - name: Setup Go
-        if: steps.scope.outputs.cask_only != 'true'
+        if: needs.pr-hygiene.outputs.needs_macos != 'false'
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
 
       - name: Run Go race tests
-        if: steps.scope.outputs.cask_only != 'true'
+        if: needs.pr-hygiene.outputs.needs_macos != 'false'
         run: go test -race -count=1 ./...
 
       - name: Run isolated E2E and Swift contract verification
-        if: steps.scope.outputs.cask_only != 'true'
+        if: needs.pr-hygiene.outputs.needs_macos != 'false'
         run: make verify-e2e
 
       - name: Run workflow hook regression tests
-        if: steps.scope.outputs.cask_only != 'true'
+        if: needs.pr-hygiene.outputs.needs_macos != 'false'
         run: bash scripts/test_workflow_hooks.sh
