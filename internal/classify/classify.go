@@ -45,7 +45,7 @@ type Decision struct {
 	MutateKind   string // "item_create", "item_edit", "item_delete", "item_move", or "full"
 	MutateTarget string // non-sensitive item ID or title for single-item mutations
 	MutateVault  string // optional --vault value for single-item mutations
-	BypassCache  bool   // true when cache was explicitly bypassed on a read command (OP_NO_CACHE=1 / --cache=false)
+	BypassCache  bool   // true when cache was explicitly bypassed (OP_NO_CACHE=1 / --cache=false / OP_DEBUG=1), including on mutations to suppress write-through
 	BypassTarget string // non-sensitive item ID/title extracted from bypassed read/item get
 	BypassVault  string // optional vault extracted from bypassed read/item get
 }
@@ -289,7 +289,7 @@ func Analyze(args []string, env []string) Decision {
 		return Decision{Action: ActionPassthrough, Summary: "op " + cmd}
 	}
 	if mutatingTopLevel[cmd] {
-		return Decision{Action: ActionMutate, CmdKey: cmd, Summary: "op " + cmd, MutateKind: "full"}
+		return Decision{Action: ActionMutate, CmdKey: cmd, Summary: "op " + cmd, MutateKind: "full", BypassCache: bypassCache}
 	}
 
 	var cmdKey string
@@ -351,6 +351,7 @@ func Analyze(args []string, env []string) Decision {
 				MutateKind:   kind,
 				MutateTarget: target,
 				MutateVault:  vault,
+				BypassCache:  bypassCache,
 			}
 		}
 		if !knownReadOnlySubcommands[sub] {
@@ -365,7 +366,7 @@ func Analyze(args []string, env []string) Decision {
 			if cmd == "plugin" {
 				return Decision{Action: ActionPassthrough, CmdKey: pair, Summary: "op " + pair}
 			}
-			return Decision{Action: ActionMutate, CmdKey: pair, Summary: "op " + pair, MutateKind: "full"}
+			return Decision{Action: ActionMutate, CmdKey: pair, Summary: "op " + pair, MutateKind: "full", BypassCache: bypassCache}
 		}
 		cmdKey = pair
 		restStart = subIdx + 1

@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -35,6 +36,7 @@ type snapshotItem struct {
 }
 
 type encryptedSnapshot struct {
+	seq              uint64
 	scope            string
 	scopeLabel       string
 	categories       []string
@@ -102,13 +104,16 @@ func remainingDuration(now, expiresAtWall, expiresAtMono time.Time) time.Duratio
 }
 
 type inflightCall struct {
-	token      string
-	done       chan struct{}
-	expiresAt  time.Time
-	gen        uint64
-	peerPID    int
-	caller     string
-	missReason string
+	token        string
+	done         chan struct{}
+	expiresAt    time.Time
+	startedAt    time.Time
+	gen          uint64
+	snapshotSeq  uint64
+	accountScope string
+	peerPID      int
+	caller       string
+	missReason   string
 }
 
 type hourStat struct {
@@ -130,6 +135,7 @@ type Daemon struct {
 	snapshotAEAD    cipher.AEAD
 	stopping        bool
 	generation      uint64
+	snapshotSeq     uint64
 	nextEntryID     uint64
 	nextEventID     uint64
 	totalBytes      int64
@@ -152,6 +158,7 @@ type Daemon struct {
 	todayMisses     uint64
 	hourly          map[string]*hourStat // key: "2006-01-02T15"
 	events          []ActivityEvent
+	eventTimes      []time.Time
 
 	lockFile  *os.File
 	listener  net.Listener
@@ -311,7 +318,10 @@ func (d *Daemon) appendEventLocked(now time.Time, caller, cmd, hint, outcome str
 	d.appendEventWithReasonLocked(now, caller, cmd, hint, outcome, sizeBytes, "")
 }
 
-func (d *Daemon) appendEventWithReasonLocked(now time.Time, caller, cmd, hint, outcome string, sizeBytes int, missReason string) {
+func (d *Daemon) appendEventWithReasonLocked(evTime time.Time, caller, cmd, hint, outcome string, sizeBytes int, missReason string) {
+	if evTime.IsZero() {
+		evTime = time.Now()
+	}
 	d.nextEventID++
 	if caller == "" {
 		caller = "op"
@@ -321,7 +331,7 @@ func (d *Daemon) appendEventWithReasonLocked(now time.Time, caller, cmd, hint, o
 	}
 	ev := ActivityEvent{
 		ID:         fmt.Sprintf("ev-%d", d.nextEventID),
-		Timestamp:  now.Format(time.RFC3339),
+		Timestamp:  evTime.Format(time.RFC3339),
 		Caller:     caller,
 		Command:    cmd,
 		TargetHint: hint,
@@ -329,11 +339,28 @@ func (d *Daemon) appendEventWithReasonLocked(now time.Time, caller, cmd, hint, o
 		SizeBytes:  sizeBytes,
 		MissReason: missReason,
 	}
-	if len(d.events) >= MaxEvents {
-		copy(d.events, d.events[1:])
-		d.events[len(d.events)-1] = ev
-	} else {
-		d.events = append(d.events, ev)
+
+	// Maintain chronological order stably so delayed miss completions (recorded with
+	// Acquire startedAt) never invert ahead of concurrent incremental sync events.
+	pos := len(d.events)
+	for pos > 0 && evTime.Before(d.eventTimes[pos-1]) {
+		pos--
+	}
+	d.events = append(d.events, ActivityEvent{})
+	d.eventTimes = append(d.eventTimes, time.Time{})
+	if pos < len(d.events)-1 {
+		copy(d.events[pos+1:], d.events[pos:])
+		copy(d.eventTimes[pos+1:], d.eventTimes[pos:])
+	}
+	d.events[pos] = ev
+	d.eventTimes[pos] = evTime
+
+	if len(d.events) > MaxEvents {
+		trim := len(d.events) - MaxEvents
+		copy(d.events, d.events[trim:])
+		d.events = d.events[:MaxEvents]
+		copy(d.eventTimes, d.eventTimes[trim:])
+		d.eventTimes = d.eventTimes[:MaxEvents]
 	}
 }
 
@@ -705,14 +732,21 @@ func (d *Daemon) handleAcquire(key string, args []string, accountScope, defaultF
 		}
 
 		tok := randomToken()
+		snapSeq := uint64(0)
+		if d.snapshot != nil {
+			snapSeq = d.snapshot.seq
+		}
 		d.inflight[key] = &inflightCall{
-			token:      tok,
-			done:       make(chan struct{}),
-			expiresAt:  now.Add(waitTimeout),
-			gen:        d.generation,
-			peerPID:    callerPID,
-			caller:     caller,
-			missReason: snapMissReason,
+			token:        tok,
+			done:         make(chan struct{}),
+			expiresAt:    now.Add(waitTimeout),
+			startedAt:    now,
+			gen:          d.generation,
+			snapshotSeq:  snapSeq,
+			accountScope: accountScope,
+			peerPID:      callerPID,
+			caller:       caller,
+			missReason:   snapMissReason,
 		}
 		d.recordMetricLocked(now, false)
 		d.mu.Unlock()
@@ -755,6 +789,25 @@ func (d *Daemon) handlePut(req Request) Response {
 	}
 	ttl := time.Duration(ttlSecs) * time.Second
 
+	now := time.Now()
+	d.expireSnapshotLocked(now)
+	evTime := in.startedAt
+	if evTime.IsZero() {
+		evTime = now
+	}
+
+	// If a newer snapshot was installed while this missing-item request waited on real op
+	// and that snapshot (in the matching account scope) already contains the item, skip storing
+	// a duplicate on-demand entry and avoid falsely flagging new_items_detected.
+	isMissingReason := in.missReason == "item_not_found" || in.missReason == "item_not_in_snapshot"
+	if isMissingReason && d.snapshot != nil && d.snapshot.index != nil &&
+		d.snapshot.seq != in.snapshotSeq &&
+		d.snapshot.index.AccountScopeMatches(in.accountScope) &&
+		d.snapshotCoversPutLocked(req.Summary, req.TargetHint, req.Data) {
+		d.appendEventWithReasonLocked(evTime, in.caller, req.Summary, req.TargetHint, "miss", len(req.Data), in.missReason)
+		return Response{Status: "ok"}
+	}
+
 	if len(req.Data) <= d.cfg.MaxEntryBytes {
 		sealed, err := d.encryptLocked(req.Data)
 		if err != nil {
@@ -766,7 +819,6 @@ func (d *Daemon) handlePut(req Request) Response {
 		}
 		d.evictToFitLocked(int64(len(req.Data)))
 
-		now := time.Now()
 		d.nextEntryID++
 		d.entries[req.Key] = &cacheEntry{
 			id:            fmt.Sprintf("e-%d", d.nextEntryID),
@@ -780,22 +832,100 @@ func (d *Daemon) handlePut(req Request) Response {
 			targetHint:    req.TargetHint,
 		}
 		d.totalBytes += int64(len(req.Data))
-		d.recordSnapshotNewItemLocked(now, req.Summary, req.TargetHint, req.Key)
-		d.appendEventWithReasonLocked(now, in.caller, req.Summary, req.TargetHint, "miss", len(req.Data), in.missReason)
+		d.recordSnapshotNewItemLocked(now, req.Summary, req.TargetHint, req.Key, in.missReason, in.accountScope, req.Data)
+		d.appendEventWithReasonLocked(evTime, in.caller, req.Summary, req.TargetHint, "miss", len(req.Data), in.missReason)
 	} else {
-		d.recordSnapshotNewItemLocked(time.Now(), req.Summary, req.TargetHint, req.Key)
-		d.appendEventWithReasonLocked(time.Now(), in.caller, req.Summary, req.TargetHint, "miss", len(req.Data), in.missReason)
+		d.recordSnapshotNewItemLocked(now, req.Summary, req.TargetHint, req.Key, in.missReason, in.accountScope, req.Data)
+		d.appendEventWithReasonLocked(evTime, in.caller, req.Summary, req.TargetHint, "miss", len(req.Data), in.missReason)
 	}
 
 	return Response{Status: "ok"}
 }
 
-func (d *Daemon) recordSnapshotNewItemLocked(now time.Time, summary, targetHint, key string) {
-	if d.snapshot == nil || isExpired(now, d.snapshot.expiresAt, d.snapshot.expiresAtMono) {
+func (d *Daemon) snapshotCoversPutLocked(summary, targetHint string, data []byte) bool {
+	if d.snapshot == nil || d.snapshot.index == nil {
+		return false
+	}
+	s := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(summary)), "op ")
+	if !strings.HasPrefix(s, "item get") && !strings.HasPrefix(s, "read") {
+		return false
+	}
+
+	// Prefer exact item ID extracted from JSON stdout when available.
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		var meta struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(trimmed, &meta); err == nil && meta.ID != "" {
+			if _, ok := d.snapshot.cipherItems[meta.ID]; ok {
+				return true
+			}
+		}
+	}
+
+	target, vault := parseTargetAndVaultHint(targetHint)
+	if target == "" {
+		return false
+	}
+	for _, it := range d.snapshot.index.Items {
+		if _, hasCipher := d.snapshot.cipherItems[it.ID]; !hasCipher {
+			continue
+		}
+		if snapshotItemMatchesTarget(it, target, vault) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseTargetAndVaultHint(hint string) (target, vault string) {
+	h := strings.TrimSpace(hint)
+	if h == "" {
+		return "", ""
+	}
+	if strings.HasPrefix(h, "op://") {
+		body := strings.TrimPrefix(h, "op://")
+		if q := strings.IndexByte(body, '?'); q >= 0 {
+			body = body[:q]
+		}
+		parts := strings.Split(body, "/")
+		if len(parts) >= 2 {
+			v, err := url.PathUnescape(parts[0])
+			if err != nil {
+				v = parts[0]
+			}
+			it, err := url.PathUnescape(parts[1])
+			if err != nil {
+				it = parts[1]
+			}
+			return strings.TrimSpace(it), strings.TrimSpace(v)
+		}
+		return "", ""
+	}
+	if strings.HasSuffix(h, ")") {
+		if idx := strings.LastIndex(h, " ("); idx > 0 {
+			return strings.TrimSpace(h[:idx]), strings.TrimSpace(h[idx+2 : len(h)-1])
+		}
+	}
+	return h, ""
+}
+
+func (d *Daemon) recordSnapshotNewItemLocked(now time.Time, summary, targetHint, key, missReason, accountScope string, data []byte) {
+	if d.snapshot == nil || d.snapshot.index == nil || isExpired(now, d.snapshot.expiresAt, d.snapshot.expiresAtMono) {
+		return
+	}
+	if missReason != "item_not_found" && missReason != "item_not_in_snapshot" {
+		return
+	}
+	if !d.snapshot.index.AccountScopeMatches(accountScope) {
 		return
 	}
 	s := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(summary)), "op ")
 	if !strings.HasPrefix(s, "item get") && !strings.HasPrefix(s, "read") {
+		return
+	}
+	if d.snapshotCoversPutLocked(summary, targetHint, data) {
 		return
 	}
 	hint := strings.TrimSpace(targetHint)
@@ -864,7 +994,11 @@ func (d *Daemon) handleAbort(req Request) Response {
 		if cmd == "" {
 			cmd = "op"
 		}
-		d.appendEventWithReasonLocked(time.Now(), in.caller, cmd, req.TargetHint, "miss", 0, in.missReason)
+		evTime := in.startedAt
+		if evTime.IsZero() {
+			evTime = time.Now()
+		}
+		d.appendEventWithReasonLocked(evTime, in.caller, cmd, req.TargetHint, "miss", 0, in.missReason)
 	}
 	d.mu.Unlock()
 	return Response{Status: "ok"}
@@ -1347,7 +1481,9 @@ func (d *Daemon) handlePutSnapshot(payload *vaultindex.SnapshotPayload, caller s
 	// (e.g. an older CLI or direct unit test passing Incomplete=true with no FailedCount/IncompleteVaults).
 	legacyListIncomplete := payload.Incomplete && len(payload.IncompleteVaults) == 0 && payload.FailedCount == 0 && !budgetTruncated && len(payload.ItemSummaries) == len(keptMeta)
 
+	d.snapshotSeq++
 	d.snapshot = &encryptedSnapshot{
+		seq:         d.snapshotSeq,
 		scope:       payload.Scope,
 		scopeLabel:  payload.ScopeLabel,
 		categories:  payload.Categories,
@@ -1594,10 +1730,128 @@ func onDemandEntryMatchesTarget(e *cacheEntry, target, vault string) bool {
 	return false
 }
 
+func (d *Daemon) upsertSnapshotItemLocked(now time.Time, meta vaultindex.ItemMeta, plain []byte, accountScope string) (string, bool) {
+	if d.stopping || !d.cfg.Enabled || d.snapshot == nil || d.snapshot.index == nil || meta.ID == "" || len(plain) == 0 {
+		return "", false
+	}
+	if isExpired(now, d.snapshot.expiresAt, d.snapshot.expiresAtMono) {
+		return "", false
+	}
+	if !d.snapshot.index.AccountScopeMatches(accountScope) {
+		return "", false
+	}
+	if meta.VaultName == "" && meta.VaultID != "" {
+		for _, v := range d.snapshot.index.Vaults {
+			if v.ID == meta.VaultID && v.Name != "" {
+				meta.VaultName = v.Name
+				break
+			}
+		}
+	}
+	if !itemMatchesSnapshotScope(d.snapshot, meta) {
+		return "", false
+	}
+	trimmedSummary := bytes.TrimSpace(meta.SummaryJSON)
+	if len(trimmedSummary) == 0 || trimmedSummary[0] != '{' {
+		return "", false
+	}
+	meta.SummaryJSON = append([]byte(nil), trimmedSummary...)
+
+	var oldSize int64
+	oldItem, hadOld := d.snapshot.cipherItems[meta.ID]
+	if hadOld {
+		oldSize = int64(oldItem.plainSize)
+	}
+	delta := int64(len(plain)) - oldSize
+	if delta > 0 {
+		if d.snapshot.totalBytes+delta > d.cfg.MaxTotalBytes {
+			return "", false
+		}
+		for d.totalBytes+d.snapshot.totalBytes+delta > d.cfg.MaxTotalBytes && len(d.entries) > 0 {
+			if !d.evictOldestLocked() {
+				break
+			}
+		}
+		if d.totalBytes+d.snapshot.totalBytes+delta > d.cfg.MaxTotalBytes {
+			return "", false
+		}
+	}
+
+	sealed, err := d.encryptSnapshotLocked(plain)
+	if err != nil {
+		return "", false
+	}
+
+	if hadOld {
+		zeroBytes(oldItem.ciphertext)
+	}
+	d.snapshot.cipherItems[meta.ID] = snapshotItem{ciphertext: sealed, plainSize: len(plain)}
+	d.snapshotSeq++
+	d.snapshot.seq = d.snapshotSeq
+	d.snapshot.totalBytes += delta
+	if d.snapshot.totalBytes < 0 {
+		d.snapshot.totalBytes = 0
+	}
+
+	// Sync SSH public key index for created/edited SSH Key items.
+	for blobKey, pub := range d.snapshot.sshPubKeys {
+		if pub.ItemID == meta.ID {
+			delete(d.snapshot.sshPubKeys, blobKey)
+		}
+	}
+	if pubEntry, hasPub := sshagent.ExtractPublicKeyFromOpJSON(plain); hasPub {
+		pubEntry.ItemID = meta.ID
+		d.snapshot.sshPubKeys[string(pubEntry.Blob)] = pubEntry
+	}
+
+	// Upsert metadata in index.Items and (when populated) index.ListItems.
+	upsertMetaSlice := func(slice []vaultindex.ItemMeta, item vaultindex.ItemMeta) []vaultindex.ItemMeta {
+		for i := range slice {
+			if slice[i].ID == item.ID {
+				slice[i] = item
+				return slice
+			}
+		}
+		return append(slice, item)
+	}
+	d.snapshot.index.Items = upsertMetaSlice(d.snapshot.index.Items, meta)
+	if len(d.snapshot.index.ListItems) > 0 {
+		d.snapshot.index.ListItems = upsertMetaSlice(d.snapshot.index.ListItems, meta)
+	}
+
+	label := meta.Title
+	if label == "" {
+		label = meta.ID
+	} else if meta.VaultName != "" {
+		label = fmt.Sprintf("%s (%s)", meta.Title, meta.VaultName)
+	}
+
+	// Clear any pending newItemHints referring to this now-synced item.
+	if len(d.snapshot.newItemHints) > 0 {
+		for h := range d.snapshot.newItemHints {
+			if h == meta.ID || strings.EqualFold(h, meta.Title) || strings.EqualFold(h, label) {
+				delete(d.snapshot.newItemHints, h)
+				continue
+			}
+			t, v := parseTargetAndVaultHint(h)
+			if t != "" && snapshotItemMatchesTarget(meta, t, v) {
+				delete(d.snapshot.newItemHints, h)
+			}
+		}
+	}
+
+	d.mergeCatalogFromSnapshotLocked(nil, []vaultindex.ItemMeta{meta})
+	return label, true
+}
+
 // handleInvalidateMutation performs surgical cache invalidation for single-item mutations
 // (`item_create`, `item_edit`, `item_delete`, `item_move`) and forced bypass reads (`bypass_read`),
 // preserving unrelated pre-authorized items and SSH keys while preventing stale secrets and log spam.
+// For `item_create` and `item_edit` that supply a sanitized full JSON item, it atomically writes
+// the item through into the active matching snapshot so immediate reads hit RAM with 0 extra Touch ID.
 func (d *Daemon) handleInvalidateMutation(req Request, caller string) int {
+	defer zeroBytes(req.UpsertData)
+
 	kind := strings.ToLower(strings.TrimSpace(req.MutateKind))
 	target := strings.TrimSpace(req.MutateTarget)
 	vault := strings.TrimSpace(req.MutateVault)
@@ -1623,11 +1877,18 @@ func (d *Daemon) handleInvalidateMutation(req Request, caller string) int {
 
 	if kind == "item_create" || kind == "list_only" {
 		// Never wipe existing passwords or SSH keys when creating an item or mutating uncached documents;
-		// only invalidate list caches and mark the vault's list metadata stale.
+		// invalidate list caches and, when sanitized JSON was captured, write through into the active snapshot.
 		for k, e := range d.entries {
 			if isListSummary(e.summary) {
 				d.deleteEntryLocked(k, e)
 				affected++
+			}
+		}
+		if kind == "item_create" && req.UpsertItem != nil && len(req.UpsertData) > 0 {
+			if lbl, ok := d.upsertSnapshotItemLocked(now, *req.UpsertItem, req.UpsertData, req.AccountScope); ok {
+				affected++
+				d.appendEventLocked(now, caller, "新增条目同步 (op item create)", lbl+"（已写入快照）", "delete", 0)
+				return affected
 			}
 		}
 		markedSnap := false
@@ -1661,10 +1922,21 @@ func (d *Daemon) handleInvalidateMutation(req Request, caller string) int {
 	var matchedIDs []string
 	var matchedTitles []string
 	exactIDMatch := false
+	hasMatchedID := func(id string) bool {
+		for _, mid := range matchedIDs {
+			if mid == id {
+				return true
+			}
+		}
+		return false
+	}
 	if d.snapshot != nil && d.snapshot.index != nil {
 		for _, it := range d.snapshot.index.Items {
-			if snapshotItemMatchesTarget(it, target, vault) {
-				matchedIDs = append(matchedIDs, it.ID)
+			matchByUpsertID := kind == "item_edit" && req.UpsertItem != nil && req.UpsertItem.ID != "" && it.ID == req.UpsertItem.ID
+			if snapshotItemMatchesTarget(it, target, vault) || matchByUpsertID {
+				if !hasMatchedID(it.ID) {
+					matchedIDs = append(matchedIDs, it.ID)
+				}
 				if it.Title != "" {
 					matchedTitles = append(matchedTitles, it.Title)
 				}
@@ -1673,29 +1945,20 @@ func (d *Daemon) handleInvalidateMutation(req Request, caller string) int {
 				}
 			}
 		}
-		// Forced bypass reads (`OP_NO_CACHE=1 op item get/read`) only evict cached secret bodies so
-		// the next read fetches a fresh value, without dropping list metadata or poisoning MissingScopes.
-		removeFromList := kind != "bypass_read"
-		markListStale := kind != "bypass_read"
-		if kind == "item_delete" && len(matchedIDs) == 1 && exactIDMatch {
-			// Exact single-ID deletion removes the item cleanly from ListItems without needing list fallback.
-			markListStale = false
-		}
-		for _, id := range matchedIDs {
-			if lbl, ok := d.evictSnapshotItemOptsLocked(id, removeFromList, markListStale); ok {
-				affected++
-				evictedLabels = append(evictedLabels, lbl)
-			}
-		}
-		// If edit/move/delete targeted an item not currently in snapshot, still mark the vault's list stale.
-		if len(matchedIDs) == 0 && kind != "bypass_read" && d.snapshot != nil {
-			d.appendMissingScopeLocked(vaultindex.IncompleteScope{VaultName: vault})
-		}
 	}
 
 	// Evict matching on-demand entries (plus list entries for mutations, not bypass_read).
+	// Do this before upsert so freed on-demand bytes are available under MaxTotalBytes and stale values never linger.
 	evictTargets := append([]string{target}, matchedIDs...)
 	evictTargets = append(evictTargets, matchedTitles...)
+	if kind == "item_edit" && req.UpsertItem != nil {
+		if req.UpsertItem.ID != "" {
+			evictTargets = append(evictTargets, req.UpsertItem.ID)
+		}
+		if req.UpsertItem.Title != "" {
+			evictTargets = append(evictTargets, req.UpsertItem.Title)
+		}
+	}
 	for k, e := range d.entries {
 		if kind != "bypass_read" && isListSummary(e.summary) {
 			d.deleteEntryLocked(k, e)
@@ -1715,6 +1978,42 @@ func (d *Daemon) handleInvalidateMutation(req Request, caller string) int {
 				}
 				break
 			}
+		}
+	}
+
+	// For `item_edit` with sanitized JSON output, attempt atomic in-place snapshot write-through.
+	if kind == "item_edit" && req.UpsertItem != nil && len(req.UpsertData) > 0 && d.snapshot != nil {
+		if lbl, ok := d.upsertSnapshotItemLocked(now, *req.UpsertItem, req.UpsertData, req.AccountScope); ok {
+			// If ambiguous target matched any other snapshot IDs besides the edited item, evict them defensively.
+			for _, id := range matchedIDs {
+				if id != req.UpsertItem.ID {
+					_, _ = d.evictSnapshotItemOptsLocked(id, true, true)
+				}
+			}
+			affected++
+			d.appendEventLocked(now, caller, "编辑条目同步 (op item edit)", lbl+"（已更新快照）", "delete", 0)
+			return affected
+		}
+	}
+
+	if d.snapshot != nil && d.snapshot.index != nil {
+		// Forced bypass reads (`OP_NO_CACHE=1 op item get/read`) only evict cached secret bodies so
+		// the next read fetches a fresh value, without dropping list metadata or poisoning MissingScopes.
+		removeFromList := kind != "bypass_read"
+		markListStale := kind != "bypass_read"
+		if kind == "item_delete" && len(matchedIDs) == 1 && exactIDMatch {
+			// Exact single-ID deletion removes the item cleanly from ListItems without needing list fallback.
+			markListStale = false
+		}
+		for _, id := range matchedIDs {
+			if lbl, ok := d.evictSnapshotItemOptsLocked(id, removeFromList, markListStale); ok {
+				affected++
+				evictedLabels = append(evictedLabels, lbl)
+			}
+		}
+		// If edit/move/delete targeted an item not currently in snapshot, still mark the vault's list stale.
+		if len(matchedIDs) == 0 && kind != "bypass_read" && d.snapshot != nil {
+			d.appendMissingScopeLocked(vaultindex.IncompleteScope{VaultName: vault})
 		}
 	}
 

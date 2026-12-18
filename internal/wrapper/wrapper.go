@@ -72,19 +72,58 @@ func Run(opts Options) int {
 	// Guard against accidental snapshot wipes when a command fails (non-zero exit code),
 	// while still invalidating on signout or batch item delete where partial changes may occur.
 	if decision.Action == classify.ActionMutate {
-		code := runSubprocess(opts, opts.Stdout)
+		captureJSON := cfg.Enabled &&
+			!decision.BypassCache &&
+			opts.Client != nil &&
+			(decision.MutateKind == "item_create" || decision.MutateKind == "item_edit") &&
+			canCaptureMutationJSON(opts.Args, opts.Env)
+
+		var code int
+		var captured []byte
+		var capExceeded bool
+		if captureJSON {
+			limit := cfg.MaxEntryBytes
+			if limit <= 0 {
+				limit = cache.MaxEntryBytes
+			}
+			capBuf := &cappedBuffer{limit: limit}
+			multiOut := io.MultiWriter(opts.Stdout, capBuf)
+			code = runSubprocess(opts, multiOut)
+			captured = capBuf.buf.Bytes()
+			capExceeded = capBuf.exceeded
+			defer zeroSlice(captured)
+		} else {
+			code = runSubprocess(opts, opts.Stdout)
+		}
+
 		shouldInvalidate := code == 0 ||
 			decision.CmdKey == "signout" ||
 			(decision.CmdKey == "item delete" && decision.MutateKind == "full")
 		if shouldInvalidate && opts.Client != nil {
-			_, _ = opts.Client.InvalidateMutation(
+			var upsertItem *vaultindex.ItemMeta
+			var upsertData []byte
+			if captureJSON && code == 0 && !capExceeded {
+				if meta, sanitized, ok := vaultindex.ParseSingleItem(captured); ok {
+					upsertItem = &meta
+					upsertData = sanitized
+					defer zeroSlice(upsertData)
+				}
+			}
+			acctScope := ""
+			if upsertItem != nil {
+				acctScope = vaultindex.AccountScopeKey(opts.Args, opts.Env)
+			}
+			_, _ = opts.Client.InvalidateMutationWithUpsert(
 				decision.MutateKind,
 				decision.MutateTarget,
 				decision.MutateVault,
 				"写操作自动失效 ("+decision.Summary+")",
+				acctScope,
+				upsertItem,
+				upsertData,
 			)
 			if opts.Debug {
-				fmt.Fprintf(opts.Stderr, "[1password-cli-cache] invalidated cache after mutating command (kind=%s target=%q)\n", decision.MutateKind, decision.MutateTarget)
+				fmt.Fprintf(opts.Stderr, "[1password-cli-cache] invalidated cache after mutating command (kind=%s target=%q write_through=%v)\n", decision.MutateKind, decision.MutateTarget, upsertItem != nil)
 			}
 		} else if !shouldInvalidate && opts.Debug {
 			fmt.Fprintf(opts.Stderr, "[1password-cli-cache] skipped invalidation for failed mutating command (exit=%d cmd=%q)\n", code, decision.Summary)
@@ -559,4 +598,62 @@ func envValue(env []string, key string) string {
 		}
 	}
 	return ""
+}
+
+// canCaptureMutationJSON reports whether an `item create` / `item edit` invocation requests
+// standard UTF-8 non-ISO JSON output safe for write-through into the active snapshot.
+// Non-JSON invocations return false so stdout stays directly attached (preserving TTY behavior).
+func canCaptureMutationJSON(args []string, env []string) bool {
+	if isTruthyEnv(env, "OP_ISO_TIMESTAMPS") {
+		return false
+	}
+	envEnc := strings.ToLower(strings.TrimSpace(envValue(env, "OP_ENCODING")))
+	if envEnc != "" && envEnc != "utf-8" && envEnc != "utf8" {
+		return false
+	}
+	format := strings.ToLower(strings.TrimSpace(envValue(env, "OP_FORMAT")))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		if arg == "--config" || strings.HasPrefix(arg, "--config=") {
+			return false
+		}
+		if arg == "--iso-timestamps" {
+			return false
+		}
+		if strings.HasPrefix(arg, "--iso-timestamps=") {
+			v := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(arg, "--iso-timestamps=")))
+			if v != "false" && v != "0" {
+				return false
+			}
+			continue
+		}
+		if arg == "--encoding" && i+1 < len(args) {
+			i++
+			enc := strings.ToLower(strings.TrimSpace(args[i]))
+			if enc != "" && enc != "utf-8" && enc != "utf8" {
+				return false
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "--encoding=") {
+			enc := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(arg, "--encoding=")))
+			if enc != "" && enc != "utf-8" && enc != "utf8" {
+				return false
+			}
+			continue
+		}
+		if arg == "--format" && i+1 < len(args) {
+			i++
+			format = strings.ToLower(strings.TrimSpace(args[i]))
+			continue
+		}
+		if strings.HasPrefix(arg, "--format=") {
+			format = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(arg, "--format=")))
+			continue
+		}
+	}
+	return format == "json"
 }

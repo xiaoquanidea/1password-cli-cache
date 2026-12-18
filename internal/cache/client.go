@@ -407,12 +407,19 @@ func (c *Client) ClearWithSource(reason, source string) (int, error) {
 }
 
 func (c *Client) InvalidateMutation(kind, target, vault, reason string) (int, error) {
+	return c.InvalidateMutationWithUpsert(kind, target, vault, reason, "", nil, nil)
+}
+
+func (c *Client) InvalidateMutationWithUpsert(kind, target, vault, reason, accountScope string, item *vaultindex.ItemMeta, fullJSON []byte) (int, error) {
 	resp, err := c.do(Request{
 		Op:           "invalidate_mutation",
 		MutateKind:   kind,
 		MutateTarget: target,
 		MutateVault:  vault,
 		Reason:       reason,
+		AccountScope: accountScope,
+		UpsertItem:   item,
+		UpsertData:   fullJSON,
 	}, 2*time.Second)
 	if err != nil {
 		return 0, err
