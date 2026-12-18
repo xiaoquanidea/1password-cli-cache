@@ -5,6 +5,7 @@ package cache
 import (
 	"errors"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +15,8 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"github.com/xiaoquanidea/1password-cli-cache/internal/sshagent"
 )
 
 type cachedCaller struct {
@@ -21,9 +24,20 @@ type cachedCaller struct {
 	expiresAt time.Time
 }
 
+type cachedSSHCaller struct {
+	ctx       sshagent.CallerContext
+	expiresAt time.Time
+}
+
+type procSnapshot struct {
+	comm string
+	args []string
+}
+
 var (
-	callerCacheMu sync.Mutex
-	callerCache   = make(map[int]cachedCaller)
+	callerCacheMu    sync.Mutex
+	callerCache      = make(map[int]cachedCaller)
+	sshCallerCache   = make(map[int]cachedSSHCaller)
 )
 
 const (
@@ -137,6 +151,209 @@ func resolveCallerName(pid int) string {
 	return name
 }
 
+// resolveSSHCallerContext walks up the ancestor chain of an SSH Agent peer PID to produce
+// a strictly non-sensitive CallerContext describing who initiated the request, what kind of
+// SSH/Git operation it is, and (when available) the sanitized destination host/alias.
+func resolveSSHCallerContext(pid int) sshagent.CallerContext {
+	fallback := sshagent.CallerContext{Caller: "ssh", Command: "ssh-agent sign"}
+	if pid <= 0 {
+		return fallback
+	}
+	now := time.Now()
+	callerCacheMu.Lock()
+	if cc, ok := sshCallerCache[pid]; ok && now.Before(cc.expiresAt) {
+		callerCacheMu.Unlock()
+		return cc.ctx
+	}
+	callerCacheMu.Unlock()
+
+	chain := readProcessChain(pid, 12, func(lower string) bool {
+		return isInterpreterName(lower) || isSSHToolName(lower) || isGitProcessName(lower)
+	})
+	ctx := inspectSSHProcessChain(chain)
+	if ctx.Caller == "" {
+		ctx.Caller = "ssh"
+	}
+	if ctx.Command == "" {
+		ctx.Command = "ssh-agent sign"
+	}
+
+	callerCacheMu.Lock()
+	if len(sshCallerCache) > 256 {
+		for k, v := range sshCallerCache {
+			if !now.Before(v.expiresAt) {
+				delete(sshCallerCache, k)
+			}
+		}
+	}
+	sshCallerCache[pid] = cachedSSHCaller{ctx: ctx, expiresAt: now.Add(2 * time.Second)}
+	callerCacheMu.Unlock()
+	return ctx
+}
+
+func readProcessChain(pid int, maxDepth int, needArgs func(lowerComm string) bool) []procSnapshot {
+	cur := pid
+	chain := make([]procSnapshot, 0, maxDepth)
+	for depth := 0; depth < maxDepth && cur > 1; depth++ {
+		// NOTE: On macOS, `comm=` is ONLY untruncated when it is the LAST column of `ps`.
+		out, err := exec.Command("/bin/ps", "-ww", "-o", "ppid=,comm=", "-p", strconv.Itoa(cur)).Output()
+		if err != nil {
+			break
+		}
+		line := strings.TrimSpace(string(out))
+		if line == "" {
+			break
+		}
+		spIdx := strings.IndexAny(line, " \t")
+		if spIdx < 0 {
+			break
+		}
+		ppid, _ := strconv.Atoi(strings.TrimSpace(line[:spIdx]))
+		fullComm := strings.TrimSpace(line[spIdx+1:])
+		comm := filepath.Base(strings.TrimPrefix(fullComm, "-"))
+		if comm != "" {
+			snap := procSnapshot{comm: comm}
+			lower := strings.ToLower(comm)
+			if needArgs != nil && needArgs(lower) {
+				if argsOut, aerr := exec.Command("/bin/ps", "-ww", "-o", "args=", "-p", strconv.Itoa(cur)).Output(); aerr == nil {
+					snap.args = strings.Fields(strings.TrimSpace(string(argsOut)))
+				}
+			}
+			chain = append(chain, snap)
+			if isKnownAgentOrApp(lower) {
+				break
+			}
+		}
+		if ppid <= 1 || ppid == cur {
+			break
+		}
+		cur = ppid
+	}
+	return chain
+}
+
+func inspectSSHProcessChain(chain []procSnapshot) sshagent.CallerContext {
+	var (
+		fallback    string
+		sshTool     string
+		sshHost     string
+		isGit       bool
+		gitSubcmd   string
+		interpreter string
+		scriptTag   string
+		parentApp   string
+	)
+
+	for _, p := range chain {
+		comm := strings.TrimSpace(p.comm)
+		if comm == "" || comm == "op" || comm == "1password-cli-cache" {
+			continue
+		}
+		if fallback == "" {
+			fallback = friendlyAppName(comm)
+		}
+		lower := strings.ToLower(comm)
+
+		switch {
+		case isShellName(lower):
+			// Keep walking to find launching tool/agent/terminal.
+		case isSSHToolName(lower):
+			normTool := normalizeSSHTool(lower)
+			// Prefer higher-level transfer tools (scp/sftp/rsync) over their child `ssh` transport.
+			if sshTool == "" || (sshTool == "ssh" && (normTool == "scp" || normTool == "sftp" || normTool == "rsync")) {
+				sshTool = normTool
+			}
+			if sshHost == "" && len(p.args) > 0 {
+				switch normTool {
+				case "ssh", "tssh", "autossh":
+					sshHost = extractSafeSSHHost(p.args)
+				case "scp", "sftp", "rsync":
+					sshHost = extractSafeRemoteHostFromTransfer(normTool, p.args)
+				}
+			}
+		case isGitProcessName(lower):
+			isGit = true
+			if lower == "git" && gitSubcmd == "" && len(p.args) > 0 {
+				gitSubcmd = extractSafeGitSubcommand(p.args)
+			}
+		case isInterpreterName(lower):
+			if interpreter == "" {
+				interpreter = friendlyAppName(comm)
+			}
+			if scriptTag == "" && len(p.args) > 0 {
+				scriptTag = extractSafeScriptLabel(p.args)
+			}
+		case isKnownAgentOrApp(lower):
+			parentApp = friendlyAppName(comm)
+			goto done
+		default:
+			// Unknown intermediate launcher (e.g. make, cargo, brew, gh): record as parentApp
+			// only if we already identified an ssh/git/script tool below it, otherwise keep walking
+			// if it looks like a wrapper or stop as the top-level caller.
+			if parentApp == "" {
+				parentApp = friendlyAppName(comm)
+				goto done
+			}
+		}
+	}
+
+done:
+	cmd := "ssh-agent sign"
+	if isGit {
+		switch {
+		case sshTool == "ssh-keygen" || isGitSignSubcommand(gitSubcmd):
+			cmd = "git sign"
+		case isGitNetworkSubcommand(gitSubcmd):
+			cmd = "git " + gitSubcmd
+		default:
+			cmd = "git ssh"
+		}
+	} else {
+		switch sshTool {
+		case "scp", "sftp", "rsync":
+			cmd = sshTool
+		case "ssh", "tssh", "autossh":
+			cmd = "ssh"
+		default:
+			cmd = "ssh-agent sign"
+		}
+	}
+
+	actionTool := ""
+	switch {
+	case scriptTag != "":
+		actionTool = scriptTag
+	case isGit:
+		actionTool = "Git"
+	case sshTool != "":
+		actionTool = sshTool
+	case interpreter != "":
+		actionTool = interpreter
+	default:
+		actionTool = fallback
+	}
+
+	caller := ""
+	switch {
+	case parentApp != "" && actionTool != "" && !strings.EqualFold(parentApp, actionTool):
+		caller = parentApp + " · " + actionTool
+	case parentApp != "":
+		caller = parentApp
+	case scriptTag != "" && interpreter != "":
+		caller = interpreter + " (" + scriptTag + ")"
+	case actionTool != "":
+		caller = actionTool
+	default:
+		caller = "ssh"
+	}
+
+	return sshagent.CallerContext{
+		Caller:  caller,
+		Command: cmd,
+		Target:  sshHost,
+	}
+}
+
 func resolveCallerNameUncached(pid int) string {
 	cur := pid
 	var fallback string
@@ -247,14 +464,27 @@ func isKnownAgentOrApp(lower string) bool {
 		strings.Contains(lower, "antigravity"),
 		lower == "agy",
 		strings.Contains(lower, "grok"),
+		lower == "orca" || strings.HasPrefix(lower, "orca-") || strings.HasPrefix(lower, "orca "),
 		strings.Contains(lower, "cursor"),
+		strings.Contains(lower, "windsurf"),
+		lower == "code" || strings.HasPrefix(lower, "code ") || strings.Contains(lower, "visual studio code"),
+		lower == "zed",
 		strings.Contains(lower, "1passwordclicache"),
-		strings.Contains(lower, "rex"),
+		lower == "rex" || strings.HasPrefix(lower, "rex-") || strings.HasPrefix(lower, "rex "),
 		lower == "terminal",
 		strings.Contains(lower, "iterm"),
 		lower == "warp",
 		lower == "ghostty",
-		lower == "alacritty":
+		lower == "alacritty",
+		strings.Contains(lower, "orbstack"),
+		strings.Contains(lower, "goland"),
+		strings.Contains(lower, "intellij"),
+		strings.Contains(lower, "pycharm"),
+		strings.Contains(lower, "webstorm"),
+		lower == "fork",
+		lower == "tower",
+		strings.Contains(lower, "sourcetree"),
+		strings.Contains(lower, "github desktop"):
 		return true
 	}
 	return false
@@ -273,11 +503,251 @@ func friendlyAppName(comm string) string {
 		return "Codex"
 	case strings.Contains(lower, "grok"):
 		return "Grok"
+	case lower == "orca" || strings.HasPrefix(lower, "orca-") || strings.HasPrefix(lower, "orca "):
+		return "Orca"
+	case strings.Contains(lower, "cursor"):
+		return "Cursor"
+	case strings.Contains(lower, "windsurf"):
+		return "Windsurf"
+	case lower == "code" || strings.HasPrefix(lower, "code ") || strings.Contains(lower, "visual studio code"):
+		return "VS Code"
+	case lower == "zed":
+		return "Zed"
+	case strings.Contains(lower, "iterm"):
+		return "iTerm2"
+	case lower == "terminal":
+		return "Terminal"
+	case lower == "ghostty":
+		return "Ghostty"
+	case lower == "warp":
+		return "Warp"
+	case lower == "alacritty":
+		return "Alacritty"
+	case lower == "rex" || strings.HasPrefix(lower, "rex-") || strings.HasPrefix(lower, "rex "):
+		return "Rex"
+	case strings.Contains(lower, "orbstack"):
+		return "OrbStack"
 	case strings.HasPrefix(lower, "python"):
 		return "Python"
 	default:
 		return comm
 	}
+}
+
+func isSSHToolName(lower string) bool {
+	switch lower {
+	case "ssh", "tssh", "ssh-keygen", "scp", "sftp", "rsync", "autossh":
+		return true
+	}
+	return false
+}
+
+func normalizeSSHTool(lower string) string {
+	switch lower {
+	case "tssh", "ssh-keygen", "scp", "sftp", "rsync", "autossh":
+		return lower
+	default:
+		return "ssh"
+	}
+}
+
+func isGitProcessName(lower string) bool {
+	return lower == "git" || strings.HasPrefix(lower, "git-")
+}
+
+func isGitNetworkSubcommand(sub string) bool {
+	switch sub {
+	case "push", "pull", "fetch", "clone", "ls-remote", "submodule":
+		return true
+	}
+	return false
+}
+
+func isGitSignSubcommand(sub string) bool {
+	switch sub {
+	case "commit", "tag", "merge", "rebase", "cherry-pick", "revert":
+		return true
+	}
+	return false
+}
+
+// extractSafeGitSubcommand extracts ONLY a whitelisted git subcommand from ps args,
+// never reading repository URLs, credentials, branches, or commit messages.
+func extractSafeGitSubcommand(args []string) string {
+	if len(args) <= 1 {
+		return ""
+	}
+	for i := 1; i < len(args); i++ {
+		tok := args[i]
+		if tok == "--" {
+			return ""
+		}
+		if strings.HasPrefix(tok, "-") {
+			switch tok {
+			case "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--exec-path", "--config-env", "--list-cmds":
+				i++
+			}
+			continue
+		}
+		sub := strings.ToLower(strings.TrimSpace(tok))
+		if isGitNetworkSubcommand(sub) || isGitSignSubcommand(sub) {
+			return sub
+		}
+		return ""
+	}
+	return ""
+}
+
+// extractSafeSSHHost extracts ONLY the sanitized destination host/alias from an ssh/tssh
+// command line (e.g. "github.com", "pve"), stripping usernames, URL credentials/paths,
+// all option values (-i, -o, -J, -L, etc.), and NEVER reading remote command arguments.
+func extractSafeSSHHost(args []string) string {
+	if len(args) <= 1 {
+		return ""
+	}
+	// OpenSSH flags that take a separate value argument.
+	const sshValFlags = "BbcDEeFIiJLlmOopQRSWw"
+	afterDD := false
+	for i := 1; i < len(args); i++ {
+		tok := args[i]
+		if !afterDD && tok == "--" {
+			afterDD = true
+			continue
+		}
+		if !afterDD && strings.HasPrefix(tok, "-") && len(tok) > 1 {
+			if strings.HasPrefix(tok, "--") {
+				// Long flags (e.g. tssh --udp / --dragfile): skip conservatively.
+				continue
+			}
+			for j := 1; j < len(tok); j++ {
+				if strings.IndexByte(sshValFlags, tok[j]) >= 0 {
+					if j == len(tok)-1 {
+						i++ // value is in the next argument
+					}
+					break
+				}
+			}
+			continue
+		}
+		// First positional argument is the destination; NEVER inspect any subsequent remote command args.
+		return sanitizeSSHHost(tok)
+	}
+	return ""
+}
+
+// extractSafeRemoteHostFromTransfer extracts ONLY the sanitized remote host/alias from
+// scp/sftp/rsync arguments (e.g. "user@nas:/backup" -> "nas"), never retaining paths or filenames.
+func extractSafeRemoteHostFromTransfer(tool string, args []string) string {
+	if len(args) <= 1 {
+		return ""
+	}
+	var valFlags string
+	switch tool {
+	case "scp":
+		valFlags = "cDFiJlLoPS"
+	case "sftp":
+		valFlags = "bBbcDFiJloPRS"
+	case "rsync":
+		valFlags = "eTf"
+	}
+	afterDD := false
+	for i := 1; i < len(args); i++ {
+		tok := args[i]
+		if !afterDD && tok == "--" {
+			afterDD = true
+			continue
+		}
+		if !afterDD && strings.HasPrefix(tok, "-") && len(tok) > 1 {
+			if strings.HasPrefix(tok, "--") {
+				if !strings.Contains(tok, "=") && (tok == "--rsh" || tok == "--exclude" || tok == "--include" || tok == "--filter" || tok == "--chmod" || tok == "--chown" || tok == "--bwlimit" || tok == "--password-file") {
+					i++
+				}
+				continue
+			}
+			for j := 1; j < len(tok); j++ {
+				if strings.IndexByte(valFlags, tok[j]) >= 0 {
+					if j == len(tok)-1 {
+						i++
+					}
+					break
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(tok), "ssh://") || strings.HasPrefix(strings.ToLower(tok), "scp://") || strings.HasPrefix(strings.ToLower(tok), "sftp://") {
+			if h := sanitizeSSHHost(tok); h != "" {
+				return h
+			}
+			continue
+		}
+		// Match remote spec `[user@]host:path` or `[user@][ipv6]:path` (skip local paths starting with `/` or `.`).
+		if !strings.HasPrefix(tok, "/") && !strings.HasPrefix(tok, ".") {
+			if bracketEnd := strings.Index(tok, "]:"); bracketEnd > 0 {
+				prefix := tok[:bracketEnd+1]
+				if !strings.Contains(prefix, "/") {
+					if h := sanitizeSSHHost(prefix); h != "" {
+						return h
+					}
+				}
+			} else if colon := strings.IndexByte(tok, ':'); colon > 0 {
+				prefix := tok[:colon]
+				if !strings.Contains(prefix, "/") {
+					if h := sanitizeSSHHost(prefix); h != "" {
+						return h
+					}
+				}
+			} else if tool == "sftp" {
+				if h := sanitizeSSHHost(tok); h != "" {
+					return h
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func sanitizeSSHHost(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	// Strip ssh:// / scp:// / sftp:// URL wrapper safely, dropping userinfo, port, path, and query.
+	if strings.Contains(s, "://") {
+		u, err := url.Parse(s)
+		if err != nil || u.Hostname() == "" {
+			return ""
+		}
+		s = u.Hostname()
+	} else {
+		// Strip leading user@ if present.
+		if at := strings.LastIndexByte(s, '@'); at >= 0 {
+			s = s[at+1:]
+		}
+		// Strip [ipv6]:port or host:port when bracketed.
+		if strings.HasPrefix(s, "[") {
+			if end := strings.IndexByte(s, ']'); end > 1 {
+				s = s[1:end]
+			} else {
+				return ""
+			}
+		}
+	}
+	s = strings.TrimSpace(s)
+	if s == "" || strings.HasPrefix(s, "-") {
+		return ""
+	}
+	// Strictly allow hostname / alias / IP characters only.
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') ||
+			c == '.' || c == '-' || c == '_' || c == ':'
+		if !ok {
+			return ""
+		}
+	}
+	return truncateRunes(s, 40)
 }
 
 // extractSafeScriptLabel extracts ONLY a script filename (e.g. "drive.py") or python -m module tail

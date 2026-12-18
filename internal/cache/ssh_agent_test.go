@@ -600,4 +600,30 @@ func TestAuthCacheRegressionFullLifecycle(t *testing.T) {
 	if upstreamHits.Load() != 3 {
 		t.Fatalf("expected upstreamHits still 3 after resuming cache, got %d", upstreamHits.Load())
 	}
+
+	// Contextual signing & passthrough preserve caller, specific git/ssh command, and sanitized host target.
+	gitCtx := sshagent.CallerContext{Caller: "AGY · Git", Command: "git push", Target: "github.com"}
+	sig, title, hit, err := d.SignCachedWithContext(keyBlob, []byte("payload-git"), 0, gitCtx)
+	if err != nil || !hit || len(sig) == 0 || title != "MacBook SSH" {
+		t.Fatalf("SignCachedWithContext failed: hit=%v title=%q err=%v", hit, title, err)
+	}
+	stCtxHit, err := client.Status()
+	if err != nil || len(stCtxHit.RecentEvents) == 0 {
+		t.Fatalf("Status after contextual hit: err=%v", err)
+	}
+	topHit := stCtxHit.RecentEvents[0]
+	if topHit.Caller != "AGY · Git" || topHit.Command != "git push" || topHit.TargetHint != "MacBook SSH · github.com" || topHit.Outcome != "hit" {
+		t.Fatalf("unexpected contextual hit event: %+v", topHit)
+	}
+
+	sshCtx := sshagent.CallerContext{Caller: "Terminal · ssh", Command: "ssh", Target: "pve"}
+	d.RecordPassthroughWithContext(sshCtx, "ssh-ed25519")
+	stCtxMiss, err := client.Status()
+	if err != nil || len(stCtxMiss.RecentEvents) == 0 {
+		t.Fatalf("Status after contextual miss: err=%v", err)
+	}
+	topMiss := stCtxMiss.RecentEvents[0]
+	if topMiss.Caller != "Terminal · ssh" || topMiss.Command != "ssh" || topMiss.TargetHint != "ssh-ed25519 · pve" || topMiss.Outcome != "miss" {
+		t.Fatalf("unexpected contextual miss event: %+v", topMiss)
+	}
 }
