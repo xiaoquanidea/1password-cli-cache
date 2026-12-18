@@ -3,6 +3,8 @@
 package cache
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"net"
 	"net/url"
@@ -30,8 +32,9 @@ type cachedSSHCaller struct {
 }
 
 type procSnapshot struct {
-	comm string
-	args []string
+	comm      string
+	args      []string
+	exactArgv bool
 }
 
 var (
@@ -44,6 +47,8 @@ const (
 	solLocal       = 0
 	localPeerCred  = 0x001
 	localPeerPID   = 0x002
+	ctlKern        = 1
+	kernProcArgs2  = 49
 )
 
 // xucred matches macOS <sys/ucred.h> struct xucred.
@@ -191,6 +196,94 @@ func resolveSSHCallerContext(pid int) sshagent.CallerContext {
 	return ctx
 }
 
+// readProcessArgvSysctl reads the exact NUL-delimited argv slice of pid via macOS
+// sysctl(CTL_KERN, KERN_PROCARGS2, pid), avoiding whitespace splitting ambiguity and
+// fork/exec overhead. It stops strictly after argc arguments and never reads envp.
+func readProcessArgvSysctl(pid int) ([]string, bool) {
+	if pid <= 0 {
+		return nil, false
+	}
+	mib := [3]int32{ctlKern, kernProcArgs2, int32(pid)}
+	var n uintptr
+	_, _, errno := syscall.Syscall6(
+		syscall.SYS___SYSCTL,
+		uintptr(unsafe.Pointer(&mib[0])),
+		3,
+		0,
+		uintptr(unsafe.Pointer(&n)),
+		0,
+		0,
+	)
+	if errno != 0 || n < 4 || n > 1024*1024 {
+		return nil, false
+	}
+	buf := make([]byte, n)
+	_, _, errno = syscall.Syscall6(
+		syscall.SYS___SYSCTL,
+		uintptr(unsafe.Pointer(&mib[0])),
+		3,
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(unsafe.Pointer(&n)),
+		0,
+		0,
+	)
+	if errno != 0 || n < 4 {
+		return nil, false
+	}
+	buf = buf[:n]
+
+	argc := int(int32(binary.LittleEndian.Uint32(buf[:4])))
+	if argc <= 0 || argc > 4096 {
+		return nil, false
+	}
+	// Skip exec_path C-string and trailing NUL padding before argv[0].
+	rest := buf[4:]
+	nul := bytes.IndexByte(rest, 0)
+	if nul < 0 {
+		return nil, false
+	}
+	rest = rest[nul:]
+	for len(rest) > 0 && rest[0] == 0 {
+		rest = rest[1:]
+	}
+
+	args := make([]string, 0, argc)
+	for len(args) < argc && len(rest) > 0 {
+		end := bytes.IndexByte(rest, 0)
+		if end < 0 {
+			break
+		}
+		args = append(args, string(rest[:end]))
+		rest = rest[end+1:]
+	}
+	if len(args) == 0 {
+		return nil, false
+	}
+	return args, true
+}
+
+func splitFallbackPSArgs(argsLine, fullComm, baseComm string) []string {
+	trimmed := strings.TrimSpace(argsLine)
+	if trimmed == "" {
+		return nil
+	}
+	// Strip argv[0] prefix cleanly when fullComm itself contains spaces (e.g. "/Applications/My App/...").
+	if fullComm != "" && strings.HasPrefix(trimmed, fullComm) {
+		rest := trimmed[len(fullComm):]
+		if rest == "" {
+			return []string{baseComm}
+		}
+		if rest[0] == ' ' || rest[0] == '\t' {
+			fields := strings.Fields(rest)
+			out := make([]string, 0, 1+len(fields))
+			out = append(out, baseComm)
+			out = append(out, fields...)
+			return out
+		}
+	}
+	return strings.Fields(trimmed)
+}
+
 func readProcessChain(pid int, maxDepth int, needArgs func(lowerComm string) bool) []procSnapshot {
 	cur := pid
 	chain := make([]procSnapshot, 0, maxDepth)
@@ -215,8 +308,12 @@ func readProcessChain(pid int, maxDepth int, needArgs func(lowerComm string) boo
 			snap := procSnapshot{comm: comm}
 			lower := strings.ToLower(comm)
 			if needArgs != nil && needArgs(lower) {
-				if argsOut, aerr := exec.Command("/bin/ps", "-ww", "-o", "args=", "-p", strconv.Itoa(cur)).Output(); aerr == nil {
-					snap.args = strings.Fields(strings.TrimSpace(string(argsOut)))
+				if exactArgs, ok := readProcessArgvSysctl(cur); ok {
+					snap.args = exactArgs
+					snap.exactArgv = true
+				} else if argsOut, aerr := exec.Command("/bin/ps", "-ww", "-o", "args=", "-p", strconv.Itoa(cur)).Output(); aerr == nil {
+					snap.args = splitFallbackPSArgs(string(argsOut), fullComm, comm)
+					snap.exactArgv = false
 				}
 			}
 			chain = append(chain, snap)
@@ -234,14 +331,15 @@ func readProcessChain(pid int, maxDepth int, needArgs func(lowerComm string) boo
 
 func inspectSSHProcessChain(chain []procSnapshot) sshagent.CallerContext {
 	var (
-		fallback    string
-		sshTool     string
-		sshHost     string
-		isGit       bool
-		gitSubcmd   string
-		interpreter string
-		scriptTag   string
-		parentApp   string
+		fallback      string
+		sshTool       string
+		sshHost       string
+		isGit         bool
+		gitSubcmd     string
+		interpreter   string
+		scriptTag     string
+		parentApp     string
+		unknownParent string
 	)
 
 	for _, p := range chain {
@@ -266,9 +364,9 @@ func inspectSSHProcessChain(chain []procSnapshot) sshagent.CallerContext {
 			if sshHost == "" && len(p.args) > 0 {
 				switch normTool {
 				case "ssh", "tssh", "autossh":
-					sshHost = extractSafeSSHHost(p.args)
+					sshHost = extractSafeSSHHost(p.args, p.exactArgv)
 				case "scp", "sftp", "rsync":
-					sshHost = extractSafeRemoteHostFromTransfer(normTool, p.args)
+					sshHost = extractSafeRemoteHostFromTransfer(normTool, p.args, p.exactArgv)
 				}
 			}
 		case isGitProcessName(lower):
@@ -287,17 +385,18 @@ func inspectSSHProcessChain(chain []procSnapshot) sshagent.CallerContext {
 			parentApp = friendlyAppName(comm)
 			goto done
 		default:
-			// Unknown intermediate launcher (e.g. make, cargo, brew, gh): record as parentApp
-			// only if we already identified an ssh/git/script tool below it, otherwise keep walking
-			// if it looks like a wrapper or stop as the top-level caller.
-			if parentApp == "" {
-				parentApp = friendlyAppName(comm)
-				goto done
+			// Remember the first unknown intermediate launcher (e.g. make, gh, cargo, tmux)
+			// as a fallback only, and keep walking to discover the real top-level Agent/App.
+			if unknownParent == "" {
+				unknownParent = friendlyAppName(comm)
 			}
 		}
 	}
 
 done:
+	if parentApp == "" && unknownParent != "" {
+		parentApp = unknownParent
+	}
 	cmd := "ssh-agent sign"
 	if isGit {
 		switch {
@@ -527,6 +626,22 @@ func friendlyAppName(comm string) string {
 		return "Rex"
 	case strings.Contains(lower, "orbstack"):
 		return "OrbStack"
+	case strings.Contains(lower, "goland"):
+		return "GoLand"
+	case strings.Contains(lower, "intellij"):
+		return "IntelliJ IDEA"
+	case strings.Contains(lower, "pycharm"):
+		return "PyCharm"
+	case strings.Contains(lower, "webstorm"):
+		return "WebStorm"
+	case lower == "fork":
+		return "Fork"
+	case lower == "tower":
+		return "Tower"
+	case strings.Contains(lower, "sourcetree"):
+		return "SourceTree"
+	case strings.Contains(lower, "github desktop"):
+		return "GitHub Desktop"
 	case strings.HasPrefix(lower, "python"):
 		return "Python"
 	default:
@@ -600,13 +715,19 @@ func extractSafeGitSubcommand(args []string) string {
 
 // extractSafeSSHHost extracts ONLY the sanitized destination host/alias from an ssh/tssh
 // command line (e.g. "github.com", "pve"), stripping usernames, URL credentials/paths,
-// all option values (-i, -o, -J, -L, etc.), and NEVER reading remote command arguments.
-func extractSafeSSHHost(args []string) string {
+// all option values (-i, -o, -J, -L, -P, etc.), and NEVER reading remote command arguments.
+// When exactArgv is false (fallback ps whitespace-split args), ambiguous option values that
+// may contain spaces (e.g. `-o "User alice"` or spaced `-i` paths) cause a conservative ""
+// return so option values or usernames can never be mistaken for a destination host.
+func extractSafeSSHHost(args []string, exactArgv bool) string {
 	if len(args) <= 1 {
 		return ""
 	}
-	// OpenSSH flags that take a separate value argument.
-	const sshValFlags = "BbcDEeFIiJLlmOopQRSWw"
+	// OpenSSH flags (including 9.2+ -P tag) that take a separate value argument.
+	const sshValFlags = "BbcDEeFIiJLlmOoPpQRSWw"
+	// Flags whose values frequently contain spaces (paths, ProxyCommand, key-value options)
+	// and therefore cannot be safely parsed when argv was reconstructed via whitespace splitting.
+	const psAmbiguousSSHFlags = "EFiISWJ"
 	afterDD := false
 	for i := 1; i < len(args); i++ {
 		tok := args[i]
@@ -616,12 +737,36 @@ func extractSafeSSHHost(args []string) string {
 		}
 		if !afterDD && strings.HasPrefix(tok, "-") && len(tok) > 1 {
 			if strings.HasPrefix(tok, "--") {
-				// Long flags (e.g. tssh --udp / --dragfile): skip conservatively.
+				// Long flags (e.g. tssh --proxy <val>): only skip safely when value is inline (`--k=v`).
+				// Without `=`, we cannot tell if the next arg is a flag value or destination host.
+				if !strings.Contains(tok, "=") {
+					return ""
+				}
 				continue
 			}
 			for j := 1; j < len(tok); j++ {
-				if strings.IndexByte(sshValFlags, tok[j]) >= 0 {
-					if j == len(tok)-1 {
+				ch := tok[j]
+				if strings.IndexByte(sshValFlags, ch) >= 0 {
+					hasAttached := j < len(tok)-1
+					if !exactArgv && strings.IndexByte(psAmbiguousSSHFlags, ch) >= 0 {
+						return ""
+					}
+					if ch == 'o' {
+						var optVal string
+						if hasAttached {
+							optVal = tok[j+1:]
+						} else if i+1 < len(args) {
+							optVal = args[i+1]
+						} else {
+							return ""
+						}
+						// In whitespace-split ps fallback, `-o "User alice"` splits into `-o User alice`
+						// (no `=` in optVal). Refuse to guess so `alice` is never leaked as a host.
+						if !exactArgv && !strings.Contains(optVal, "=") {
+							return ""
+						}
+					}
+					if !hasAttached {
 						i++ // value is in the next argument
 					}
 					break
@@ -637,18 +782,42 @@ func extractSafeSSHHost(args []string) string {
 
 // extractSafeRemoteHostFromTransfer extracts ONLY the sanitized remote host/alias from
 // scp/sftp/rsync arguments (e.g. "user@nas:/backup" -> "nas"), never retaining paths or filenames.
-func extractSafeRemoteHostFromTransfer(tool string, args []string) string {
+func extractSafeRemoteHostFromTransfer(tool string, args []string, exactArgv bool) string {
 	if len(args) <= 1 {
 		return ""
 	}
 	var valFlags string
+	var psAmbiguousFlags string
 	switch tool {
 	case "scp":
-		valFlags = "cDFiJlLoPS"
+		valFlags = "cDFiJlLoPSX"
+		psAmbiguousFlags = "FiJS"
 	case "sftp":
-		valFlags = "bBbcDFiJloPRS"
+		valFlags = "BbcDFiJloPRSX"
+		psAmbiguousFlags = "bFiJS"
 	case "rsync":
 		valFlags = "eTf"
+		psAmbiguousFlags = "efT"
+	}
+	knownLongValueFlags := map[string]bool{
+		"--rsh":           true,
+		"--exclude":       true,
+		"--include":       true,
+		"--filter":        true,
+		"--chmod":         true,
+		"--chown":         true,
+		"--bwlimit":       true,
+		"--password-file": true,
+	}
+	knownLongBoolFlags := map[string]bool{
+		"--archive":  true,
+		"--verbose":  true,
+		"--compress": true,
+		"--progress": true,
+		"--delete":   true,
+		"--dry-run":  true,
+		"--partial":  true,
+		"--human-readable": true,
 	}
 	afterDD := false
 	for i := 1; i < len(args); i++ {
@@ -659,14 +828,46 @@ func extractSafeRemoteHostFromTransfer(tool string, args []string) string {
 		}
 		if !afterDD && strings.HasPrefix(tok, "-") && len(tok) > 1 {
 			if strings.HasPrefix(tok, "--") {
-				if !strings.Contains(tok, "=") && (tok == "--rsh" || tok == "--exclude" || tok == "--include" || tok == "--filter" || tok == "--chmod" || tok == "--chown" || tok == "--bwlimit" || tok == "--password-file") {
-					i++
+				if strings.Contains(tok, "=") {
+					if !exactArgv && (strings.HasPrefix(tok, "--rsh=") || strings.HasPrefix(tok, "--filter=")) {
+						return ""
+					}
+					continue
 				}
-				continue
+				if knownLongBoolFlags[tok] {
+					continue
+				}
+				if knownLongValueFlags[tok] {
+					if !exactArgv && (tok == "--rsh" || tok == "--filter") {
+						return ""
+					}
+					i++
+					continue
+				}
+				// Unknown long flag without `=` (e.g. `--usermap admin:1000`): fail closed.
+				return ""
 			}
 			for j := 1; j < len(tok); j++ {
-				if strings.IndexByte(valFlags, tok[j]) >= 0 {
-					if j == len(tok)-1 {
+				ch := tok[j]
+				if strings.IndexByte(valFlags, ch) >= 0 {
+					hasAttached := j < len(tok)-1
+					if !exactArgv && strings.IndexByte(psAmbiguousFlags, ch) >= 0 {
+						return ""
+					}
+					if ch == 'o' {
+						var optVal string
+						if hasAttached {
+							optVal = tok[j+1:]
+						} else if i+1 < len(args) {
+							optVal = args[i+1]
+						} else {
+							return ""
+						}
+						if !exactArgv && !strings.Contains(optVal, "=") {
+							return ""
+						}
+					}
+					if !hasAttached {
 						i++
 					}
 					break
@@ -723,9 +924,9 @@ func sanitizeSSHHost(raw string) string {
 		if at := strings.LastIndexByte(s, '@'); at >= 0 {
 			s = s[at+1:]
 		}
-		// Strip [ipv6]:port or host:port when bracketed.
+		// Strip [ipv6] brackets if present.
 		if strings.HasPrefix(s, "[") {
-			if end := strings.IndexByte(s, ']'); end > 1 {
+			if end := strings.IndexByte(s, ']'); end > 1 && end == len(s)-1 {
 				s = s[1:end]
 			} else {
 				return ""
@@ -736,13 +937,20 @@ func sanitizeSSHHost(raw string) string {
 	if s == "" || strings.HasPrefix(s, "-") {
 		return ""
 	}
-	// Strictly allow hostname / alias / IP characters only.
+	// Only allow colons for valid literal IP addresses (IPv6); reject arbitrary `key:value` or `host:port`.
+	if strings.ContainsRune(s, ':') {
+		if ip := net.ParseIP(s); ip == nil {
+			return ""
+		}
+		return truncateRunes(s, 40)
+	}
+	// Strictly allow hostname / SSH config alias / IPv4 characters only.
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		ok := (c >= 'a' && c <= 'z') ||
 			(c >= 'A' && c <= 'Z') ||
 			(c >= '0' && c <= '9') ||
-			c == '.' || c == '-' || c == '_' || c == ':'
+			c == '.' || c == '-' || c == '_'
 		if !ok {
 			return ""
 		}
