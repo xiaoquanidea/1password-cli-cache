@@ -19,11 +19,120 @@ jobs:
   pr-hygiene:
     name: PR Hygiene & Traceability
     runs-on: ubuntu-latest
+    outputs:
+      needs_macos: ${{ steps.scope.outputs.needs_macos }}
+      fast_mode: ${{ steps.scope.outputs.fast_mode }}
     steps:
       - name: Checkout PR head
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Determine verification scope
+        id: scope
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          python3 - <<'PY'
+          import os, plistlib, re, subprocess, sys
+
+          base_ref = os.environ["BASE_REF"]
+          base_spec = f"origin/{base_ref}"
+          changed = [
+              line.strip()
+              for line in subprocess.check_output(
+                  ["git", "diff", "--name-only", f"{base_spec}...HEAD"], text=True
+              ).splitlines()
+              if line.strip()
+          ]
+
+          docs_exact = {
+              "README.md",
+              "README.zh-CN.md",
+              "AGENTS.md",
+              "CLAUDE.md",
+              "LICENSE",
+              ".github/pull_request_template.md",
+          }
+          docs_prefixes = ("docs/", ".github/ISSUE_TEMPLATE/")
+
+          def is_version_bump_only(files):
+              if not files or not set(files).issubset({"internal/cache/protocol.go", "macos/Info.plist"}):
+                  return False
+              sem_re = re.compile(r'^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$')
+              ver_line_re = re.compile(r'^[+-]var DaemonVersion = "[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?"$')
+
+              if "internal/cache/protocol.go" in files:
+                  diff = subprocess.check_output(
+                      ["git", "diff", "-U0", f"{base_spec}...HEAD", "--", "internal/cache/protocol.go"],
+                      text=True,
+                  )
+                  edits = [
+                      ln for ln in diff.splitlines()
+                      if (ln.startswith("+") or ln.startswith("-"))
+                      and not ln.startswith("+++")
+                      and not ln.startswith("---")
+                  ]
+                  minus = [ln for ln in edits if ln.startswith("-")]
+                  plus = [ln for ln in edits if ln.startswith("+")]
+                  if len(minus) != 1 or len(plus) != 1:
+                      return False
+                  if not (ver_line_re.match(minus[0]) and ver_line_re.match(plus[0])):
+                      return False
+
+              if "macos/Info.plist" in files:
+                  try:
+                      base_plist = plistlib.loads(
+                          subprocess.check_output(["git", "show", f"{base_spec}:macos/Info.plist"])
+                      )
+                      with open("macos/Info.plist", "rb") as f:
+                          head_plist = plistlib.load(f)
+                  except Exception:
+                      return False
+                  allowed = {"CFBundleShortVersionString", "CFBundleVersion"}
+                  if set(base_plist.keys()) != set(head_plist.keys()):
+                      return False
+                  for k in base_plist:
+                      if k not in allowed and base_plist[k] != head_plist[k]:
+                          return False
+
+              # Cross-check DaemonVersion matches Info.plist CFBundleShortVersionString and valid format.
+              try:
+                  with open("internal/cache/protocol.go", "r", encoding="utf-8") as f:
+                      proto_src = f.read()
+                  m = re.search(r'var\s+DaemonVersion\s*=\s*"([^"]+)"', proto_src)
+                  if not m or not sem_re.match(m.group(1)):
+                      return False
+                  daemon_ver = m.group(1)
+                  with open("macos/Info.plist", "rb") as f:
+                      head_plist = plistlib.load(f)
+                  short_ver = str(head_plist.get("CFBundleShortVersionString", ""))
+                  bundle_ver = str(head_plist.get("CFBundleVersion", ""))
+                  if short_ver != daemon_ver or not bundle_ver.isdigit():
+                      return False
+              except Exception:
+                  return False
+
+              return True
+
+          needs_macos = True
+          fast_mode = "full"
+
+          if changed == ["Casks/1password-cli-cache.rb"]:
+              needs_macos = False
+              fast_mode = "cask"
+          elif changed and all(f in docs_exact or f.startswith(docs_prefixes) for f in changed):
+              needs_macos = False
+              fast_mode = "docs"
+          elif is_version_bump_only(changed):
+              needs_macos = False
+              fast_mode = "version"
+
+          print(f"Scope classification: needs_macos={str(needs_macos).lower()} fast_mode={fast_mode} files={changed}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"needs_macos={'true' if needs_macos else 'false'}\n")
+              out.write(f"fast_mode={fast_mode}\n")
+          PY
 
       - name: Validate PR traceability and linked Issue
         env:
@@ -89,43 +198,54 @@ jobs:
 
   test-and-contract:
     name: Test & Contract Verification
-    runs-on: macos-latest
+    needs: pr-hygiene
+    runs-on: ${{ needs.pr-hygiene.outputs.needs_macos == 'true' && 'macos-latest' || 'ubuntu-latest' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Detect Cask-only PR
-        id: scope
-        env:
-          BASE_REF: ${{ github.base_ref }}
-        run: |
-          CHANGED_FILES=$(git diff --name-only "origin/${BASE_REF}...HEAD")
-          if [ "$CHANGED_FILES" = "Casks/1password-cli-cache.rb" ]; then
-            echo "cask_only=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "cask_only=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Validate Cask syntax (Cask-only fast path)
-        if: steps.scope.outputs.cask_only == 'true'
+      - name: Validate Cask syntax (fast path)
+        if: needs.pr-hygiene.outputs.fast_mode == 'cask'
         run: ruby -c Casks/1password-cli-cache.rb
 
+      - name: Validate version bump consistency (fast path)
+        if: needs.pr-hygiene.outputs.fast_mode == 'version'
+        run: |
+          python3 - <<'PY'
+          import plistlib, re, sys
+          with open("internal/cache/protocol.go", "r", encoding="utf-8") as f:
+              m = re.search(r'var\s+DaemonVersion\s*=\s*"([^"]+)"', f.read())
+          assert m, "DaemonVersion not found"
+          ver = m.group(1)
+          with open("macos/Info.plist", "rb") as f:
+              pl = plistlib.load(f)
+          short_ver = str(pl.get("CFBundleShortVersionString", ""))
+          bundle_ver = str(pl.get("CFBundleVersion", ""))
+          assert short_ver == ver, f"mismatch: Info.plist={short_ver} vs DaemonVersion={ver}"
+          assert bundle_ver.isdigit(), f"invalid CFBundleVersion={bundle_ver}"
+          print(f"Version bump verified: {ver} (build {bundle_ver}); full macOS test suite runs in release.yml.")
+          PY
+
+      - name: Confirm docs-only change (fast path)
+        if: needs.pr-hygiene.outputs.fast_mode == 'docs'
+        run: echo "Docs-only PR verified; skipping macOS build/test queue."
+
       - name: Setup Go
-        if: steps.scope.outputs.cask_only != 'true'
+        if: needs.pr-hygiene.outputs.needs_macos == 'true'
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
 
       - name: Run Go race tests
-        if: steps.scope.outputs.cask_only != 'true'
+        if: needs.pr-hygiene.outputs.needs_macos == 'true'
         run: go test -race -count=1 ./...
 
       - name: Run isolated E2E and Swift contract verification
-        if: steps.scope.outputs.cask_only != 'true'
+        if: needs.pr-hygiene.outputs.needs_macos == 'true'
         run: make verify-e2e
 
       - name: Run workflow hook regression tests
-        if: steps.scope.outputs.cask_only != 'true'
+        if: needs.pr-hygiene.outputs.needs_macos == 'true'
         run: bash scripts/test_workflow_hooks.sh
