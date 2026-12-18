@@ -24,6 +24,14 @@ const (
 	maxAgentMessageBytes = 1024 * 1024 // 1 MiB safety cap
 )
 
+// CallerContext carries strictly non-sensitive SSH/Git invocation context resolved from
+// the peer process tree so audit events accurately reconstruct the real-world scenario.
+type CallerContext struct {
+	Caller  string // e.g. "AGY · Git", "AGY · ssh", "Terminal · scp", "ssh"
+	Command string // e.g. "git push", "git fetch", "git sign", "ssh", "scp", "rsync", or "ssh-agent sign"
+	Target  string // optional sanitized host/alias, e.g. "github.com", "pve" (never username, path, or remote cmd)
+}
+
 // Provider bridges the SSH Agent server to the daemon's encrypted in-memory snapshot and audit log.
 type Provider interface {
 	VerifyPeer(conn net.Conn) error
@@ -31,6 +39,14 @@ type Provider interface {
 	SignCached(keyBlob, data []byte, flags uint32, caller string) (sigBlob []byte, keyTitle string, hit bool, err error)
 	CachedPublicKeys() []PublicKeyEntry
 	RecordPassthrough(caller, keyHint string)
+}
+
+// ContextualProvider is an optional extension of Provider that supplies rich non-sensitive
+// caller/command/target context for SSH and Git signing events.
+type ContextualProvider interface {
+	ResolveCallerContext(conn net.Conn) CallerContext
+	SignCachedWithContext(keyBlob, data []byte, flags uint32, ctx CallerContext) (sigBlob []byte, keyTitle string, hit bool, err error)
+	RecordPassthroughWithContext(ctx CallerContext, keyHint string)
 }
 
 // Server listens on a 0600 Unix domain socket speaking the OpenSSH Agent protocol.
@@ -154,10 +170,20 @@ func (s *Server) handleConn(conn net.Conn) {
 		}
 	}
 
-	caller := "ssh"
-	if s.provider != nil {
+	ctxProvider, hasCtxProvider := s.provider.(ContextualProvider)
+	callerCtx := CallerContext{Caller: "ssh", Command: "ssh-agent sign"}
+	if hasCtxProvider {
+		resolved := ctxProvider.ResolveCallerContext(conn)
+		if resolved.Caller != "" {
+			callerCtx.Caller = resolved.Caller
+		}
+		if resolved.Command != "" {
+			callerCtx.Command = resolved.Command
+		}
+		callerCtx.Target = resolved.Target
+	} else if s.provider != nil {
 		if c := s.provider.ResolveCaller(conn); c != "" {
-			caller = c
+			callerCtx.Caller = c
 		}
 	}
 
@@ -253,7 +279,16 @@ func (s *Server) handleConn(conn net.Conn) {
 		case msgSignRequest:
 			keyBlob, data, flags, parseErr := parseSignRequest(msg[1:])
 			if parseErr == nil && s.provider != nil {
-				sigBlob, _, hit, signErr := s.provider.SignCached(keyBlob, data, flags, caller)
+				var (
+					sigBlob []byte
+					hit     bool
+					signErr error
+				)
+				if hasCtxProvider {
+					sigBlob, _, hit, signErr = ctxProvider.SignCachedWithContext(keyBlob, data, flags, callerCtx)
+				} else {
+					sigBlob, _, hit, signErr = s.provider.SignCached(keyBlob, data, flags, callerCtx.Caller)
+				}
 				if hit && signErr == nil {
 					var resp bytes.Buffer
 					resp.WriteByte(msgSignResponse)
@@ -280,7 +315,11 @@ func (s *Server) handleConn(conn net.Conn) {
 				continue
 			}
 			if s.provider != nil {
-				s.provider.RecordPassthrough(caller, keyHint)
+				if hasCtxProvider {
+					ctxProvider.RecordPassthroughWithContext(callerCtx, keyHint)
+				} else {
+					s.provider.RecordPassthrough(callerCtx.Caller, keyHint)
+				}
 			}
 			if err := writeAgentMessage(conn, resp); err != nil {
 				return

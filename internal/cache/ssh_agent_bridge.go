@@ -205,18 +205,37 @@ func (d *Daemon) VerifyPeer(conn net.Conn) error {
 }
 
 func (d *Daemon) ResolveCaller(conn net.Conn) string {
+	return d.ResolveCallerContext(conn).Caller
+}
+
+func (d *Daemon) ResolveCallerContext(conn net.Conn) sshagent.CallerContext {
 	pid := peerPID(conn)
 	if pid <= 0 {
-		return "ssh"
+		return sshagent.CallerContext{Caller: "ssh", Command: "ssh-agent sign"}
 	}
-	name := resolveCallerName(pid)
-	if name == "" || name == "op" {
-		return "ssh"
+	return resolveSSHCallerContext(pid)
+}
+
+func formatSSHTargetHint(keyTitle, host string) string {
+	keyTitle = strings.TrimSpace(keyTitle)
+	host = strings.TrimSpace(host)
+	if keyTitle == "" {
+		keyTitle = "SSH Key"
 	}
-	return name
+	if host == "" {
+		return keyTitle
+	}
+	return keyTitle + " · " + host
 }
 
 func (d *Daemon) SignCached(keyBlob, data []byte, flags uint32, caller string) ([]byte, string, bool, error) {
+	return d.SignCachedWithContext(keyBlob, data, flags, sshagent.CallerContext{
+		Caller:  caller,
+		Command: "ssh-agent sign",
+	})
+}
+
+func (d *Daemon) SignCachedWithContext(keyBlob, data []byte, flags uint32, ctx sshagent.CallerContext) ([]byte, string, bool, error) {
 	now := time.Now()
 	d.mu.Lock()
 	if d.stopping || !d.cfg.Enabled || !d.cfg.SSHAgentEnabled {
@@ -262,9 +281,19 @@ func (d *Daemon) SignCached(keyBlob, data []byte, flags uint32, caller string) (
 		title = "SSH Key"
 	}
 
+	cmd := strings.TrimSpace(ctx.Command)
+	if cmd == "" {
+		cmd = "ssh-agent sign"
+	}
+	caller := strings.TrimSpace(ctx.Caller)
+	if caller == "" {
+		caller = "ssh"
+	}
+	targetHint := formatSSHTargetHint(title, ctx.Target)
+
 	d.mu.Lock()
 	d.recordMetricLocked(time.Now(), true)
-	d.appendEventLocked(time.Now(), caller, "ssh-agent sign", title, "hit", len(sigBlob))
+	d.appendEventLocked(time.Now(), caller, cmd, targetHint, "hit", len(sigBlob))
 	d.mu.Unlock()
 	return sigBlob, title, true, nil
 }
@@ -288,7 +317,24 @@ func (d *Daemon) CachedPublicKeys() []sshagent.PublicKeyEntry {
 }
 
 func (d *Daemon) RecordPassthrough(caller, keyHint string) {
+	d.RecordPassthroughWithContext(sshagent.CallerContext{
+		Caller:  caller,
+		Command: "ssh-agent sign",
+	}, keyHint)
+}
+
+func (d *Daemon) RecordPassthroughWithContext(ctx sshagent.CallerContext, keyHint string) {
 	now := time.Now()
+	cmd := strings.TrimSpace(ctx.Command)
+	if cmd == "" {
+		cmd = "ssh-agent sign"
+	}
+	caller := strings.TrimSpace(ctx.Caller)
+	if caller == "" {
+		caller = "ssh"
+	}
+	targetHint := formatSSHTargetHint(keyHint, ctx.Target)
+
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.expireSnapshotLocked(now)
@@ -302,5 +348,5 @@ func (d *Daemon) RecordPassthrough(caller, keyHint string) {
 		reason = "no_ssh_keys_in_snapshot"
 	}
 	d.recordMetricLocked(now, false)
-	d.appendEventWithReasonLocked(now, caller, "ssh-agent sign", keyHint, "miss", 0, reason)
+	d.appendEventWithReasonLocked(now, caller, cmd, targetHint, "miss", 0, reason)
 }

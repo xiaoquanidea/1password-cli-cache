@@ -562,3 +562,125 @@ func TestServerIdentitiesFallbackWhenUpstreamLockedOrEmpty(t *testing.T) {
 		t.Fatalf("expected msgFailure passthrough with no cached keys, got resp=%v err=%v", respFail, err)
 	}
 }
+
+type mockContextualProvider struct {
+	mockProvider
+	ctx        CallerContext
+	lastHitCtx CallerContext
+	lastPasCtx CallerContext
+	lastPasKey string
+	ctxHits    atomic.Int32
+	ctxMisses  atomic.Int32
+}
+
+func (m *mockContextualProvider) ResolveCallerContext(conn net.Conn) CallerContext { return m.ctx }
+func (m *mockContextualProvider) SignCachedWithContext(keyBlob, data []byte, flags uint32, ctx CallerContext) ([]byte, string, bool, error) {
+	if bytes.Equal(keyBlob, m.cachedBlob) {
+		m.lastHitCtx = ctx
+		m.ctxHits.Add(1)
+		sig, err := Sign(m.cachedPriv, data, flags)
+		return sig, "MacBook Pro", true, err
+	}
+	return nil, "", false, nil
+}
+func (m *mockContextualProvider) RecordPassthroughWithContext(ctx CallerContext, keyHint string) {
+	m.lastPasCtx = ctx
+	m.lastPasKey = keyHint
+	m.ctxMisses.Add(1)
+}
+
+func TestServerDispatchesContextualProviderOverUnixSocket(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "op-ssh-ctx-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	upstreamSock := filepath.Join(dir, "up.sock")
+	proxySock := filepath.Join(dir, "agent.sock")
+
+	_, cachedPriv, _ := ed25519.GenerateKey(rand.Reader)
+	cachedBlob, _ := PublicKeyBlobFromPrivate(cachedPriv)
+	_, otherPriv, _ := ed25519.GenerateKey(rand.Reader)
+	otherBlob, _ := PublicKeyBlobFromPrivate(otherPriv)
+
+	// Minimal mock upstream SSH agent that signs with otherPriv.
+	upLn, err := net.Listen("unix", upstreamSock)
+	if err != nil {
+		t.Fatalf("listen upstream: %v", err)
+	}
+	defer upLn.Close()
+	go func() {
+		for {
+			c, err := upLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				for {
+					msg, err := readAgentMessage(conn)
+					if err != nil || len(msg) == 0 {
+						return
+					}
+					if msg[0] == msgSignRequest {
+						_, data, flags, _ := parseSignRequest(msg[1:])
+						sig, _ := Sign(otherPriv, data, flags)
+						var resp bytes.Buffer
+						resp.WriteByte(msgSignResponse)
+						writeSSHString(&resp, sig)
+						_ = writeAgentMessage(conn, resp.Bytes())
+					}
+				}
+			}(c)
+		}
+	}()
+
+	prov := &mockContextualProvider{
+		mockProvider: mockProvider{cachedBlob: cachedBlob, cachedPriv: cachedPriv},
+		ctx:          CallerContext{Caller: "AGY · Git", Command: "git push", Target: "github.com"},
+	}
+	srv := NewServer(proxySock, upstreamSock, prov)
+	if err := srv.Start(); err != nil {
+		t.Fatalf("start contextual proxy: %v", err)
+	}
+	defer srv.Stop()
+
+	conn, err := net.Dial("unix", proxySock)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer conn.Close()
+
+	sendSign := func(blob []byte) []byte {
+		var req bytes.Buffer
+		req.WriteByte(msgSignRequest)
+		writeSSHString(&req, blob)
+		writeSSHString(&req, []byte("challenge-data"))
+		req.Write([]byte{0, 0, 0, 0})
+		if err := writeAgentMessage(conn, req.Bytes()); err != nil {
+			t.Fatalf("write sign request: %v", err)
+		}
+		resp, err := readAgentMessage(conn)
+		if err != nil {
+			t.Fatalf("read sign response: %v", err)
+		}
+		return resp
+	}
+
+	// 1. Cached key MUST hit SignCachedWithContext with full CallerContext.
+	if resp := sendSign(cachedBlob); len(resp) < 10 || resp[0] != msgSignResponse {
+		t.Fatalf("expected cached sign response, got %x", resp)
+	}
+	if prov.ctxHits.Load() != 1 || prov.hits.Load() != 0 || prov.lastHitCtx != prov.ctx {
+		t.Fatalf("expected SignCachedWithContext hit with %+v, got ctxHits=%d legacyHits=%d ctx=%+v", prov.ctx, prov.ctxHits.Load(), prov.hits.Load(), prov.lastHitCtx)
+	}
+
+	// 2. Uncached key MUST forward upstream and call RecordPassthroughWithContext with full CallerContext.
+	if resp := sendSign(otherBlob); len(resp) < 10 || resp[0] != msgSignResponse {
+		t.Fatalf("expected upstream sign response, got %x", resp)
+	}
+	if prov.ctxMisses.Load() != 1 || prov.misses.Load() != 0 || prov.lastPasCtx != prov.ctx || prov.lastPasKey != "ssh-ed25519" {
+		t.Fatalf("expected RecordPassthroughWithContext with %+v, got ctxMisses=%d legacyMisses=%d ctx=%+v key=%q", prov.ctx, prov.ctxMisses.Load(), prov.misses.Load(), prov.lastPasCtx, prov.lastPasKey)
+	}
+}
