@@ -68,6 +68,15 @@ func TestClassify(t *testing.T) {
 		{"environment secret flag before subcmd get", []string{"environment", "secret", "--environment", "Staging", "get", "API_KEY"}, nil, ActionPassthrough},
 		{"environment secret eq flag before subcmd list", []string{"environment", "secret", "--environment=Staging", "list"}, nil, ActionPassthrough},
 		{"environment secret global flag before subcmd list", []string{"environment", "secret", "--format", "json", "list", "Staging"}, nil, ActionPassthrough},
+		{"environment secret reveal before list", []string{"environment", "secret", "--reveal", "list", "Staging"}, nil, ActionPassthrough},
+		{"environment secret format and reveal before list", []string{"environment", "secret", "--format=dotenv", "--reveal", "list", "Staging"}, nil, ActionPassthrough},
+		{"environment secret reveal before get", []string{"environment", "secret", "--reveal", "get", "API_KEY", "--environment", "Staging"}, nil, ActionPassthrough},
+		{"environment secret env and reveal before get", []string{"environment", "secret", "--environment", "Staging", "--reveal", "get", "API_KEY"}, nil, ActionPassthrough},
+		{"environment secret reveal before delete must mutate", []string{"environment", "secret", "--reveal", "delete", "API_KEY", "--environment", "Staging"}, nil, ActionMutate},
+		{"environment secret env named list and reveal before delete must mutate", []string{"environment", "secret", "--environment", "list", "--reveal", "delete", "API_KEY"}, nil, ActionMutate},
+		{"environment secret eq env before delete must mutate", []string{"environment", "secret", "--environment=Staging", "delete", "API_KEY"}, nil, ActionMutate},
+		{"environment secret list with OP_NO_CACHE passthrough", []string{"environment", "secret", "list", "Staging"}, []string{"OP_NO_CACHE=1"}, ActionPassthrough},
+		{"environment secret delete with OP_NO_CACHE mutate", []string{"environment", "secret", "delete", "API_KEY", "--environment", "Staging"}, []string{"OP_NO_CACHE=1"}, ActionMutate},
 		{"environment secret env named list before delete must mutate", []string{"environment", "secret", "--environment", "list", "delete", "API_KEY"}, nil, ActionMutate},
 		{"environment secret create mutate", []string{"environment", "secret", "create", "--environment", "Staging", "--name", "API_KEY", "--value", "secret"}, nil, ActionMutate},
 		{"environment secret edit mutate", []string{"environment", "secret", "edit", "API_KEY", "--environment", "Staging"}, nil, ActionMutate},
@@ -265,5 +274,22 @@ func TestSurgicalMutationAndBypassClassification(t *testing.T) {
 	dEditCacheFalse := Analyze([]string{"item", "edit", "db1", "--cache=false", "--format", "json", "password=new"}, nil)
 	if dEditCacheFalse.Action != ActionMutate || dEditCacheFalse.MutateKind != "item_edit" || dEditCacheFalse.MutateTarget != "db1" || !dEditCacheFalse.BypassCache {
 		t.Fatalf("--cache=false item edit must set ActionMutate + BypassCache=true, got %+v", dEditCacheFalse)
+	}
+
+	// 8. op 2.44.0 / 2.45-beta mutating commands MUST classify as MutateKind="full".
+	for _, tc := range []struct {
+		name string
+		args []string
+		env  []string
+	}{
+		{"environment secret delete", []string{"environment", "secret", "delete", "API_KEY", "--environment", "Staging"}, nil},
+		{"environment secret eq env delete", []string{"environment", "secret", "--environment=Staging", "delete", "API_KEY"}, []string{"OP_NO_CACHE=1"}},
+		{"provisioning configure", []string{"provisioning", "configure"}, nil},
+		{"user provision", []string{"user", "provision", "--name", "Alice", "--email", "alice@example.com"}, nil},
+	} {
+		d := Analyze(tc.args, tc.env)
+		if d.Action != ActionMutate || d.MutateKind != "full" {
+			t.Fatalf("%s must classify as ActionMutate/full, got %+v", tc.name, d)
+		}
 	}
 }

@@ -621,11 +621,16 @@ func isNestedReadOnlyThreeWord(cmd, sub string, rest []string) bool {
 				}
 				continue
 			}
-			if cmd == "environment" && sub == "secret" && name == "--environment" {
-				if !hasEq {
-					i++
+			if cmd == "environment" && sub == "secret" {
+				if name == "--environment" {
+					if !hasEq {
+						i++
+					}
+					continue
 				}
-				continue
+				if name == "--reveal" {
+					continue
+				}
 			}
 			// Unknown flag before the 3rd subcommand: if it has '=', it cannot swallow
 			// the next token; otherwise return false conservatively so a flag value

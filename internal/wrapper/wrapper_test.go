@@ -769,7 +769,7 @@ func TestWrapperEnvironmentSecretAndProvisioningCompat(t *testing.T) {
 		code := Run(Options{
 			RealBin: realBin,
 			Args:    args,
-			Env:     os.Environ(),
+			Env:     []string{"PATH=" + os.Getenv("PATH")},
 			Stdout:  &out,
 			Stderr:  &errBuf,
 			Client:  client,
@@ -790,7 +790,9 @@ func TestWrapperEnvironmentSecretAndProvisioningCompat(t *testing.T) {
 	readOnlyEnvCmds := [][]string{
 		{"environment", "get", "Staging"},
 		{"environment", "secret", "list", "Staging", "--format=dotenv", "--reveal"},
+		{"environment", "secret", "--format=dotenv", "--reveal", "list", "Staging"},
 		{"environment", "secret", "get", "API_KEY", "--environment", "Staging", "--reveal"},
+		{"environment", "secret", "--environment", "Staging", "--reveal", "get", "API_KEY"},
 	}
 	for _, args := range readOnlyEnvCmds {
 		if c, _ := runOp(args); c != 0 {
