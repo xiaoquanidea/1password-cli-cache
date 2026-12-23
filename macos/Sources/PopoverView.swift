@@ -495,7 +495,7 @@ struct PopoverView: View {
             return service.t("SSH 未载入密钥 · 需提前授权", "SSH 0 keys · Pre-Auth needed")
         }
         if service.status?.running == true {
-            return service.unifiedKeepOnLock
+            return service.onDemandSurvivesLock
                 ? service.t("运行中 · 锁屏后继续生效", "Running · kept on lock")
                 : service.t("运行中 · 锁屏立即清空", "Running · clears on lock")
         }

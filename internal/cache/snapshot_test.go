@@ -939,3 +939,98 @@ func TestReloadConfigSyncsActiveSnapshotKeepOnLock(t *testing.T) {
 		t.Fatalf("expected snapshot shredded after screen_lock, got %+v", stAfter.Snapshot)
 	}
 }
+
+func TestReloadConfigLegacyFalseFalseToClearOnLockAndPreserveCLIOverride(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "opcs-lockedge-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	cfgPath := filepath.Join(dir, "config.json")
+	t.Setenv("OP_CACHE_CONFIG", cfgPath)
+
+	// 1. Legacy (clear_on_screen_lock=false, preauth_keep_on_lock=false) with active keepOnLock=true snapshot
+	//    transitioning to unified "clear on lock" (true, false) MUST flip snapshot.keepOnLock=false and clear on lock.
+	cfg := config.Default()
+	cfg.ClearOnScreenLock = false
+	cfg.PreauthKeepOnLock = false
+	if err := config.SaveTo(cfgPath, cfg); err != nil {
+		t.Fatalf("SaveTo initial: %v", err)
+	}
+
+	sock := filepath.Join(dir, "d.sock")
+	d := NewDaemonWithConfig(sock, cfg)
+	if err := d.Start(); err != nil {
+		t.Fatalf("start daemon: %v", err)
+	}
+	defer d.Stop()
+
+	client := NewClient(sock)
+	vaultsRaw := []byte(`[{"id":"v1","name":"Personal"}]`)
+	item1 := []byte(`{"id":"i1","title":"GitLab","vault":{"id":"v1","name":"Personal"},"category":"LOGIN","fields":[{"id":"password","label":"password","value":"tok-1"}]}`)
+
+	if _, err := client.PutSnapshot(&vaultindex.SnapshotPayload{
+		Scope:         vaultindex.ScopeWork,
+		ScopeLabel:    vaultindex.ScopeDisplayName(vaultindex.ScopeWork),
+		Categories:    vaultindex.PresetCategories(vaultindex.ScopeWork),
+		TTLSeconds:    3600,
+		KeepOnLock:    true,
+		VaultsRaw:     vaultsRaw,
+		ItemSummaries: []vaultindex.ItemMeta{{ID: "i1", Title: "GitLab", VaultID: "v1", VaultName: "Personal", Category: "LOGIN"}},
+		ItemFullJSONs: map[string][]byte{"i1": item1},
+	}); err != nil {
+		t.Fatalf("PutSnapshot 1: %v", err)
+	}
+
+	cfg.ClearOnScreenLock = true
+	cfg.PreauthKeepOnLock = false
+	if err := config.SaveTo(cfgPath, cfg); err != nil {
+		t.Fatalf("SaveTo clear-on-lock: %v", err)
+	}
+	st, err := client.ReloadConfig()
+	if err != nil {
+		t.Fatalf("ReloadConfig 1: %v", err)
+	}
+	if st.Snapshot == nil || !st.Snapshot.Active || st.Snapshot.KeepOnLock {
+		t.Fatalf("expected legacy (false,false)->(true,false) to flip snapshot keep_on_lock=false, got %+v", st.Snapshot)
+	}
+	cleared, err := client.ClearWithSource("锁屏/休眠自动清空", "screen_lock")
+	if err != nil || cleared != 1 {
+		t.Fatalf("expected screen_lock to shred snapshot after legacy transition, cleared=%d err=%v", cleared, err)
+	}
+
+	// 2. Unrelated config reload (e.g. MaxEntries/TTL) MUST NOT overwrite a CLI --keep-on-lock=false snapshot
+	//    when PreauthKeepOnLock is unchanged (true).
+	cfg.ClearOnScreenLock = true
+	cfg.PreauthKeepOnLock = true
+	if err := config.SaveTo(cfgPath, cfg); err != nil {
+		t.Fatalf("SaveTo keep=true: %v", err)
+	}
+	if _, err := client.ReloadConfig(); err != nil {
+		t.Fatalf("ReloadConfig keep=true: %v", err)
+	}
+	if _, err := client.PutSnapshot(&vaultindex.SnapshotPayload{
+		Scope:         vaultindex.ScopeWork,
+		ScopeLabel:    vaultindex.ScopeDisplayName(vaultindex.ScopeWork),
+		Categories:    vaultindex.PresetCategories(vaultindex.ScopeWork),
+		TTLSeconds:    3600,
+		KeepOnLock:    false, // explicit CLI override
+		VaultsRaw:     vaultsRaw,
+		ItemSummaries: []vaultindex.ItemMeta{{ID: "i1", Title: "GitLab", VaultID: "v1", VaultName: "Personal", Category: "LOGIN"}},
+		ItemFullJSONs: map[string][]byte{"i1": item1},
+	}); err != nil {
+		t.Fatalf("PutSnapshot 2: %v", err)
+	}
+
+	cfg.MaxEntries = 256
+	if err := config.SaveTo(cfgPath, cfg); err != nil {
+		t.Fatalf("SaveTo unrelated: %v", err)
+	}
+	st2, err := client.ReloadConfig()
+	if err != nil {
+		t.Fatalf("ReloadConfig unrelated: %v", err)
+	}
+	if st2.Snapshot == nil || !st2.Snapshot.Active || st2.Snapshot.KeepOnLock {
+		t.Fatalf("unrelated reload must not overwrite CLI keep_on_lock=false, got %+v", st2.Snapshot)
+	}
+}

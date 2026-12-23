@@ -79,7 +79,7 @@ func Default() Config {
 		ClearOnScreenLock:      true,
 		PreauthScope:           DefaultPreauthScope,
 		PreauthTTLSeconds:      DefaultPreauthTTLSeconds,
-		PreauthKeepOnLock:      true,
+		PreauthKeepOnLock:      false,
 		SSHAgentEnabled:        false,
 		SSHAgentMode:           DefaultSSHAgentMode,
 		WarmupItems:            []WarmupItem{},

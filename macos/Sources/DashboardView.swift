@@ -32,6 +32,12 @@ enum DashboardTab: String, CaseIterable, Identifiable {
     }
 }
 
+enum UnifiedLockSelection: Hashable {
+    case clearOnLock
+    case stayActive
+    case legacyMixed
+}
+
 enum InspectedCacheItem: Identifiable {
     case onDemand(CachedItemSummary)
     case snapshot(SnapshotItemView)
@@ -1289,24 +1295,17 @@ struct DashboardView: View {
 
                             settingsRow(
                                 title: service.t("锁屏或休眠时", "On Lock or Sleep"),
-                                subtitle: service.unifiedKeepOnLock
-                                    ? service.t("离开电脑锁屏期间允许 AI 或后台脚本继续读取，到期自动清空（与「设置」同步）", "Allows scripts and AI tools to keep reading while locked until expiry (synced with Settings)")
-                                    : service.t("电脑锁屏或休眠时立即清空全部缓存，下次调用需重新按指纹（与「设置」同步）", "Shreds all cached secrets immediately on lock or sleep (synced with Settings)"),
+                                subtitle: unifiedLockPolicySubtitle(showSyncHint: true),
                                 hint: service.t(
                                     "与「设置」页共用同一个锁屏策略，切换后对当前已生效缓存立即生效：\n• 立即清空：Mac 锁屏、合盖休眠、屏保或切换用户时，1 毫秒内彻底擦除内存缓存与密钥。\n• 继续生效：锁屏期间保留缓存供后台 AI / 脚本读取，到点自动清空。",
                                     "Unified lock policy synced with Settings; takes effect immediately even for active caches:\n• Clear Now: shreds all RAM secrets and rotates keys in <1ms on lock, sleep, screensaver, or user switch.\n• Stay Active: keeps cached secrets available for unattended scripts until expiry."
                                 )
                             ) {
                                 TahoeSegmentedControl(
-                                    selection: Binding(
-                                        get: { service.unifiedKeepOnLock },
-                                        set: { keep in
-                                            Task { await service.updateUnifiedLockPolicy(keepOnLock: keep) }
-                                        }
-                                    ),
+                                    selection: unifiedLockSelectionBinding,
                                     options: [
-                                        (false, service.t("立即清空", "Clear Now")),
-                                        (true, service.t("继续生效", "Stay Active")),
+                                        (UnifiedLockSelection.clearOnLock, service.t("立即清空", "Clear Now")),
+                                        (UnifiedLockSelection.stayActive, service.t("继续生效", "Stay Active")),
                                     ]
                                 )
                                 .frame(width: 216)
@@ -2223,9 +2222,7 @@ struct DashboardView: View {
                         VStack(spacing: 0) {
                             settingsRow(
                                 title: service.t("缓存有效时长", "Cache Duration"),
-                                subtitle: service.config.preauthTTLSeconds >= 86400
-                                    ? service.t("提前授权与按需单条缓存共用此时长；适合受控个人电脑长时任务，随时可清空", "Shared by Pre-Auth and on-demand reads; ideal for long tasks on personal Macs, clear anytime")
-                                    : service.t("提前授权与按需单条缓存共用此时长，到期自动清空", "Shared by Pre-Auth and on-demand reads; auto-clears on expiry"),
+                                subtitle: settingsUnifiedDurationSubtitle,
                                 hint: service.t(
                                     "全应用统一的密码缓存有效时长，与「提前授权」页和菜单栏同步：\n• 提前授权生效期间，按需读到的单条密码会自动对齐同一过期时间，跟着整体一起过期。\n• 未提前授权时，单条缓存同样遵循此时长。",
                                     "Single unified cache duration synced with Pre-Auth and Menu Bar:\n• On-demand single-item reads during an active Pre-Auth session expire together with the batch.\n• Without Pre-Auth, single-item reads use this same duration."
@@ -2254,24 +2251,17 @@ struct DashboardView: View {
 
                             settingsRow(
                                 title: service.t("锁屏或休眠时", "On Lock or Sleep"),
-                                subtitle: service.unifiedKeepOnLock
-                                    ? service.t("离开电脑锁屏期间允许 AI 或后台脚本继续读取，到期自动清空", "Allows scripts and AI tools to keep reading while locked until expiry")
-                                    : service.t("电脑锁屏或休眠时立即清空全部缓存，下次调用需重新按指纹", "Shreds all cached secrets immediately on lock or sleep"),
+                                subtitle: unifiedLockPolicySubtitle(showSyncHint: false),
                                 hint: service.t(
                                     "与「提前授权」页共用同一个锁屏策略，切换后对当前已生效缓存立即生效：\n• 立即清空：Mac 锁屏、合盖休眠、屏保或切换用户时，1 毫秒内彻底擦除内存缓存与密钥。\n• 继续生效：锁屏期间保留缓存供后台 AI / 脚本读取，到点自动清空。",
                                     "Unified lock policy synced with Pre-Auth; takes effect immediately even for active caches:\n• Clear Now: shreds all RAM secrets and rotates keys in <1ms on lock, sleep, screensaver, or user switch.\n• Stay Active: keeps cached secrets available for unattended scripts until expiry."
                                 )
                             ) {
                                 TahoeSegmentedControl(
-                                    selection: Binding(
-                                        get: { service.unifiedKeepOnLock },
-                                        set: { keep in
-                                            Task { await service.updateUnifiedLockPolicy(keepOnLock: keep) }
-                                        }
-                                    ),
+                                    selection: unifiedLockSelectionBinding,
                                     options: [
-                                        (false, service.t("立即清空", "Clear Now")),
-                                        (true, service.t("继续生效", "Stay Active")),
+                                        (UnifiedLockSelection.clearOnLock, service.t("立即清空", "Clear Now")),
+                                        (UnifiedLockSelection.stayActive, service.t("继续生效", "Stay Active")),
                                     ]
                                 )
                                 .frame(width: 216)
@@ -2445,8 +2435,8 @@ struct DashboardView: View {
 
                             settingsRow(
                                 title: service.t("最多保留条数", "Max Single-Item Entries"),
-                                subtitle: service.t("临时单条缓存超出数量上限后，自动淘汰最早未用的记录", "Maximum ad-hoc cached items kept in memory before oldest entries are evicted"),
-                                hint: service.t("限制「临时单条缓存」最多保留多少条记录（达到上限后按 LRU 最近最少使用策略自动淘汰）。不影响「一键提前授权」载入的整批条目数量。", "Caps ad-hoc single-item cache entries using LRU eviction; does not limit Pre-Authorize batch size.")
+                                subtitle: service.t("按需单条缓存超出数量上限后，自动淘汰最早未用的记录", "Maximum ad-hoc cached items kept in memory before oldest entries are evicted"),
+                                hint: service.t("限制「按需单条缓存」最多保留多少条记录（达到上限后按 LRU 最近最少使用策略自动淘汰）。不影响「一键提前授权」载入的整批条目数量。", "Caps ad-hoc single-item cache entries using LRU eviction; does not limit Pre-Authorize batch size.")
                             ) {
                                 TahoeSegmentedControl(
                                     selection: Binding(
@@ -3148,11 +3138,66 @@ struct DashboardView: View {
         )
     }
 
+    private static let unifiedDurationPresets: [Int64] = [14400, 28800, 43200, 86400, 259200, 604800]
+
+    private var settingsUnifiedDurationSubtitle: String {
+        let secs = service.config.preauthTTLSeconds
+        let base = secs >= 86400
+            ? service.t("提前授权与按需单条缓存共用此时长；适合受控个人电脑长时任务，随时可清空", "Shared by Pre-Auth and on-demand reads; ideal for long tasks on personal Macs, clear anytime")
+            : service.t("提前授权与按需单条缓存共用此时长，到期自动清空", "Shared by Pre-Auth and on-demand reads; auto-clears on expiry")
+        if !Self.unifiedDurationPresets.contains(secs) {
+            let cur = formatShortDuration(secs)
+            return service.t("当前：\(cur)（自定义）· \(base)", "Current: \(cur) (Custom) · \(base)")
+        }
+        return base
+    }
+
+    private var unifiedLockSelectionBinding: Binding<UnifiedLockSelection> {
+        Binding(
+            get: {
+                if service.isLegacyMixedLockPolicy {
+                    return .legacyMixed
+                }
+                return service.onDemandSurvivesLock ? .stayActive : .clearOnLock
+            },
+            set: { next in
+                switch next {
+                case .clearOnLock:
+                    Task { await service.updateUnifiedLockPolicy(keepOnLock: false) }
+                case .stayActive:
+                    Task { await service.updateUnifiedLockPolicy(keepOnLock: true) }
+                case .legacyMixed:
+                    break
+                }
+            }
+        )
+    }
+
+    private func unifiedLockPolicySubtitle(showSyncHint: Bool) -> String {
+        if service.isLegacyMixedLockPolicy {
+            return service.t(
+                "当前为旧版混合策略（锁屏仅保留提前授权、清空按需单条）；点右侧切换为统一策略",
+                "Legacy mixed policy (keeps Pre-Auth on lock, clears ad-hoc items); pick an option to unify"
+            )
+        }
+        let suffix = showSyncHint ? service.t("（与「设置」同步）", " (synced with Settings)") : ""
+        if service.onDemandSurvivesLock {
+            return service.t(
+                "离开电脑锁屏期间允许 AI 或后台脚本继续读取，到期自动清空\(suffix)",
+                "Allows scripts and AI tools to keep reading while locked until expiry\(suffix)"
+            )
+        }
+        return service.t(
+            "电脑锁屏或休眠时立即清空全部缓存，下次调用需重新按指纹\(suffix)",
+            "Shreds all cached secrets immediately on lock or sleep\(suffix)"
+        )
+    }
+
     private var effectiveKeepOnLock: Bool {
         if let snap = service.status?.snapshot, snap.active {
             return service.snapshotSurvivesLock(snap)
         }
-        return service.unifiedKeepOnLock
+        return service.onDemandSurvivesLock
     }
 
     private var lockPolicyShortValue: String {
@@ -3164,6 +3209,9 @@ struct DashboardView: View {
     private var lockPolicySubtitle: String {
         if let snap = service.status?.snapshot, snap.active, service.snapshotSurvivesLock(snap) {
             let rem = formatShortDuration(snap.remainingSeconds)
+            if service.isLegacyMixedLockPolicy {
+                return service.t("仅保留提前授权 · \(rem) 后清空", "Pre-Auth only · \(rem) left")
+            }
             return service.t("允许后台读取 · \(rem) 后清空", "Background active · \(rem) left")
         }
         return effectiveKeepOnLock

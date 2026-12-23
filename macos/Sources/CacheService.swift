@@ -237,7 +237,7 @@ struct CacheConfig: Codable, Equatable {
         clearOnScreenLock: true,
         preauthScope: "work",
         preauthTTLSeconds: 28800,
-        preauthKeepOnLock: true,
+        preauthKeepOnLock: false,
         sshAgentEnabled: false,
         sshAgentMode: "match",
         knownOpVersion: ""
@@ -714,8 +714,19 @@ final class CacheService: ObservableObject {
         return snapCount + (status?.entries ?? 0)
     }
 
-    /// Unified lock policy: true means cached secrets stay active across screen lock until expiry;
-    /// false means all cached secrets are shredded immediately on screen lock / sleep.
+    /// True when config is in the legacy split state (clear_on_screen_lock=true, preauth_keep_on_lock=true),
+    /// where screen lock preserves an active pre-auth snapshot while still shredding ad-hoc entries.
+    var isLegacyMixedLockPolicy: Bool {
+        config.clearOnScreenLock && config.preauthKeepOnLock
+    }
+
+    /// True when ad-hoc / non-snapshot cache entries survive screen lock (i.e. clear_on_screen_lock == false).
+    var onDemandSurvivesLock: Bool {
+        !config.clearOnScreenLock
+    }
+
+    /// Unified lock policy selection for the 2-option segmented control.
+    /// Returns nil only for the legacy mixed state so clicking either option migrates cleanly.
     var unifiedKeepOnLock: Bool {
         !config.clearOnScreenLock || config.preauthKeepOnLock
     }

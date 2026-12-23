@@ -812,16 +812,7 @@ func (d *Daemon) handlePut(req Request) Response {
 		}
 		ttlSecs = remSecs
 	} else {
-		ttlSecs = d.cfg.PreauthTTLSeconds
-		if ttlSecs <= 0 {
-			ttlSecs = d.cfg.TTLSeconds
-		}
-		if ttlSecs <= 0 {
-			ttlSecs = config.DefaultTTLSeconds
-		}
-		if ttlSecs > config.MaxTTLSeconds {
-			ttlSecs = config.MaxTTLSeconds
-		}
+		ttlSecs = d.unifiedTTLSecondsLocked()
 		ttl := time.Duration(ttlSecs) * time.Second
 		expiresAt = wallClock(now).Add(ttl)
 		expiresAtMono = now.Add(ttl)
@@ -2492,13 +2483,34 @@ func (d *Daemon) handleClear(caller, reason, source string) int {
 	return n + snapN
 }
 
+func (d *Daemon) unifiedTTLSecondsLocked() int64 {
+	ttlSecs := d.cfg.PreauthTTLSeconds
+	if ttlSecs <= 0 {
+		ttlSecs = d.cfg.TTLSeconds
+	}
+	if ttlSecs <= 0 {
+		ttlSecs = config.DefaultTTLSeconds
+	}
+	if ttlSecs > config.MaxTTLSeconds {
+		ttlSecs = config.MaxTTLSeconds
+	}
+	return ttlSecs
+}
+
 func (d *Daemon) handleReloadConfig() *DaemonStats {
 	newCfg := config.Load()
 	d.mu.Lock()
+	oldClearOnLock := d.cfg.ClearOnScreenLock
 	oldKeepOnLock := d.cfg.PreauthKeepOnLock
 	d.cfg = newCfg
-	if d.snapshot != nil && newCfg.PreauthKeepOnLock != oldKeepOnLock {
-		d.snapshot.keepOnLock = newCfg.PreauthKeepOnLock
+	if d.snapshot != nil {
+		if newCfg.PreauthKeepOnLock != oldKeepOnLock {
+			d.snapshot.keepOnLock = newCfg.PreauthKeepOnLock
+		} else if !oldClearOnLock && newCfg.ClearOnScreenLock && !newCfg.PreauthKeepOnLock {
+			// Transitioning from legacy (clear=false, keep=false) to unified "clear on lock"
+			// (clear=true, keep=false) must also clear an active snapshot created with keepOnLock=true.
+			d.snapshot.keepOnLock = false
+		}
 	}
 	for len(d.entries) > d.cfg.MaxEntries || (d.totalBytes+d.snapshotBytesLocked() > d.cfg.MaxTotalBytes && len(d.entries) > 0) {
 		if !d.evictOldestLocked() {
@@ -2620,7 +2632,7 @@ func (d *Daemon) handleStatus() *DaemonStats {
 		PID:               os.Getpid(),
 		StartedAt:         d.startedAt.Format(time.RFC3339),
 		UptimeSeconds:     int64(uptime.Seconds()),
-		DefaultTTLSeconds: d.cfg.TTLSeconds,
+		DefaultTTLSeconds: d.unifiedTTLSecondsLocked(),
 		Entries:           len(d.entries),
 		TotalBytes:        totalMem,
 		Inflight:          len(d.inflight),

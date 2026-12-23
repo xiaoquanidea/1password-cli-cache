@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/xiaoquanidea/1password-cli-cache/internal/cache"
+	"github.com/xiaoquanidea/1password-cli-cache/internal/classify"
 	"github.com/xiaoquanidea/1password-cli-cache/internal/config"
 	"github.com/xiaoquanidea/1password-cli-cache/internal/vaultindex"
 )
@@ -702,4 +703,34 @@ esac
 		t.Fatalf("non-JSON create should still mark vault list incomplete_vault, got res=%v miss=%q err=%v", resListAfterPlain, missListAfterPlain, err)
 	}
 	client.Abort("k-list-after-plain-create", tokListAfterPlain)
+}
+
+func TestEffectiveTTLUnifiedAndOverrides(t *testing.T) {
+	cfg := config.Default()
+	cfg.TTLSeconds = 4 * 3600
+	cfg.PreauthTTLSeconds = 8 * 3600
+	cfg.ListTTLSeconds = 75
+
+	getDecision := classify.Analyze([]string{"item", "get", "GitLab"}, nil)
+	if got := effectiveTTL(Options{}, cfg, getDecision); got != 0 {
+		t.Fatalf("expected normal item get to return 0 (delegate to daemon unified TTL), got %v", got)
+	}
+
+	readDecision := classify.Analyze([]string{"read", "op://Personal/GitLab/password"}, nil)
+	if got := effectiveTTL(Options{}, cfg, readDecision); got != 0 {
+		t.Fatalf("expected normal op read to return 0 (delegate to daemon unified TTL), got %v", got)
+	}
+
+	listDecision := classify.Analyze([]string{"item", "list", "--format", "json"}, nil)
+	if got := effectiveTTL(Options{}, cfg, listDecision); got != 75*time.Second {
+		t.Fatalf("expected item list to use cfg.ListTTL()=75s, got %v", got)
+	}
+
+	if got := effectiveTTL(Options{Env: []string{"OP_CACHE_TTL=2m"}}, cfg, getDecision); got != 2*time.Minute {
+		t.Fatalf("expected OP_CACHE_TTL=2m override, got %v", got)
+	}
+
+	if got := effectiveTTL(Options{TTL: 5 * time.Minute, Env: []string{"OP_CACHE_TTL=2m"}}, cfg, getDecision); got != 5*time.Minute {
+		t.Fatalf("expected explicit opts.TTL=5m to take highest precedence, got %v", got)
+	}
 }

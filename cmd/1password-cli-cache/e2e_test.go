@@ -204,4 +204,43 @@ echo "call=$n args=$*"
 	if code != 143 {
 		t.Fatalf("expected SIGTERM exit code 143, got %d", code)
 	}
+
+	// 9. Single-flag CLI `config set --ttl=1h` and `--preauth-ttl=2h` stay synced with effective unified TTL
+	code, _, errCfg1 := runCmd(cliBin, []string{"config", "set", "--ttl=1h"})
+	if code != 0 {
+		t.Fatalf("config set --ttl=1h failed: code=%d err=%q", code, errCfg1)
+	}
+	_, stRaw1, _ := runCmd(cliBin, []string{"status", "--json", "--fast"})
+	var stTTL struct {
+		Config struct {
+			TTLSeconds        int64 `json:"ttl_seconds"`
+			PreauthTTLSeconds int64 `json:"preauth_ttl_seconds"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal([]byte(stRaw1), &stTTL); err != nil {
+		t.Fatalf("unmarshal status after --ttl=1h: %v", err)
+	}
+	if stTTL.Config.TTLSeconds != 3600 || stTTL.Config.PreauthTTLSeconds != 3600 {
+		t.Fatalf("single-flag --ttl=1h did not sync unified TTL: %+v", stTTL)
+	}
+	_, statusHuman1, _ := runCmd(cliBin, []string{"status", "--fast"})
+	if !strings.Contains(statusHuman1, "TTL (get):   1h0m0s") {
+		t.Fatalf("expected human status to reflect 1h0m0s unified TTL, got:\n%s", statusHuman1)
+	}
+
+	code, _, errCfg2 := runCmd(cliBin, []string{"config", "set", "--preauth-ttl=2h"})
+	if code != 0 {
+		t.Fatalf("config set --preauth-ttl=2h failed: code=%d err=%q", code, errCfg2)
+	}
+	_, stRaw2, _ := runCmd(cliBin, []string{"status", "--json", "--fast"})
+	if err := json.Unmarshal([]byte(stRaw2), &stTTL); err != nil {
+		t.Fatalf("unmarshal status after --preauth-ttl=2h: %v", err)
+	}
+	if stTTL.Config.TTLSeconds != 7200 || stTTL.Config.PreauthTTLSeconds != 7200 {
+		t.Fatalf("single-flag --preauth-ttl=2h did not sync unified TTL: %+v", stTTL)
+	}
+	_, statusHuman2, _ := runCmd(cliBin, []string{"status", "--fast"})
+	if !strings.Contains(statusHuman2, "TTL (get):   2h0m0s") {
+		t.Fatalf("expected human status to reflect 2h0m0s unified TTL, got:\n%s", statusHuman2)
+	}
 }
