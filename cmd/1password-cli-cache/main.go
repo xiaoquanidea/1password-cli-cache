@@ -1893,6 +1893,9 @@ func runConfig(client *cache.Client, args []string) int {
 				return 2
 			}
 			cfg.TTLSeconds = secs
+			if *preauthTTLStr == "" {
+				cfg.PreauthTTLSeconds = secs
+			}
 		}
 		if *listTTLStr != "" {
 			secs, err := config.ParseDurationSeconds(*listTTLStr)
@@ -1939,6 +1942,9 @@ func runConfig(client *cache.Client, args []string) int {
 				return 2
 			}
 			cfg.PreauthTTLSeconds = secs
+			if *ttlStr == "" {
+				cfg.TTLSeconds = secs
+			}
 		}
 		if *preauthKeepStr != "" {
 			v, err := strconv.ParseBool(*preauthKeepStr)

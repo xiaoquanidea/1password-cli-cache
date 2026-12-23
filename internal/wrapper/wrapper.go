@@ -471,7 +471,9 @@ func effectiveTTL(opts Options, cfg config.Config, decision classify.Decision) t
 	if decision.IsList {
 		return cfg.ListTTL()
 	}
-	return cfg.TTL()
+	// Return 0 so the daemon applies the unified cache duration (aligning to the
+	// active pre-auth snapshot's expiry when present, or the unified TTL otherwise).
+	return 0
 }
 
 func runPassthrough(opts Options) int {

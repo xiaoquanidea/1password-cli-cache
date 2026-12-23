@@ -228,7 +228,7 @@ struct CacheConfig: Codable, Equatable {
 
     static let defaultValue = CacheConfig(
         enabled: true,
-        ttlSeconds: 14400,
+        ttlSeconds: 28800,
         listTTLSeconds: 60,
         inflightTimeoutSeconds: 180,
         maxEntries: 512,
@@ -237,7 +237,7 @@ struct CacheConfig: Codable, Equatable {
         clearOnScreenLock: true,
         preauthScope: "work",
         preauthTTLSeconds: 28800,
-        preauthKeepOnLock: true,
+        preauthKeepOnLock: false,
         sshAgentEnabled: false,
         sshAgentMode: "match",
         knownOpVersion: ""
@@ -327,7 +327,7 @@ struct CachedItemSummary: Codable, Identifiable, Equatable {
         self.targetHint = try c.decodeIfPresent(String.self, forKey: .targetHint) ?? ""
         self.createdAt = createdAt
         self.expiresAt = try c.decodeIfPresent(String.self, forKey: .expiresAt) ?? ""
-        self.ttlSeconds = try c.decodeIfPresent(Int64.self, forKey: .ttlSeconds) ?? 14400
+        self.ttlSeconds = try c.decodeIfPresent(Int64.self, forKey: .ttlSeconds) ?? 28800
         self.remainingSeconds = try c.decodeIfPresent(Int64.self, forKey: .remainingSeconds) ?? 0
         self.sizeBytes = sizeBytes
     }
@@ -714,12 +714,50 @@ final class CacheService: ObservableObject {
         return snapCount + (status?.entries ?? 0)
     }
 
+    /// True when config is in the legacy split state (clear_on_screen_lock=true, preauth_keep_on_lock=true),
+    /// where screen lock preserves an active pre-auth snapshot while still shredding ad-hoc entries.
+    var isLegacyMixedLockPolicy: Bool {
+        config.clearOnScreenLock && config.preauthKeepOnLock
+    }
+
+    /// True when ad-hoc / non-snapshot cache entries survive screen lock (i.e. clear_on_screen_lock == false).
+    var onDemandSurvivesLock: Bool {
+        !config.clearOnScreenLock
+    }
+
+    /// Unified lock policy selection for the 2-option segmented control.
+    /// Returns nil only for the legacy mixed state so clicking either option migrates cleanly.
+    var unifiedKeepOnLock: Bool {
+        !config.clearOnScreenLock || config.preauthKeepOnLock
+    }
+
+    /// Effective lock-survival status for an active pre-auth snapshot.
+    func snapshotSurvivesLock(_ snap: SnapshotSummary) -> Bool {
+        !config.clearOnScreenLock || snap.keepOnLock
+    }
+
     var preauthQuickLabel: String {
         let dur = L10n.formatShortDuration(config.preauthTTLSeconds, en: isEnglish)
-        if config.preauthKeepOnLock {
+        if unifiedKeepOnLock {
             return t("\(dur) · 锁屏后继续生效", "\(dur) · stays active when locked")
         }
         return dur
+    }
+
+    func updateUnifiedDuration(_ secs: Int64) async {
+        let label = L10n.formatShortDuration(secs, en: isEnglish)
+        let hasActive = status?.snapshot?.active == true
+        let notice = hasActive
+            ? t("缓存有效时长已设为 \(label)（下次授权生效）", "Cache duration set to \(label) (applies next run)")
+            : t("缓存有效时长已设为 \(label)", "Cache duration set to \(label)")
+        await updateConfig(ttl: "\(secs)", preauthTTL: "\(secs)", notice: notice)
+    }
+
+    func updateUnifiedLockPolicy(keepOnLock: Bool) async {
+        let notice = keepOnLock
+            ? t("已设为锁屏后继续生效（到期自动清空）", "Set to stay active while locked (auto-clears on expiry)")
+            : t("已设为锁屏或休眠时立即清空全部缓存", "Set to clear all cached secrets immediately on lock or sleep")
+        await updateConfig(clearOnLock: !keepOnLock, preauthKeepOnLock: keepOnLock, notice: notice)
     }
 
     init() {
@@ -913,7 +951,7 @@ final class CacheService: ObservableObject {
                     let displayMsg = isCancelled ? t("已取消指纹授权", "Fingerprint prompt cancelled") : localizeDaemonText(errMsg)
                     showFeedback(displayMsg, isError: !isCancelled)
                 } else if let snap = decoded.snapshot, snap.active {
-                    let lockHint = snap.keepOnLock ? t("，锁屏期间保留", ", kept across screen lock") : ""
+                    let lockHint = (!decoded.config.clearOnScreenLock || snap.keepOnLock) ? t("，锁屏期间保留", ", kept across screen lock") : ""
                     showFeedback(
                         t("提前授权完成：已缓存 \(snap.itemCount) 条密码\(lockHint)", "Pre-Auth ready: \(snap.itemCount) items cached\(lockHint)"),
                         isError: false
@@ -1282,7 +1320,7 @@ final class CacheService: ObservableObject {
             ttl: "\(config.preauthTTLSeconds)",
             vault: vault,
             tags: tags,
-            keepOnLock: config.preauthKeepOnLock,
+            keepOnLock: unifiedKeepOnLock,
             full: full
         )
     }

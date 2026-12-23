@@ -89,11 +89,18 @@ func TestPreauthExtendedTTLUpTo7Days(t *testing.T) {
 	if clamped.PreauthTTLSeconds != MaxPreauthTTLSeconds {
 		t.Fatalf("expected clamped preauth TTL=%d, got %d", MaxPreauthTTLSeconds, clamped.PreauthTTLSeconds)
 	}
-	// On-demand single-item TTL remains capped at 24h.
+	// Unified on-demand TTL also supports up to 7 days and rejects >7d.
 	c2 := Default()
 	c2.TTLSeconds = 3 * 24 * 3600
+	if err := c2.Validate(); err != nil {
+		t.Fatalf("3-day unified TTL should be valid: %v", err)
+	}
+	c2.TTLSeconds = 10 * 24 * 3600
 	if err := c2.Validate(); err == nil {
-		t.Fatal("expected >24h single-item TTL to fail validation")
+		t.Fatal("expected >7d TTL to fail validation")
+	}
+	if clamped2 := c2.Clamp(); clamped2.TTLSeconds != MaxTTLSeconds {
+		t.Fatalf("expected clamped TTL=%d, got %d", MaxTTLSeconds, clamped2.TTLSeconds)
 	}
 }
 

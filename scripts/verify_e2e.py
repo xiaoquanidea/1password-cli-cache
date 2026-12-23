@@ -615,18 +615,23 @@ class Runner:
                 return "GitLab removed, Prod DB hits RAM, incomplete item list falls back to real op"
             self.check("Single-item surgical removal + incomplete snapshot item-list fallback", t_delete_index)
 
-            # 8. On-demand entry cache + single-entry delete
+            # 8. On-demand entry cache (aligned to active snapshot expiry) + single-entry delete
             def t_ondemand_delete():
                 st, raw = self.status_json(fast=True)
                 assert len(st["items"]) >= 1, f"expected on-demand item from previous read: {st['items']}"
+                read_items = [it for it in st["items"] if it["summary"] == "op read"]
+                assert read_items, f"expected op read on-demand entry: {st['items']}"
+                assert read_items[0]["expires_at"] == st["snapshot"]["expires_at"], (
+                    f"on-demand read should align with snapshot expiry: {read_items[0]['expires_at']} != {st['snapshot']['expires_at']}"
+                )
                 self.export_payload("05_with_ondemand_and_index", raw)
                 entry_id = st["items"][0]["id"]
                 p = self.cli(["delete", entry_id])
                 assert p.returncode == 0
                 st2, _ = self.status_json(fast=True)
                 assert all(it["id"] != entry_id for it in st2["items"])
-                return f"deleted {entry_id}"
-            self.check("On-demand entry single delete", t_ondemand_delete)
+                return f"aligned expiry + deleted {entry_id}"
+            self.check("On-demand entry expiry alignment + single delete", t_ondemand_delete)
 
             # 9. Screen-lock: keep-on-lock shreds on-demand entries while preserving snapshot; clear_on_lock=false respected
             def t_lock_policy():
