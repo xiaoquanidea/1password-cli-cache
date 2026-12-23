@@ -57,7 +57,7 @@ const (
 	flagValue
 )
 
-// globalSafeFlags are official op 2.43.0 global flags safe to include in cached reads.
+// globalSafeFlags are official op 2.44.0 global flags safe to include in cached reads.
 var globalSafeFlags = map[string]flagKind{
 	"--account":        flagValue,
 	"--config":         flagValue,
@@ -172,6 +172,7 @@ var explicitReadOnlyPassthrough = map[string]bool{
 	"item share":                true,
 	"environment read":          true,
 	"environment list":          true,
+	"environment get":           true,
 }
 
 var knownReadOnlySubcommands = map[string]bool{
@@ -212,6 +213,8 @@ var mutatingSubcommands = map[string]bool{
 	"append":     true,
 	"init":       true,
 	"clear":      true,
+	"configure":  true,
+	"provision":  true,
 }
 
 // Analyze inspects args and env and returns a full Decision.
@@ -355,8 +358,9 @@ func Analyze(args []string, env []string) Decision {
 			}
 		}
 		if !knownReadOnlySubcommands[sub] {
-			// Handle known 3-word read-only commands in op 2.43.0 (e.g. `op vault user list`,
-			// `op vault group list`, `op group user list`, `op connect server list`, `op connect token list`)
+			// Handle known 3-word read-only commands in op 2.44.0 / 2.45-beta (e.g. `op vault user list`,
+			// `op vault group list`, `op group user list`, `op connect server list`, `op connect token list`,
+			// `op environment secret get`, `op environment secret list`)
 			// so they pass through without wiping an active cache/snapshot.
 			if isNestedReadOnlyThreeWord(cmd, sub, args[subIdx+1:]) {
 				return Decision{Action: ActionPassthrough, CmdKey: pair, Summary: "op " + pair}
@@ -596,7 +600,8 @@ func isTruthyFlagVal(v string) bool {
 func isNestedReadOnlyThreeWord(cmd, sub string, rest []string) bool {
 	validNested := (cmd == "vault" && (sub == "user" || sub == "group")) ||
 		(cmd == "group" && sub == "user") ||
-		(cmd == "connect" && (sub == "server" || sub == "token" || sub == "vault" || sub == "group"))
+		(cmd == "connect" && (sub == "server" || sub == "token" || sub == "vault" || sub == "group")) ||
+		(cmd == "environment" && sub == "secret")
 	if !validNested {
 		return false
 	}
@@ -607,8 +612,26 @@ func isNestedReadOnlyThreeWord(cmd, sub string, rest []string) bool {
 		}
 		if strings.HasPrefix(a, "-") {
 			name, hasEq := splitFlagName(a)
-			if kind, ok := globalSafeFlags[name]; ok && kind == flagValue && !hasEq {
-				i++
+			if name == "--debug" {
+				continue
+			}
+			if kind, ok := globalSafeFlags[name]; ok {
+				if kind == flagValue && !hasEq {
+					i++
+				}
+				continue
+			}
+			if cmd == "environment" && sub == "secret" && name == "--environment" {
+				if !hasEq {
+					i++
+				}
+				continue
+			}
+			// Unknown flag before the 3rd subcommand: if it has '=', it cannot swallow
+			// the next token; otherwise return false conservatively so a flag value
+			// like `--unknown list` can never mask a mutating subcommand.
+			if !hasEq {
+				return false
 			}
 			continue
 		}

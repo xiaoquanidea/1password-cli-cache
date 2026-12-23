@@ -58,9 +58,37 @@ func TestClassify(t *testing.T) {
 		{"plugin run passthrough", []string{"plugin", "run", "--", "aws", "sts", "get-caller-identity"}, nil, ActionPassthrough},
 		{"service-account ratelimit passthrough", []string{"service-account", "ratelimit"}, nil, ActionPassthrough},
 		{"document get passthrough", []string{"document", "get", "mydoc"}, nil, ActionPassthrough},
+		{"environment list passthrough", []string{"environment", "list"}, nil, ActionPassthrough},
+		{"environment ls passthrough", []string{"environment", "ls"}, nil, ActionPassthrough},
+		{"environment get passthrough", []string{"environment", "get", "Staging"}, nil, ActionPassthrough},
+		{"environment read passthrough", []string{"environment", "read", "Staging"}, nil, ActionPassthrough},
+		{"environment secret list passthrough", []string{"environment", "secret", "list", "Staging", "--format=dotenv", "--reveal"}, nil, ActionPassthrough},
+		{"environment secret ls passthrough", []string{"environment", "secret", "ls", "Staging"}, nil, ActionPassthrough},
+		{"environment secret get passthrough", []string{"environment", "secret", "get", "API_KEY", "--environment", "Staging", "--reveal"}, nil, ActionPassthrough},
+		{"environment secret flag before subcmd get", []string{"environment", "secret", "--environment", "Staging", "get", "API_KEY"}, nil, ActionPassthrough},
+		{"environment secret eq flag before subcmd list", []string{"environment", "secret", "--environment=Staging", "list"}, nil, ActionPassthrough},
+		{"environment secret global flag before subcmd list", []string{"environment", "secret", "--format", "json", "list", "Staging"}, nil, ActionPassthrough},
+		{"environment secret env named list before delete must mutate", []string{"environment", "secret", "--environment", "list", "delete", "API_KEY"}, nil, ActionMutate},
+		{"environment secret create mutate", []string{"environment", "secret", "create", "--environment", "Staging", "--name", "API_KEY", "--value", "secret"}, nil, ActionMutate},
+		{"environment secret edit mutate", []string{"environment", "secret", "edit", "API_KEY", "--environment", "Staging"}, nil, ActionMutate},
+		{"environment secret delete mutate", []string{"environment", "secret", "delete", "API_KEY", "--environment", "Staging"}, nil, ActionMutate},
+		{"environment create mutate", []string{"environment", "create", "Staging"}, nil, ActionMutate},
+		{"environment edit mutate", []string{"environment", "edit", "Staging", "--name", "Prod"}, nil, ActionMutate},
+		{"environment delete mutate", []string{"environment", "delete", "Staging"}, nil, ActionMutate},
+		{"vault user list passthrough", []string{"vault", "user", "list", "Private"}, nil, ActionPassthrough},
+		{"vault user unknown flag value list before revoke must mutate", []string{"vault", "user", "--unknown-flag", "list", "revoke", "--vault", "Private", "--user", "alice"}, nil, ActionMutate},
+		{"run --environment passthrough", []string{"run", "--environment", "env123", "--", "env"}, nil, ActionPassthrough},
+		{"inject --strict passthrough", []string{"inject", "--strict", "--no-warning", "-i", "in.tpl"}, nil, ActionPassthrough},
 
 		{"signin mutate", []string{"signin", "--account", "work"}, nil, ActionMutate},
 		{"signout mutate", []string{"signout"}, nil, ActionMutate},
+		{"provisioning configure mutate", []string{"provisioning", "configure"}, nil, ActionMutate},
+		{"user provision mutate", []string{"user", "provision", "--name", "Alice", "--email", "alice@example.com"}, nil, ActionMutate},
+		{"user suspend mutate", []string{"user", "suspend", "alice"}, nil, ActionMutate},
+		{"user reactivate mutate", []string{"user", "reactivate", "alice"}, nil, ActionMutate},
+		{"user delete mutate", []string{"user", "delete", "alice"}, nil, ActionMutate},
+		{"vault edit mutate", []string{"vault", "edit", "Private", "--name", "Work"}, nil, ActionMutate},
+		{"connect token create mutate", []string{"connect", "token", "create", "ci-token", "--server", "prod", "--vault", "Private"}, nil, ActionMutate},
 		{"item edit mutate", []string{"item", "edit", "foo", "password=bar"}, nil, ActionMutate},
 		{"item edit mutate even with OP_NO_CACHE", []string{"item", "edit", "foo", "password=bar"}, []string{"OP_NO_CACHE=1"}, ActionMutate},
 		{"item delete mutate even with --debug", []string{"item", "delete", "foo", "--debug"}, nil, ActionMutate},
@@ -141,6 +169,10 @@ func TestSummaryNeverLeaksUnknownFlagArgs(t *testing.T) {
 	s := Summary([]string{"--unknown-flag", "super-secret-value", "item", "get", "foo"})
 	if s != "op" {
 		t.Fatalf("Summary leaked unknown flag arg: got %q", s)
+	}
+	envSummary := Summary([]string{"environment", "secret", "get", "SUPER_SECRET_KEY", "--environment", "ProdEnv", "--reveal"})
+	if envSummary != "op environment secret" {
+		t.Fatalf("Summary for environment secret should be non-sensitive, got %q", envSummary)
 	}
 }
 

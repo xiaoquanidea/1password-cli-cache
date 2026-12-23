@@ -734,3 +734,96 @@ func TestEffectiveTTLUnifiedAndOverrides(t *testing.T) {
 		t.Fatalf("expected explicit opts.TTL=5m to take highest precedence, got %v", got)
 	}
 }
+
+func TestWrapperEnvironmentSecretAndProvisioningCompat(t *testing.T) {
+	realBin, counterPath := makeFakeOp(t)
+	sock := shortTempSock(t)
+	d := cache.NewDaemon(sock, 10*time.Minute)
+	if err := d.Start(); err != nil {
+		t.Fatalf("Start daemon: %v", err)
+	}
+	defer d.Stop()
+
+	client := cache.NewClient(sock)
+	cfg := config.Default()
+
+	item1 := []byte(`{"id":"i1","title":"Stable App","version":1,"vault":{"id":"v1","name":"Personal"},"category":"LOGIN","fields":[{"id":"password","label":"password","value":"snap-pass"}]}`)
+	if _, err := client.PutSnapshot(&vaultindex.SnapshotPayload{
+		Scope:      "work",
+		ScopeLabel: "工作与开发全量",
+		Categories: []string{"Login"},
+		TTLSeconds: 3600,
+		KeepOnLock: true,
+		VaultsRaw:  []byte(`[{"id":"v1","name":"Personal"}]`),
+		ItemSummaries: []vaultindex.ItemMeta{
+			{ID: "i1", Title: "Stable App", VaultID: "v1", VaultName: "Personal", Category: "LOGIN", Version: 1, SummaryJSON: []byte(`{"id":"i1","title":"Stable App","vault":{"id":"v1","name":"Personal"},"category":"LOGIN","version":1}`)},
+		},
+		ItemFullJSONs: map[string][]byte{"i1": item1},
+	}); err != nil {
+		t.Fatalf("PutSnapshot: %v", err)
+	}
+
+	runOp := func(args []string) (int, string) {
+		t.Helper()
+		var out, errBuf bytes.Buffer
+		code := Run(Options{
+			RealBin: realBin,
+			Args:    args,
+			Env:     os.Environ(),
+			Stdout:  &out,
+			Stderr:  &errBuf,
+			Client:  client,
+			Config:  &cfg,
+			TTL:     10 * time.Minute,
+		})
+		return code, out.String()
+	}
+
+	// Warm on-demand cache (1 upstream call).
+	code, out1 := runOp([]string{"item", "get", "gitlab", "--format", "json"})
+	if code != 0 || readCount(t, counterPath) != 1 {
+		t.Fatalf("warm on-demand cache failed: code=%d count=%d", code, readCount(t, counterPath))
+	}
+
+	// Read-only op 2.43+/2.44/2.45-beta environment queries pass through to real op
+	// and MUST NOT wipe active preauth snapshot or on-demand cache.
+	readOnlyEnvCmds := [][]string{
+		{"environment", "get", "Staging"},
+		{"environment", "secret", "list", "Staging", "--format=dotenv", "--reveal"},
+		{"environment", "secret", "get", "API_KEY", "--environment", "Staging", "--reveal"},
+	}
+	for _, args := range readOnlyEnvCmds {
+		if c, _ := runOp(args); c != 0 {
+			t.Fatalf("read-only %v failed: code=%d", args, c)
+		}
+	}
+	callsAfterEnvReads := readCount(t, counterPath)
+	if callsAfterEnvReads != 1+len(readOnlyEnvCmds) {
+		t.Fatalf("expected %d upstream calls after passthrough env reads, got %d", 1+len(readOnlyEnvCmds), callsAfterEnvReads)
+	}
+
+	// Verify both on-demand entry AND preauth snapshot are still served with 0 extra upstream calls.
+	code, out2 := runOp([]string{"item", "get", "gitlab", "--format", "json"})
+	if code != 0 || out2 != out1 || readCount(t, counterPath) != callsAfterEnvReads {
+		t.Fatalf("on-demand cache should remain intact after environment secret reads: code=%d count=%d", code, readCount(t, counterPath))
+	}
+	code, snapOut := runOp([]string{"read", "op://Personal/Stable App/password"})
+	if code != 0 || strings.TrimSpace(snapOut) != "snap-pass" || readCount(t, counterPath) != callsAfterEnvReads {
+		t.Fatalf("preauth snapshot should remain intact after environment secret reads: code=%d out=%q count=%d", code, snapOut, readCount(t, counterPath))
+	}
+
+	// Mutating op 2.44.0 command (`op provisioning configure`) MUST invalidate cache & snapshot.
+	if c, _ := runOp([]string{"provisioning", "configure"}); c != 0 {
+		t.Fatalf("provisioning configure failed: code=%d", c)
+	}
+	st, err := client.Status()
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if st.Snapshot != nil && st.Snapshot.Active {
+		t.Fatalf("expected provisioning configure to clear active snapshot")
+	}
+	if st.Entries != 0 {
+		t.Fatalf("expected provisioning configure to clear on-demand entries, got %d", st.Entries)
+	}
+}
