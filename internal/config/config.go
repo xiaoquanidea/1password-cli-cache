@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	DefaultTTLSeconds             = 4 * 3600        // 4h for get/read
+	DefaultTTLSeconds             = 8 * 3600        // 8h unified cache duration (matches pre-auth default)
 	DefaultListTTLSeconds         = 60              // 60s for list/whoami
 	DefaultInflightTimeoutSeconds = 180             // 3m
 	DefaultMaxEntries             = 512
@@ -24,7 +24,7 @@ const (
 	DefaultSSHAgentMode           = "match"  // "match" (OpenSSH Match exec) or "direct" (Host * compatible with tssh)
 
 	MinTTLSeconds             = 60
-	MaxTTLSeconds             = 24 * 3600
+	MaxTTLSeconds             = 7 * 24 * 3600 // 7d unified max cache duration
 	MaxPreauthTTLSeconds      = 7 * 24 * 3600 // 7d for long-running unattended tasks
 	MinListTTLSeconds         = 10
 	MaxListTTLSeconds         = 3600

@@ -221,7 +221,7 @@ struct PopoverView: View {
                 Divider().opacity(0.28)
                 VStack(alignment: .leading, spacing: 5) {
                     HStack {
-                        Text(snap.keepOnLock
+                        Text(service.snapshotSurvivesLock(snap)
                             ? service.t("提前授权 · 锁屏后继续生效", "Pre-Auth · Kept when locked")
                             : service.t("提前授权倒计时", "Pre-Auth Countdown"))
                             .font(.system(size: 11, weight: .medium))
@@ -337,12 +337,12 @@ struct PopoverView: View {
         .frame(height: 4.5)
     }
 
-    // MARK: - Quick Preauth Duration Selector
+    // MARK: - Quick Unified Cache Duration Selector
 
     private var quickTTLSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(service.t("提前授权有效时长", "Pre-Auth Duration"))
+                Text(service.t("缓存有效时长", "Cache Duration"))
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -351,18 +351,13 @@ struct PopoverView: View {
                     .foregroundStyle(.tertiary)
             }
             .padding(.horizontal, 2)
-            .help(service.t("设置点击「一键提前授权」后的有效时长；修改后从下次授权起生效", "Duration for Pre-Authorize sessions; applies on the next authorization"))
+            .help(service.t("提前授权与按需单条缓存共用此时长；修改后从下次授权起生效", "Shared by Pre-Auth and on-demand reads; applies on the next authorization"))
 
             TahoeSegmentedControl(
                 selection: Binding(
                     get: { service.config.preauthTTLSeconds },
                     set: { secs in
-                        let label = preauthPresetLabel(for: secs)
-                        let hasActive = service.status?.snapshot?.active == true
-                        let notice = hasActive
-                            ? service.t("提前授权时长已设为 \(label)（下次授权生效）", "Pre-Auth duration set to \(label) (applies next run)")
-                            : service.t("提前授权时长已设为 \(label)", "Pre-Auth duration set to \(label)")
-                        Task { await service.updateConfig(preauthTTL: "\(secs)", notice: notice) }
+                        Task { await service.updateUnifiedDuration(secs) }
                     }
                 ),
                 options: [
@@ -500,7 +495,9 @@ struct PopoverView: View {
             return service.t("SSH 未载入密钥 · 需提前授权", "SSH 0 keys · Pre-Auth needed")
         }
         if service.status?.running == true {
-            return service.config.clearOnScreenLock ? service.t("运行中 · 锁屏立即清空", "Running · clears on lock") : service.t("运行中", "Running")
+            return service.unifiedKeepOnLock
+                ? service.t("运行中 · 锁屏后继续生效", "Running · kept on lock")
+                : service.t("运行中 · 锁屏立即清空", "Running · clears on lock")
         }
         return service.t("待机中 · 调用 op 时自动启动", "Standby · starts on demand")
     }
@@ -511,18 +508,6 @@ struct PopoverView: View {
         let total = h + m
         guard total > 0 else { return "--" }
         return String(format: "%.0f%%", Double(h) / Double(total) * 100.0)
-    }
-
-    private func preauthPresetLabel(for secs: Int64) -> String {
-        switch secs {
-        case 14400: return "4h"
-        case 28800: return "8h"
-        case 43200: return "12h"
-        case 86400: return "24h"
-        case 259200: return service.t("3 天", "3d")
-        case 604800: return service.t("7 天", "7d")
-        default: return "\(secs)s"
-        }
     }
 
     private func formatShortDuration(_ secs: Int64) -> String {

@@ -777,3 +777,165 @@ func TestItemEditOutOfScopeAndBudgetGuard(t *testing.T) {
 	}
 	client.Abort("k-list-after-huge", tokList)
 }
+
+func TestOnDemandAlignsToActiveSnapshotAndUnifiedTTL(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "opcs-utl-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "d.sock")
+
+	cfg := config.Default()
+	cfg.TTLSeconds = 12 * 3600           // simulate legacy mismatched config
+	cfg.PreauthTTLSeconds = 3 * 24 * 3600 // 3 days unified duration
+	d := NewDaemonWithConfig(sock, cfg)
+	if err := d.Start(); err != nil {
+		t.Fatalf("start daemon: %v", err)
+	}
+	defer d.Stop()
+
+	client := NewClient(sock)
+	vaultsRaw := []byte(`[{"id":"v1","name":"Personal"}]`)
+	item1 := []byte(`{"id":"i1","title":"GitLab","vault":{"id":"v1","name":"Personal"},"category":"LOGIN","fields":[{"id":"password","label":"password","value":"tok-1"}]}`)
+
+	// 1. Install active 2-day snapshot.
+	snapSum, err := client.PutSnapshot(&vaultindex.SnapshotPayload{
+		Scope:         vaultindex.ScopeWork,
+		ScopeLabel:    vaultindex.ScopeDisplayName(vaultindex.ScopeWork),
+		Categories:    vaultindex.PresetCategories(vaultindex.ScopeWork),
+		TTLSeconds:    2 * 24 * 3600,
+		KeepOnLock:    true,
+		VaultsRaw:     vaultsRaw,
+		ItemSummaries: []vaultindex.ItemMeta{{ID: "i1", Title: "GitLab", VaultID: "v1", VaultName: "Personal", Category: "LOGIN"}},
+		ItemFullJSONs: map[string][]byte{"i1": item1},
+	})
+	if err != nil || !snapSum.Active {
+		t.Fatalf("PutSnapshot: sum=%+v err=%v", snapSum, err)
+	}
+
+	// 2. On-demand secret read with TTL=0 MUST align to active snapshot's exact expiry.
+	res, _, tok, err := client.Acquire("k-align-snap")
+	if err != nil || res != AcquireMiss {
+		t.Fatalf("Acquire k-align-snap: res=%v err=%v", res, err)
+	}
+	if err := client.PutWithHint("k-align-snap", tok, 0, []byte("extra-secret"), "op read", "Extra"); err != nil {
+		t.Fatalf("PutWithHint k-align-snap: %v", err)
+	}
+
+	// 3. Explicit short TTL (e.g. list_ttl=60s) MUST keep its own short TTL.
+	resL, _, tokL, err := client.Acquire("k-short-list")
+	if err != nil || resL != AcquireMiss {
+		t.Fatalf("Acquire k-short-list: res=%v err=%v", resL, err)
+	}
+	if err := client.PutWithHint("k-short-list", tokL, 60*time.Second, []byte("[]"), "op item list", "共 0 项"); err != nil {
+		t.Fatalf("PutWithHint k-short-list: %v", err)
+	}
+
+	st, err := client.Status()
+	if err != nil || len(st.Items) != 2 {
+		t.Fatalf("Status: items=%d err=%v", len(st.Items), err)
+	}
+	var aligned, shortList *CachedItemSummary
+	for i := range st.Items {
+		switch st.Items[i].Summary {
+		case "op read":
+			aligned = &st.Items[i]
+		case "op item list":
+			shortList = &st.Items[i]
+		}
+	}
+	if aligned == nil || shortList == nil {
+		t.Fatalf("expected both aligned and shortList items, got %+v", st.Items)
+	}
+	if aligned.ExpiresAt != st.Snapshot.ExpiresAt {
+		t.Fatalf("on-demand entry did not align with snapshot expiry: entry=%s snap=%s", aligned.ExpiresAt, st.Snapshot.ExpiresAt)
+	}
+	if shortList.TTLSeconds != 60 || shortList.RemainingSeconds > 60 {
+		t.Fatalf("explicit short list TTL was not preserved: %+v", shortList)
+	}
+
+	// 4. After clearing snapshot (no active snapshot), TTL=0 uses unified PreauthTTLSeconds (3d).
+	if _, err := client.ClearWithReason("manual"); err != nil {
+		t.Fatalf("Clear: %v", err)
+	}
+	res2, _, tok2, err := client.Acquire("k-no-snap")
+	if err != nil || res2 != AcquireMiss {
+		t.Fatalf("Acquire k-no-snap: res=%v err=%v", res2, err)
+	}
+	if err := client.PutWithHint("k-no-snap", tok2, 0, []byte("standalone"), "op read", "Standalone"); err != nil {
+		t.Fatalf("PutWithHint k-no-snap: %v", err)
+	}
+	st2, err := client.Status()
+	if err != nil || len(st2.Items) != 1 {
+		t.Fatalf("Status after clear: %+v err=%v", st2, err)
+	}
+	if st2.Items[0].TTLSeconds != 3*24*3600 {
+		t.Fatalf("expected unified 3d TTL without active snapshot, got %d", st2.Items[0].TTLSeconds)
+	}
+}
+
+func TestReloadConfigSyncsActiveSnapshotKeepOnLock(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "opcs-locksync-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	cfgPath := filepath.Join(dir, "config.json")
+	t.Setenv("OP_CACHE_CONFIG", cfgPath)
+
+	cfg := config.Default()
+	cfg.ClearOnScreenLock = false
+	cfg.PreauthKeepOnLock = true
+	if err := config.SaveTo(cfgPath, cfg); err != nil {
+		t.Fatalf("SaveTo: %v", err)
+	}
+
+	sock := filepath.Join(dir, "d.sock")
+	d := NewDaemonWithConfig(sock, cfg)
+	if err := d.Start(); err != nil {
+		t.Fatalf("start daemon: %v", err)
+	}
+	defer d.Stop()
+
+	client := NewClient(sock)
+	vaultsRaw := []byte(`[{"id":"v1","name":"Personal"}]`)
+	item1 := []byte(`{"id":"i1","title":"GitLab","vault":{"id":"v1","name":"Personal"},"category":"LOGIN","fields":[{"id":"password","label":"password","value":"tok-1"}]}`)
+
+	if _, err := client.PutSnapshot(&vaultindex.SnapshotPayload{
+		Scope:         vaultindex.ScopeWork,
+		ScopeLabel:    vaultindex.ScopeDisplayName(vaultindex.ScopeWork),
+		Categories:    vaultindex.PresetCategories(vaultindex.ScopeWork),
+		TTLSeconds:    3600,
+		KeepOnLock:    true,
+		VaultsRaw:     vaultsRaw,
+		ItemSummaries: []vaultindex.ItemMeta{{ID: "i1", Title: "GitLab", VaultID: "v1", VaultName: "Personal", Category: "LOGIN"}},
+		ItemFullJSONs: map[string][]byte{"i1": item1},
+	}); err != nil {
+		t.Fatalf("PutSnapshot: %v", err)
+	}
+
+	// Switch unified lock policy to "clear immediately on lock" and reload config.
+	cfg.ClearOnScreenLock = true
+	cfg.PreauthKeepOnLock = false
+	if err := config.SaveTo(cfgPath, cfg); err != nil {
+		t.Fatalf("SaveTo updated: %v", err)
+	}
+	st, err := client.ReloadConfig()
+	if err != nil {
+		t.Fatalf("ReloadConfig: %v", err)
+	}
+	if st.Snapshot == nil || !st.Snapshot.Active || st.Snapshot.KeepOnLock {
+		t.Fatalf("expected active snapshot keep_on_lock to flip to false immediately, got %+v", st.Snapshot)
+	}
+
+	// Screen lock MUST now shred the active snapshot immediately without needing re-preauth.
+	cleared, err := client.ClearWithSource("锁屏/休眠自动清空", "screen_lock")
+	if err != nil || cleared != 1 {
+		t.Fatalf("expected screen_lock to shred snapshot immediately, cleared=%d err=%v", cleared, err)
+	}
+	stAfter, err := client.Status()
+	if err != nil || (stAfter.Snapshot != nil && stAfter.Snapshot.Active) {
+		t.Fatalf("expected snapshot shredded after screen_lock, got %+v", stAfter.Snapshot)
+	}
+}

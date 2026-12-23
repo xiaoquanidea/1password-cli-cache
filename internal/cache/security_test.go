@@ -28,7 +28,7 @@ func TestDaemonSecurityTTLClampAndTotalBytesEviction(t *testing.T) {
 
 	c := NewClient(sock)
 
-	// 1. TTL clamp: attempting 99999999s must be clamped to <= config.MaxTTLSeconds (86400s).
+	// 1. TTL clamp: attempting 99999999s must be clamped to <= config.MaxTTLSeconds (7d).
 	res, _, tok, err := c.Acquire("ttl-clamp-key")
 	if err != nil || res != AcquireMiss {
 		t.Fatalf("Acquire: res=%v err=%v", res, err)

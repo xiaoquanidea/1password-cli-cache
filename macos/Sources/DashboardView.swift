@@ -72,7 +72,6 @@ struct DashboardView: View {
 
     // Advanced parameters disclosure in Settings (collapsed by default)
     @State private var showAdvancedSettings: Bool = false
-    @State private var customTTLInput: String = ""
     @State private var showCleanupConfirm: Bool = false
 
     @Namespace private var sidebarGlassNS
@@ -801,13 +800,8 @@ struct DashboardView: View {
     }
 
     private var lockStatusTile: some View {
-        let isProtected = lockPolicyIsProtected
-        let dotColor: Color = {
-            if service.status?.snapshot?.active == true && service.status?.snapshot?.keepOnLock == true {
-                return .accentColor
-            }
-            return isProtected ? .green : .secondary.opacity(0.5)
-        }()
+        let keepsOnLock = effectiveKeepOnLock
+        let dotColor: Color = keepsOnLock ? .accentColor : .green
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center) {
@@ -815,7 +809,7 @@ struct DashboardView: View {
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Image(systemName: isProtected ? "lock.shield" : "lock.open")
+                Image(systemName: keepsOnLock ? "lock.open" : "lock.shield")
                     .font(.system(size: 12))
                     .foregroundStyle(.tertiary)
             }
@@ -1202,7 +1196,7 @@ struct DashboardView: View {
                                     Text(service.t("\(snap.itemCount) 条 · \(localizedScope)", "\(snap.itemCount) items · \(localizedScope)"))
                                         .font(.system(size: 12, weight: .medium))
                                         .monospacedDigit()
-                                    if snap.keepOnLock {
+                                    if service.snapshotSurvivesLock(snap) {
                                         quietTag(service.t("锁屏后继续生效", "Kept on lock"))
                                     }
                                     Spacer()
@@ -1259,19 +1253,19 @@ struct DashboardView: View {
                             insetDivider
 
                             settingsRow(
-                                title: service.t("提前授权有效时长", "Pre-Auth Duration"),
+                                title: service.t("缓存有效时长", "Cache Duration"),
                                 subtitle: service.config.preauthTTLSeconds >= 86400
-                                    ? service.t("适合个人受控机器跨夜/多天长时任务，不用时可随时点「立即清空」", "Ideal for overnight or multi-day tasks on trusted personal Macs; clear anytime")
-                                    : service.t("点「一键提前授权」后，这整批密码一共能用多久，到期自动销毁", "How long the pre-authorized batch stays in encrypted RAM before auto-shredding"),
+                                    ? service.t("提前授权与按需单条缓存共用此时长；适合受控个人电脑长时任务，随时可清空", "Shared by Pre-Auth and on-demand reads; ideal for long tasks on personal Macs, clear anytime")
+                                    : service.t("提前授权与按需单条缓存共用此时长，到期自动销毁（与「设置」同步）", "Shared by Pre-Auth and on-demand reads; auto-shreds on expiry (synced with Settings)"),
                                 hint: service.t(
-                                    "只管「一键提前授权」载入的那整批密码与 SSH 密钥（最长支持 7 天）。\n\n• 日常办公推荐 8 小时；跨夜或多天挂机跑 AI / 构建任务可选 24 小时、3 天或 7 天。\n• 快到期前 15 分钟会发系统通知，再点一下授权会自动增量续期，约 1 秒完成。\n\n它和设置页里的「临时单条保留时长」分开计算、互不影响。",
-                                    "Controls the lifetime of the pre-authorized secret batch & SSH keys (up to 7 days).\n\n• 8 hours is recommended for daily work; choose 24h, 3d, or 7d for long-running builds/agents.\n• You'll receive a macOS notification 15 minutes before expiry to renew in ~1s.\n\nTracked independently from the on-demand single-item TTL in Settings."
+                                    "统一控制所有已缓存密码与 SSH 密钥的有效期（最长 7 天），与「设置」页和菜单栏完全同步。\n\n• 提前授权生效期间，脚本顺手按需读到的单条密码会自动对齐同一过期时间，跟着整体一起销毁。\n• 未提前授权时的单条缓存同样遵循此时长。\n• 快到期前 15 分钟会发系统通知，再点一下授权约 1 秒即可增量续期。",
+                                    "Single unified duration for all cached secrets and SSH keys (up to 7 days), synced across Settings and Menu Bar.\n\n• Ad-hoc single-item reads during an active Pre-Auth session automatically expire together with the batch.\n• You'll receive a notification 15 minutes before expiry to renew in ~1s."
                                 )
                             ) {
                                 Picker("", selection: Binding(
                                     get: { service.config.preauthTTLSeconds },
                                     set: { secs in
-                                        Task { await service.updateConfig(preauthTTL: "\(secs)") }
+                                        Task { await service.updateUnifiedDuration(secs) }
                                     }
                                 )) {
                                     Text(service.t("4 小时", "4 hours")).tag(Int64(14400))
@@ -1294,21 +1288,28 @@ struct DashboardView: View {
                             insetDivider
 
                             settingsRow(
-                                title: service.t("锁屏后仍允许后台脚本读取", "Keep Active While Screen Locked"),
-                                subtitle: service.t("离开电脑让 AI 或脚本继续运行时开启；到点会自动清空，关闭后锁屏立即清空", "Allow unattended scripts or AI agents to keep running when locked; auto-shreds on expiry"),
+                                title: service.t("锁屏或休眠时", "On Lock or Sleep"),
+                                subtitle: service.unifiedKeepOnLock
+                                    ? service.t("离开电脑锁屏期间允许 AI 或后台脚本继续读取，到期自动清空（与「设置」同步）", "Allows scripts and AI tools to keep reading while locked until expiry (synced with Settings)")
+                                    : service.t("电脑锁屏或休眠时立即清空全部缓存，下次调用需重新按指纹（与「设置」同步）", "Shreds all cached secrets immediately on lock or sleep (synced with Settings)"),
                                 hint: service.t(
-                                    "开启后，Mac 锁屏期间这批提前授权依然有效（适合挂机跑长任务），到点会自动销毁；但平时零散查出来的临时单条缓存，锁屏时依然会立刻清空。\n\n关闭后，锁屏会连同这批提前授权一起立刻清空。",
-                                    "When enabled, the pre-authorized batch survives screen lock until its TTL expires (great for unattended runs), while ad-hoc single-item cache still clears immediately on lock.\n\nWhen disabled, locking your Mac shreds everything immediately."
+                                    "与「设置」页共用同一个锁屏策略，切换后对当前已生效缓存立即生效：\n• 立即清空：Mac 锁屏、合盖休眠、屏保或切换用户时，1 毫秒内彻底擦除内存缓存与密钥。\n• 继续生效：锁屏期间保留缓存供后台 AI / 脚本读取，到点自动清空。",
+                                    "Unified lock policy synced with Settings; takes effect immediately even for active caches:\n• Clear Now: shreds all RAM secrets and rotates keys in <1ms on lock, sleep, screensaver, or user switch.\n• Stay Active: keeps cached secrets available for unattended scripts until expiry."
                                 )
                             ) {
-                                Toggle("", isOn: Binding(
-                                    get: { service.config.preauthKeepOnLock },
-                                    set: { keep in
-                                        Task { await service.updateConfig(preauthKeepOnLock: keep) }
-                                    }
-                                ))
-                                .labelsHidden()
-                                .toggleStyle(.switch)
+                                TahoeSegmentedControl(
+                                    selection: Binding(
+                                        get: { service.unifiedKeepOnLock },
+                                        set: { keep in
+                                            Task { await service.updateUnifiedLockPolicy(keepOnLock: keep) }
+                                        }
+                                    ),
+                                    options: [
+                                        (false, service.t("立即清空", "Clear Now")),
+                                        (true, service.t("继续生效", "Stay Active")),
+                                    ]
+                                )
+                                .frame(width: 216)
                             }
 
                             insetDivider
@@ -1686,7 +1687,7 @@ struct DashboardView: View {
                             VStack(alignment: .leading, spacing: 7) {
                                 HStack(spacing: 8) {
                                     sectionHeader(service.t("提前授权缓存（\(filteredSnap.count) / \(snap.itemCount)）", "Pre-Authorized Cache (\(filteredSnap.count) / \(snap.itemCount))"))
-                                    if snap.keepOnLock {
+                                    if service.snapshotSurvivesLock(snap) {
                                         quietTag(service.t("锁屏后继续生效", "Kept on lock"))
                                     }
                                 }
@@ -2221,65 +2222,59 @@ struct DashboardView: View {
                     translucentGlassList {
                         VStack(spacing: 0) {
                             settingsRow(
-                                title: service.t("临时单条保留时长", "Single-Item Cache Duration"),
-                                subtitle: service.t(
-                                    "未点提前授权时，脚本查到某条密码后会顺手记住 \(formatShortDuration(service.config.ttlSeconds))",
-                                    "Remembers individual passwords read by scripts for \(formatShortDuration(service.config.ttlSeconds)) when not pre-authorized"
-                                ),
+                                title: service.t("缓存有效时长", "Cache Duration"),
+                                subtitle: service.config.preauthTTLSeconds >= 86400
+                                    ? service.t("提前授权与按需单条缓存共用此时长；适合受控个人电脑长时任务，随时可清空", "Shared by Pre-Auth and on-demand reads; ideal for long tasks on personal Macs, clear anytime")
+                                    : service.t("提前授权与按需单条缓存共用此时长，到期自动清空", "Shared by Pre-Auth and on-demand reads; auto-clears on expiry"),
                                 hint: service.t(
-                                    "控制「按需单条缓存」的有效期（即未开启一键提前授权，或读取到范围外条目时的临时记忆时长）。\n\n脚本查到一条密码并验证 1 次指纹后，在设定时长内再次读取这一条不再弹窗。\n\n与「提前授权有效时长」分开计算，互不影响。",
-                                    "Controls TTL for ad-hoc single-item op reads outside the pre-authorized batch.\n\nTracked independently from Pre-Auth Duration."
+                                    "全应用统一的密码缓存有效时长，与「提前授权」页和菜单栏同步：\n• 提前授权生效期间，按需读到的单条密码会自动对齐同一过期时间，跟着整体一起过期。\n• 未提前授权时，单条缓存同样遵循此时长。",
+                                    "Single unified cache duration synced with Pre-Auth and Menu Bar:\n• On-demand single-item reads during an active Pre-Auth session expire together with the batch.\n• Without Pre-Auth, single-item reads use this same duration."
                                 )
                             ) {
                                 TahoeSegmentedControl(
                                     selection: Binding(
-                                        get: { service.config.ttlSeconds },
+                                        get: { service.config.preauthTTLSeconds },
                                         set: { secs in
-                                            let label = Self.ttlPresetLabel(for: secs)
-                                            Task {
-                                                await service.updateConfig(
-                                                    ttl: label,
-                                                    notice: service.t("保留时长已设为 \(label)", "On-demand TTL set to \(label)")
-                                                )
-                                            }
+                                            Task { await service.updateUnifiedDuration(secs) }
                                         }
                                     ),
                                     options: [
-                                        (Int64(3600), "1h"),
                                         (Int64(14400), "4h"),
                                         (Int64(28800), "8h"),
                                         (Int64(43200), "12h"),
                                         (Int64(86400), "24h"),
+                                        (Int64(259200), service.t("3天", "3d")),
+                                        (Int64(604800), service.t("7天", "7d")),
                                     ]
                                 )
-                                .frame(width: 260)
+                                .frame(width: 296)
                             }
 
                             insetDivider
 
                             settingsRow(
-                                title: service.t("锁屏或休眠时自动清空密码", "Clear Cache on Lock or Sleep"),
-                                subtitle: service.t("电脑锁屏时立即清除普通缓存；若「提前授权」开启了锁屏后继续生效，则按其倒计时清空", "Instantly shreds on-demand cache on lock/sleep; Pre-Auth follows its own lock setting"),
+                                title: service.t("锁屏或休眠时", "On Lock or Sleep"),
+                                subtitle: service.unifiedKeepOnLock
+                                    ? service.t("离开电脑锁屏期间允许 AI 或后台脚本继续读取，到期自动清空", "Allows scripts and AI tools to keep reading while locked until expiry")
+                                    : service.t("电脑锁屏或休眠时立即清空全部缓存，下次调用需重新按指纹", "Shreds all cached secrets immediately on lock or sleep"),
                                 hint: service.t(
-                                    "开启后，只要 Mac 锁屏、合盖休眠、进入屏保或切换用户，1 毫秒内就会擦除普通内存缓存和加密密钥。\n\n如果你在「提前授权」里开启了挂机保留，提前授权那批仍按其倒计时过期。",
-                                    "Shreds ad-hoc RAM cache and rotates keys in <1ms on screen lock, sleep, screensaver, or fast user switch."
+                                    "与「提前授权」页共用同一个锁屏策略，切换后对当前已生效缓存立即生效：\n• 立即清空：Mac 锁屏、合盖休眠、屏保或切换用户时，1 毫秒内彻底擦除内存缓存与密钥。\n• 继续生效：锁屏期间保留缓存供后台 AI / 脚本读取，到点自动清空。",
+                                    "Unified lock policy synced with Pre-Auth; takes effect immediately even for active caches:\n• Clear Now: shreds all RAM secrets and rotates keys in <1ms on lock, sleep, screensaver, or user switch.\n• Stay Active: keeps cached secrets available for unattended scripts until expiry."
                                 )
                             ) {
-                                Toggle("", isOn: Binding(
-                                    get: { service.config.clearOnScreenLock },
-                                    set: { newVal in
-                                        Task {
-                                            await service.updateConfig(
-                                                clearOnLock: newVal,
-                                                notice: newVal
-                                                    ? service.t("已开启锁屏自动清空", "Auto-clear on screen lock enabled")
-                                                    : service.t("已关闭锁屏自动清空", "Auto-clear on screen lock disabled")
-                                            )
+                                TahoeSegmentedControl(
+                                    selection: Binding(
+                                        get: { service.unifiedKeepOnLock },
+                                        set: { keep in
+                                            Task { await service.updateUnifiedLockPolicy(keepOnLock: keep) }
                                         }
-                                    }
-                                ))
-                                .labelsHidden()
-                                .toggleStyle(.switch)
+                                    ),
+                                    options: [
+                                        (false, service.t("立即清空", "Clear Now")),
+                                        (true, service.t("继续生效", "Stay Active")),
+                                    ]
+                                )
+                                .frame(width: 216)
                             }
 
                             insetDivider
@@ -2391,33 +2386,9 @@ struct DashboardView: View {
                             insetDivider
 
                             settingsRow(
-                                title: service.t("自定义保留时长", "Custom Duration"),
-                                subtitle: service.t("输入上方预设之外的时间，如 90m、6h", "Enter a custom duration such as 90m or 6h"),
-                                hint: service.t("为「临时单条保留时长」设置上方预设之外的自定义时间（支持 m/h/s，最长 24h）。仅影响按需单条缓存，不影响一键提前授权。", "Set a custom TTL for ad-hoc single-item cache (supports m/h/s, up to 24h). Does not change Pre-Auth duration.")
-                            ) {
-                                HStack(spacing: 8) {
-                                    TextField(service.t("如 6h / 90m", "e.g. 6h / 90m"), text: $customTTLInput)
-                                        .textFieldStyle(.roundedBorder)
-                                        .controlSize(.large)
-                                        .font(.system(size: 13))
-                                        .frame(width: 124)
-                                        .disabled(service.isBusy)
-                                        .onSubmit { applyCustomTTL() }
-                                    Button { applyCustomTTL() } label: {
-                                        Text(service.t("应用", "Apply")).padding(.horizontal, 6)
-                                    }
-                                    .modifier(TahoeRegularButtonModifier())
-                                    .controlSize(.large)
-                                    .disabled(service.isBusy || customTTLInput.trimmingCharacters(in: .whitespaces).isEmpty)
-                                }
-                            }
-
-                            insetDivider
-
-                            settingsRow(
-                                title: service.t("列表查询缓存时长", "List Cache Duration"),
-                                subtitle: service.t("记住「有哪些条目/保险库」查询结果的时长", "How long to remember vault and item listing results"),
-                                hint: service.t("控制 op item list、op vault list 这类目录列举命令的按需缓存有效期，避免自动化脚本反复查列表时频繁触发弹窗。", "Controls cache TTL for directory listing commands (op item list, op vault list) so automated loops don't repeatedly prompt.")
+                                title: service.t("目录列表刷新间隔", "Directory List Cache"),
+                                subtitle: service.t("仅缓存 op item list / vault list 等目录列举结果，不影响密码缓存时长", "Caches directory listings (op item list / vault list) only; does not affect secret duration"),
+                                hint: service.t("控制目录列举命令的短时缓存有效期，避免自动化脚本反复查列表时频繁触发弹窗，同时能较快发现新增条目。", "Controls short-lived cache TTL for directory listing commands so automated loops don't repeatedly prompt while still detecting new items quickly.")
                             ) {
                                 TahoeSegmentedControl(
                                     selection: Binding(
@@ -2599,7 +2570,7 @@ struct DashboardView: View {
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                                 .fixedSize(horizontal: true, vertical: false)
-                            if snap.keepOnLock {
+                            if service.snapshotSurvivesLock(snap) {
                                 quietTag(service.t("锁屏后继续生效", "Kept on lock"))
                             }
                             if service.config.sshAgentEnabled && service.status?.sshAgentActive == true {
@@ -3041,31 +3012,6 @@ struct DashboardView: View {
 
     // MARK: - Actions & Formatting Helpers
 
-    private func applyCustomTTL() {
-        let trimmed = customTTLInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !service.isBusy else { return }
-        Task {
-            let ok = await service.updateConfig(
-                ttl: trimmed,
-                notice: service.t("默认缓存时长已设为 \(trimmed)", "Default on-demand TTL set to \(trimmed)")
-            )
-            if ok && customTTLInput.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed {
-                customTTLInput = ""
-            }
-        }
-    }
-
-    private static func ttlPresetLabel(for secs: Int64) -> String {
-        switch secs {
-        case 3600: return "1h"
-        case 14400: return "4h"
-        case 28800: return "8h"
-        case 43200: return "12h"
-        case 86400: return "24h"
-        default: return "\(secs)s"
-        }
-    }
-
     private static func listTTLLabel(for secs: Int64) -> String {
         switch secs {
         case 30: return "30s"
@@ -3202,28 +3148,27 @@ struct DashboardView: View {
         )
     }
 
-    private var lockPolicyIsProtected: Bool {
-        if let snap = service.status?.snapshot, snap.active, snap.keepOnLock {
-            return true
+    private var effectiveKeepOnLock: Bool {
+        if let snap = service.status?.snapshot, snap.active {
+            return service.snapshotSurvivesLock(snap)
         }
-        return service.config.clearOnScreenLock
+        return service.unifiedKeepOnLock
     }
 
     private var lockPolicyShortValue: String {
-        if let snap = service.status?.snapshot, snap.active, snap.keepOnLock {
-            return service.t("锁屏保留", "Kept")
-        }
-        return service.config.clearOnScreenLock ? service.t("锁屏清空", "Auto-Clear") : service.t("手动清空", "Manual")
+        effectiveKeepOnLock
+            ? service.t("锁屏保留", "Kept")
+            : service.t("锁屏清空", "Auto-Clear")
     }
 
     private var lockPolicySubtitle: String {
-        if let snap = service.status?.snapshot, snap.active, snap.keepOnLock {
+        if let snap = service.status?.snapshot, snap.active, service.snapshotSurvivesLock(snap) {
             let rem = formatShortDuration(snap.remainingSeconds)
             return service.t("允许后台读取 · \(rem) 后清空", "Background active · \(rem) left")
         }
-        return service.config.clearOnScreenLock
-            ? service.t("锁屏或休眠立即清除", "Shreds immediately on lock/sleep")
-            : service.t("仅到期或手动清空", "Clears on expiry or manually")
+        return effectiveKeepOnLock
+            ? service.t("锁屏后继续生效 · 到期清空", "Kept on lock · auto-clears")
+            : service.t("锁屏或休眠立即清除", "Shreds immediately on lock/sleep")
     }
 
     private var statusColor: Color {

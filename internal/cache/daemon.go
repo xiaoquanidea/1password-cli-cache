@@ -172,7 +172,9 @@ type Daemon struct {
 func NewDaemon(sockPath string, defaultTTL time.Duration) *Daemon {
 	cfg := config.Load()
 	if defaultTTL > 0 {
-		cfg.TTLSeconds = int64(defaultTTL.Seconds())
+		secs := int64(defaultTTL.Seconds())
+		cfg.TTLSeconds = secs
+		cfg.PreauthTTLSeconds = secs
 	}
 	return NewDaemonWithConfig(sockPath, cfg)
 }
@@ -780,20 +782,49 @@ func (d *Daemon) handlePut(req Request) Response {
 		return Response{Status: "ok"}
 	}
 
-	ttlSecs := d.cfg.TTLSeconds
-	if req.TTLSeconds > 0 {
-		ttlSecs = req.TTLSeconds
-		if ttlSecs > config.MaxTTLSeconds {
-			ttlSecs = config.MaxTTLSeconds
-		}
-	}
-	ttl := time.Duration(ttlSecs) * time.Second
-
 	now := time.Now()
 	d.expireSnapshotLocked(now)
 	evTime := in.startedAt
 	if evTime.IsZero() {
 		evTime = now
+	}
+
+	var (
+		ttlSecs       int64
+		expiresAt     time.Time
+		expiresAtMono time.Time
+	)
+	if req.TTLSeconds > 0 {
+		ttlSecs = req.TTLSeconds
+		if ttlSecs > config.MaxTTLSeconds {
+			ttlSecs = config.MaxTTLSeconds
+		}
+		ttl := time.Duration(ttlSecs) * time.Second
+		expiresAt = wallClock(now).Add(ttl)
+		expiresAtMono = now.Add(ttl)
+	} else if d.snapshot != nil && !isExpired(now, d.snapshot.expiresAt, d.snapshot.expiresAtMono) {
+		// Align on-demand secret entries with the active pre-auth snapshot so they expire together.
+		expiresAt = d.snapshot.expiresAt
+		expiresAtMono = d.snapshot.expiresAtMono
+		remSecs := int64(remainingDuration(now, expiresAt, expiresAtMono).Seconds())
+		if remSecs < 1 {
+			remSecs = 1
+		}
+		ttlSecs = remSecs
+	} else {
+		ttlSecs = d.cfg.PreauthTTLSeconds
+		if ttlSecs <= 0 {
+			ttlSecs = d.cfg.TTLSeconds
+		}
+		if ttlSecs <= 0 {
+			ttlSecs = config.DefaultTTLSeconds
+		}
+		if ttlSecs > config.MaxTTLSeconds {
+			ttlSecs = config.MaxTTLSeconds
+		}
+		ttl := time.Duration(ttlSecs) * time.Second
+		expiresAt = wallClock(now).Add(ttl)
+		expiresAtMono = now.Add(ttl)
 	}
 
 	// If a newer snapshot was installed while this missing-item request waited on real op
@@ -826,8 +857,8 @@ func (d *Daemon) handlePut(req Request) Response {
 			plainSize:     len(req.Data),
 			ttlSeconds:    ttlSecs,
 			createdAt:     now,
-			expiresAt:     wallClock(now).Add(ttl),
-			expiresAtMono: now.Add(ttl),
+			expiresAt:     expiresAt,
+			expiresAtMono: expiresAtMono,
 			summary:       req.Summary,
 			targetHint:    req.TargetHint,
 		}
@@ -2464,7 +2495,11 @@ func (d *Daemon) handleClear(caller, reason, source string) int {
 func (d *Daemon) handleReloadConfig() *DaemonStats {
 	newCfg := config.Load()
 	d.mu.Lock()
+	oldKeepOnLock := d.cfg.PreauthKeepOnLock
 	d.cfg = newCfg
+	if d.snapshot != nil && newCfg.PreauthKeepOnLock != oldKeepOnLock {
+		d.snapshot.keepOnLock = newCfg.PreauthKeepOnLock
+	}
 	for len(d.entries) > d.cfg.MaxEntries || (d.totalBytes+d.snapshotBytesLocked() > d.cfg.MaxTotalBytes && len(d.entries) > 0) {
 		if !d.evictOldestLocked() {
 			break
