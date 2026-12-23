@@ -21,6 +21,7 @@ func TestDaemonSnapshotResolutionAndLockPolicy(t *testing.T) {
 	sock := filepath.Join(dir, "d.sock")
 
 	cfg := config.Default()
+	cfg.ClearOnScreenLock = true
 	d := NewDaemonWithConfig(sock, cfg)
 	if err := d.Start(); err != nil {
 		t.Fatalf("daemon start: %v", err)

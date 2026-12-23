@@ -234,10 +234,10 @@ struct CacheConfig: Codable, Equatable {
         maxEntries: 512,
         maxEntryBytes: 2 * 1024 * 1024,
         maxTotalBytes: 64 * 1024 * 1024,
-        clearOnScreenLock: true,
+        clearOnScreenLock: false,
         preauthScope: "work",
         preauthTTLSeconds: 259200,
-        preauthKeepOnLock: false,
+        preauthKeepOnLock: true,
         sshAgentEnabled: false,
         sshAgentMode: "match",
         knownOpVersion: ""
@@ -1329,7 +1329,7 @@ final class CacheService: ObservableObject {
         ttl: String? = "3d",
         vault: String? = nil,
         tags: String? = nil,
-        keepOnLock: Bool = false,
+        keepOnLock: Bool = true,
         full: Bool = false
     ) async {
         guard !isPreauthRunning && !isBusy else { return }

@@ -1269,38 +1269,6 @@ struct DashboardView: View {
                                     .padding(.bottom, 14)
                                     .padding(.top, 2)
                             }
-
-                            insetDivider
-
-                            HStack(alignment: .center, spacing: 12) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(service.t("缓存时长与锁屏策略", "Duration & Lock Policy"))
-                                        .font(.system(size: 12.5, weight: .medium))
-                                        .foregroundStyle(.secondary)
-                                    Text(preauthPolicySummaryText)
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(.tertiary)
-                                        .monospacedDigit()
-                                }
-                                Spacer(minLength: 8)
-                                Button {
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                                        selectedTab = .settings
-                                    }
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Text(service.t("去设置修改", "Edit in Settings"))
-                                        Image(systemName: "chevron.right")
-                                            .font(.system(size: 10, weight: .semibold))
-                                    }
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(Color.accentColor)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 12)
                         }
                     }
 
@@ -3148,19 +3116,6 @@ struct DashboardView: View {
                 }
             }
         )
-    }
-
-    private var preauthPolicySummaryText: String {
-        let dur = formatShortDuration(service.config.preauthTTLSeconds)
-        let lockDesc: String = {
-            if service.isLegacyMixedLockPolicy {
-                return service.t("锁屏仅保留提前授权", "keeps Pre-Auth only on lock")
-            }
-            return service.onDemandSurvivesLock
-                ? service.t("锁屏后继续生效", "stays active on lock")
-                : service.t("锁屏立即清空", "clears on lock")
-        }()
-        return service.t("当前：缓存 \(dur) · \(lockDesc)", "Current: \(dur) · \(lockDesc)")
     }
 
     private var unifiedLockPolicySubtitle: String {

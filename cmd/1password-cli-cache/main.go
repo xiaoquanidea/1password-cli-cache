@@ -2996,7 +2996,7 @@ func printUsage() {
 	fmt.Print(`1password-cli-cache — In-memory encrypted read-through cache for 1Password CLI (op)
 
 Usage:
-  1password-cli-cache preauth [--scope=work|dev|all] [--ttl=3d] [--vault=...] [--tags=...] [--keep-on-lock=false]
+  1password-cli-cache preauth [--scope=work|dev|all] [--ttl=3d] [--vault=...] [--tags=...] [--keep-on-lock=true]
   1password-cli-cache catalog [--refresh]       List non-sensitive 1Password vault names & tags as JSON
   1password-cli-cache status [--json] [--fast]  Show status, stats, snapshot, chart buckets, and audit log
   1password-cli-cache warmup [run|list|add|remove|toggle]  Pre-authorize explicit custom commands in one PTY
