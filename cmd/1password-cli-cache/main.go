@@ -1854,7 +1854,7 @@ func runConfig(client *cache.Client, args []string) int {
 	if args[0] == "set" {
 		fs := flag.NewFlagSet("config set", flag.ContinueOnError)
 		enabledStr := fs.String("enabled", "", "enable or disable caching (true/false)")
-		ttlStr := fs.String("ttl", "", "get/read cache TTL (e.g. 4h, 30m, or seconds)")
+		ttlStr := fs.String("ttl", "", "unified cache TTL (e.g. 4h, 8h, 3d, 7d, or seconds)")
 		listTTLStr := fs.String("list-ttl", "", "list/whoami cache TTL (e.g. 60s, 2m, or seconds)")
 		inflightStr := fs.String("inflight", "", "single-flight wait timeout (e.g. 180s, 3m, or seconds)")
 		maxEntries := fs.Int("max-entries", -1, "maximum cached entries (16..4096)")

@@ -1295,6 +1295,7 @@ struct DashboardView: View {
                                     }
                                     .font(.system(size: 12, weight: .medium))
                                     .foregroundStyle(Color.accentColor)
+                                    .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                             }
