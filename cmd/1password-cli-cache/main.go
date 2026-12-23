@@ -723,7 +723,7 @@ func runPreauthWorker(client *cache.Client, args []string) int {
 	cfg := config.Load()
 	fs := flag.NewFlagSet("preauth", flag.ContinueOnError)
 	scope := fs.String("scope", cfg.PreauthScope, "preset scope: work, dev, or all (always excludes bank/card/ID)")
-	ttlRaw := fs.String("ttl", "", "duration e.g. 4h, 8h, 12h (defaults to config preauth_ttl_seconds)")
+	ttlRaw := fs.String("ttl", "", "duration e.g. 4h, 8h, 3d, 7d (defaults to config preauth_ttl_seconds)")
 	vaultFilter := fs.String("vault", "", "optional vault name or ID filter")
 	tagsRaw := fs.String("tags", "", "optional comma-separated tags filter")
 	keepOnLock := fs.Bool("keep-on-lock", cfg.PreauthKeepOnLock, "keep encrypted RAM snapshot across Mac screen-lock until expiry")
@@ -1861,7 +1861,7 @@ func runConfig(client *cache.Client, args []string) int {
 		maxEntryBytes := fs.Int("max-entry-bytes", -1, "maximum entry size in bytes")
 		clearOnLockStr := fs.String("clear-on-lock", "", "clear cache on macOS screen lock/sleep (true/false)")
 		preauthScopeStr := fs.String("preauth-scope", "", "default preauth scope (work/dev/all)")
-		preauthTTLStr := fs.String("preauth-ttl", "", "default preauth duration (e.g. 4h, 8h, 12h)")
+		preauthTTLStr := fs.String("preauth-ttl", "", "default cache duration (e.g. 4h, 8h, 3d, 7d)")
 		preauthKeepStr := fs.String("preauth-keep-on-lock", "", "default preauth keep-on-lock (true/false)")
 		sshAgentStr := fs.String("ssh-agent", "", "enable or disable integrated SSH Agent cache proxy (true/false)")
 		sshAgentModeStr := fs.String("ssh-agent-mode", "", "SSH routing mode: match (OpenSSH Match exec) or direct (Host *, compatible with tssh)")
@@ -2996,7 +2996,7 @@ func printUsage() {
 	fmt.Print(`1password-cli-cache — In-memory encrypted read-through cache for 1Password CLI (op)
 
 Usage:
-  1password-cli-cache preauth [--scope=work|dev|all] [--ttl=8h] [--vault=...] [--tags=...] [--keep-on-lock=true]
+  1password-cli-cache preauth [--scope=work|dev|all] [--ttl=3d] [--vault=...] [--tags=...] [--keep-on-lock=false]
   1password-cli-cache catalog [--refresh]       List non-sensitive 1Password vault names & tags as JSON
   1password-cli-cache status [--json] [--fast]  Show status, stats, snapshot, chart buckets, and audit log
   1password-cli-cache warmup [run|list|add|remove|toggle]  Pre-authorize explicit custom commands in one PTY

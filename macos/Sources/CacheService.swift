@@ -228,7 +228,7 @@ struct CacheConfig: Codable, Equatable {
 
     static let defaultValue = CacheConfig(
         enabled: true,
-        ttlSeconds: 28800,
+        ttlSeconds: 259200,
         listTTLSeconds: 60,
         inflightTimeoutSeconds: 180,
         maxEntries: 512,
@@ -236,7 +236,7 @@ struct CacheConfig: Codable, Equatable {
         maxTotalBytes: 64 * 1024 * 1024,
         clearOnScreenLock: true,
         preauthScope: "work",
-        preauthTTLSeconds: 28800,
+        preauthTTLSeconds: 259200,
         preauthKeepOnLock: false,
         sshAgentEnabled: false,
         sshAgentMode: "match",
@@ -327,7 +327,7 @@ struct CachedItemSummary: Codable, Identifiable, Equatable {
         self.targetHint = try c.decodeIfPresent(String.self, forKey: .targetHint) ?? ""
         self.createdAt = createdAt
         self.expiresAt = try c.decodeIfPresent(String.self, forKey: .expiresAt) ?? ""
-        self.ttlSeconds = try c.decodeIfPresent(Int64.self, forKey: .ttlSeconds) ?? 28800
+        self.ttlSeconds = try c.decodeIfPresent(Int64.self, forKey: .ttlSeconds) ?? 259200
         self.remainingSeconds = try c.decodeIfPresent(Int64.self, forKey: .remainingSeconds) ?? 0
         self.sizeBytes = sizeBytes
     }
@@ -725,8 +725,7 @@ final class CacheService: ObservableObject {
         !config.clearOnScreenLock
     }
 
-    /// Unified lock policy selection for the 2-option segmented control.
-    /// Returns nil only for the legacy mixed state so clicking either option migrates cleanly.
+    /// Effective keep-on-lock flag for the next Pre-Auth run (preserving legacy mixed mode until unified).
     var unifiedKeepOnLock: Bool {
         !config.clearOnScreenLock || config.preauthKeepOnLock
     }
@@ -1327,10 +1326,10 @@ final class CacheService: ObservableObject {
 
     func runPreauth(
         scope: String = "work",
-        ttl: String? = "8h",
+        ttl: String? = "3d",
         vault: String? = nil,
         tags: String? = nil,
-        keepOnLock: Bool = true,
+        keepOnLock: Bool = false,
         full: Bool = false
     ) async {
         guard !isPreauthRunning && !isBusy else { return }

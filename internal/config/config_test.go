@@ -10,9 +10,13 @@ import (
 func TestDefaultLoadSaveRoundtrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 
-	// Missing file returns defaults.
+	// Missing file returns defaults (3d unified TTL, clear on screen lock).
 	got := LoadFrom(path)
-	if !got.Enabled || got.TTLSeconds != DefaultTTLSeconds || got.InflightTimeoutSeconds != DefaultInflightTimeoutSeconds || !got.ClearOnScreenLock {
+	if DefaultTTLSeconds != 3*24*3600 || DefaultPreauthTTLSeconds != 3*24*3600 {
+		t.Fatalf("expected 3d default constants, got ttl=%d preauth=%d", DefaultTTLSeconds, DefaultPreauthTTLSeconds)
+	}
+	if !got.Enabled || got.TTLSeconds != DefaultTTLSeconds || got.PreauthTTLSeconds != DefaultPreauthTTLSeconds ||
+		got.InflightTimeoutSeconds != DefaultInflightTimeoutSeconds || !got.ClearOnScreenLock || got.PreauthKeepOnLock {
 		t.Fatalf("unexpected defaults: %+v", got)
 	}
 
