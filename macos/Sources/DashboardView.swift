@@ -1258,61 +1258,6 @@ struct DashboardView: View {
 
                             insetDivider
 
-                            settingsRow(
-                                title: service.t("缓存有效时长", "Cache Duration"),
-                                subtitle: service.config.preauthTTLSeconds >= 86400
-                                    ? service.t("提前授权与按需单条缓存共用此时长；适合受控个人电脑长时任务，随时可清空", "Shared by Pre-Auth and on-demand reads; ideal for long tasks on personal Macs, clear anytime")
-                                    : service.t("提前授权与按需单条缓存共用此时长，到期自动销毁（与「设置」同步）", "Shared by Pre-Auth and on-demand reads; auto-shreds on expiry (synced with Settings)"),
-                                hint: service.t(
-                                    "统一控制所有已缓存密码与 SSH 密钥的有效期（最长 7 天），与「设置」页和菜单栏完全同步。\n\n• 提前授权生效期间，脚本顺手按需读到的单条密码会自动对齐同一过期时间，跟着整体一起销毁。\n• 未提前授权时的单条缓存同样遵循此时长。\n• 快到期前 15 分钟会发系统通知，再点一下授权约 1 秒即可增量续期。",
-                                    "Single unified duration for all cached secrets and SSH keys (up to 7 days), synced across Settings and Menu Bar.\n\n• Ad-hoc single-item reads during an active Pre-Auth session automatically expire together with the batch.\n• You'll receive a notification 15 minutes before expiry to renew in ~1s."
-                                )
-                            ) {
-                                Picker("", selection: Binding(
-                                    get: { service.config.preauthTTLSeconds },
-                                    set: { secs in
-                                        Task { await service.updateUnifiedDuration(secs) }
-                                    }
-                                )) {
-                                    Text(service.t("4 小时", "4 hours")).tag(Int64(14400))
-                                    Text(service.t("8 小时（推荐）", "8 hours (Recommended)")).tag(Int64(28800))
-                                    Text(service.t("12 小时", "12 hours")).tag(Int64(43200))
-                                    Text(service.t("24 小时（跨夜）", "24 hours (Overnight)")).tag(Int64(86400))
-                                    Text(service.t("3 天（长时任务）", "3 days (Long tasks)")).tag(Int64(259200))
-                                    Text(service.t("7 天（持续挂机）", "7 days (Unattended)")).tag(Int64(604800))
-                                    if ![Int64(14400), 28800, 43200, 86400, 259200, 604800].contains(service.config.preauthTTLSeconds) {
-                                        Text(service.t("自定义（\(formatShortDuration(service.config.preauthTTLSeconds))）", "Custom (\(formatShortDuration(service.config.preauthTTLSeconds)))"))
-                                            .tag(service.config.preauthTTLSeconds)
-                                    }
-                                }
-                                .labelsHidden()
-                                .pickerStyle(.menu)
-                                .id(service.isEnglish)
-                                .frame(width: service.isEnglish ? 216 : 184)
-                            }
-
-                            insetDivider
-
-                            settingsRow(
-                                title: service.t("锁屏或休眠时", "On Lock or Sleep"),
-                                subtitle: unifiedLockPolicySubtitle(showSyncHint: true),
-                                hint: service.t(
-                                    "与「设置」页共用同一个锁屏策略，切换后对当前已生效缓存立即生效：\n• 立即清空：Mac 锁屏、合盖休眠、屏保或切换用户时，1 毫秒内彻底擦除内存缓存与密钥。\n• 继续生效：锁屏期间保留缓存供后台 AI / 脚本读取，到点自动清空。",
-                                    "Unified lock policy synced with Settings; takes effect immediately even for active caches:\n• Clear Now: shreds all RAM secrets and rotates keys in <1ms on lock, sleep, screensaver, or user switch.\n• Stay Active: keeps cached secrets available for unattended scripts until expiry."
-                                )
-                            ) {
-                                TahoeSegmentedControl(
-                                    selection: unifiedLockSelectionBinding,
-                                    options: [
-                                        (UnifiedLockSelection.clearOnLock, service.t("立即清空", "Clear Now")),
-                                        (UnifiedLockSelection.stayActive, service.t("继续生效", "Stay Active")),
-                                    ]
-                                )
-                                .frame(width: 216)
-                            }
-
-                            insetDivider
-
                             FullRowDisclosure(
                                 title: scopeFilterDisclosureTitle,
                                 titleFont: .system(size: 12.5, weight: .regular),
@@ -1324,6 +1269,38 @@ struct DashboardView: View {
                                     .padding(.bottom, 14)
                                     .padding(.top, 2)
                             }
+
+                            insetDivider
+
+                            HStack(alignment: .center, spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(service.t("缓存时长与锁屏策略", "Duration & Lock Policy"))
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundStyle(.secondary)
+                                    Text(preauthPolicySummaryText)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(.tertiary)
+                                        .monospacedDigit()
+                                }
+                                Spacer(minLength: 8)
+                                Button {
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                                        selectedTab = .settings
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(service.t("去设置修改", "Edit in Settings"))
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 10, weight: .semibold))
+                                    }
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(Color.accentColor)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
                         }
                     }
 
@@ -2224,8 +2201,8 @@ struct DashboardView: View {
                                 title: service.t("缓存有效时长", "Cache Duration"),
                                 subtitle: settingsUnifiedDurationSubtitle,
                                 hint: service.t(
-                                    "全应用统一的密码缓存有效时长，与「提前授权」页和菜单栏同步：\n• 提前授权生效期间，按需读到的单条密码会自动对齐同一过期时间，跟着整体一起过期。\n• 未提前授权时，单条缓存同样遵循此时长。",
-                                    "Single unified cache duration synced with Pre-Auth and Menu Bar:\n• On-demand single-item reads during an active Pre-Auth session expire together with the batch.\n• Without Pre-Auth, single-item reads use this same duration."
+                                    "全应用统一的密码缓存有效时长（默认 3 天，最长 7 天）：\n• 提前授权生效期间，按需读到的单条密码会自动对齐同一过期时间，跟着整体一起过期。\n• 未提前授权时，单条缓存同样遵循此时长。\n• 快到期前 15 分钟会发系统通知，再点一下提前授权约 1 秒即可续期。",
+                                    "Single unified cache duration for the entire app (default 3 days, up to 7 days):\n• On-demand single-item reads during an active Pre-Auth session expire together with the batch.\n• Without Pre-Auth, single-item reads use this same duration.\n• You'll receive a notification 15 minutes before expiry to renew in ~1s."
                                 )
                             ) {
                                 TahoeSegmentedControl(
@@ -2251,10 +2228,10 @@ struct DashboardView: View {
 
                             settingsRow(
                                 title: service.t("锁屏或休眠时", "On Lock or Sleep"),
-                                subtitle: unifiedLockPolicySubtitle(showSyncHint: false),
+                                subtitle: unifiedLockPolicySubtitle,
                                 hint: service.t(
-                                    "与「提前授权」页共用同一个锁屏策略，切换后对当前已生效缓存立即生效：\n• 立即清空：Mac 锁屏、合盖休眠、屏保或切换用户时，1 毫秒内彻底擦除内存缓存与密钥。\n• 继续生效：锁屏期间保留缓存供后台 AI / 脚本读取，到点自动清空。",
-                                    "Unified lock policy synced with Pre-Auth; takes effect immediately even for active caches:\n• Clear Now: shreds all RAM secrets and rotates keys in <1ms on lock, sleep, screensaver, or user switch.\n• Stay Active: keeps cached secrets available for unattended scripts until expiry."
+                                    "全应用统一的锁屏保护策略，切换后对当前已生效缓存立即生效：\n• 立即清空：Mac 锁屏、合盖休眠、屏保或切换用户时，1 毫秒内彻底擦除内存缓存与密钥。\n• 继续生效：锁屏期间保留缓存供后台 AI / 脚本读取，到点自动清空。",
+                                    "Single unified lock policy for the entire app; takes effect immediately even for active caches:\n• Clear Now: shreds all RAM secrets and rotates keys in <1ms on lock, sleep, screensaver, or user switch.\n• Stay Active: keeps cached secrets available for unattended scripts until expiry."
                                 )
                             ) {
                                 TahoeSegmentedControl(
@@ -3173,23 +3150,35 @@ struct DashboardView: View {
         )
     }
 
-    private func unifiedLockPolicySubtitle(showSyncHint: Bool) -> String {
+    private var preauthPolicySummaryText: String {
+        let dur = formatShortDuration(service.config.preauthTTLSeconds)
+        let lockDesc: String = {
+            if service.isLegacyMixedLockPolicy {
+                return service.t("锁屏仅保留提前授权", "keeps Pre-Auth only on lock")
+            }
+            return service.onDemandSurvivesLock
+                ? service.t("锁屏后继续生效", "stays active on lock")
+                : service.t("锁屏立即清空", "clears on lock")
+        }()
+        return service.t("当前：缓存 \(dur) · \(lockDesc)", "Current: \(dur) · \(lockDesc)")
+    }
+
+    private var unifiedLockPolicySubtitle: String {
         if service.isLegacyMixedLockPolicy {
             return service.t(
                 "当前为旧版混合策略（锁屏仅保留提前授权、清空按需单条）；点右侧切换为统一策略",
                 "Legacy mixed policy (keeps Pre-Auth on lock, clears ad-hoc items); pick an option to unify"
             )
         }
-        let suffix = showSyncHint ? service.t("（与「设置」同步）", " (synced with Settings)") : ""
         if service.onDemandSurvivesLock {
             return service.t(
-                "离开电脑锁屏期间允许 AI 或后台脚本继续读取，到期自动清空\(suffix)",
-                "Allows scripts and AI tools to keep reading while locked until expiry\(suffix)"
+                "离开电脑锁屏期间允许 AI 或后台脚本继续读取，到期自动清空",
+                "Allows scripts and AI tools to keep reading while locked until expiry"
             )
         }
         return service.t(
-            "电脑锁屏或休眠时立即清空全部缓存，下次调用需重新按指纹\(suffix)",
-            "Shreds all cached secrets immediately on lock or sleep\(suffix)"
+            "电脑锁屏或休眠时立即清空全部缓存，下次调用需重新按指纹",
+            "Shreds all cached secrets immediately on lock or sleep"
         )
     }
 

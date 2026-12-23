@@ -64,9 +64,6 @@ struct PopoverView: View {
             // Single Unified Glass Telemetry + Countdown Module
             unifiedStatsAndProgressModule
 
-            // Quick TTL Selector
-            quickTTLSection
-
             footerSection
         }
     }
@@ -335,44 +332,6 @@ struct PopoverView: View {
             }
         }
         .frame(height: 4.5)
-    }
-
-    // MARK: - Quick Unified Cache Duration Selector
-
-    private var quickTTLSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(service.t("缓存有效时长", "Cache Duration"))
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text(formatShortDuration(service.config.preauthTTLSeconds))
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(.tertiary)
-            }
-            .padding(.horizontal, 2)
-            .help(service.t("提前授权与按需单条缓存共用此时长；修改后从下次授权起生效", "Shared by Pre-Auth and on-demand reads; applies on the next authorization"))
-
-            TahoeSegmentedControl(
-                selection: Binding(
-                    get: { service.config.preauthTTLSeconds },
-                    set: { secs in
-                        Task { await service.updateUnifiedDuration(secs) }
-                    }
-                ),
-                options: [
-                    (Int64(14400), "4h"),
-                    (Int64(28800), "8h"),
-                    (Int64(43200), "12h"),
-                    (Int64(86400), "24h"),
-                    (Int64(259200), service.t("3天", "3d")),
-                    (Int64(604800), service.t("7天", "7d")),
-                ],
-                height: 27,
-                fontSize: 11
-            )
-            .frame(maxWidth: .infinity)
-        }
     }
 
     // MARK: - Notices & Footer
