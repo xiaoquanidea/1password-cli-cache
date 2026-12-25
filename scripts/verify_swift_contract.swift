@@ -29,6 +29,9 @@ struct SwiftContractVerifier {
                 // Sanity-check key expectations per fixture
                 if file.contains("01_stopped") {
                     guard payload.running == false else { throw NSError(domain: "Contract", code: 1, userInfo: [NSLocalizedDescriptionKey: "expected running=false"]) }
+                    guard payload.opReadiness?.ready == true, payload.opReadiness?.code == "ready" else {
+                        throw NSError(domain: "Contract", code: 11, userInfo: [NSLocalizedDescriptionKey: "expected op_readiness ready in stopped status"])
+                    }
                 }
                 if file.contains("04_preauth_active") {
                     guard payload.snapshot?.active == true,
@@ -50,7 +53,7 @@ struct SwiftContractVerifier {
             }
         }
 
-        // Also test synthetic op_version_changed + expiring soon payload
+        // Also test synthetic op_version_changed + expiring soon + op_readiness payload
         let synthetic = """
         {
           "version": "0.7.0",
@@ -59,6 +62,20 @@ struct SwiftContractVerifier {
           "op_version_changed": true,
           "known_op_version": "2.43.0",
           "real_op_version": "2.44.0",
+          "op_readiness": {
+            "ready": false,
+            "code": "cli_integration_disabled",
+            "auth_mode": "desktop_app",
+            "op_installed": true,
+            "op_path": "/opt/homebrew/bin/op",
+            "app_installed": true,
+            "app_path": "/Applications/1Password.app",
+            "app_running": true,
+            "app_initialized": true,
+            "cli_integration_enabled": false,
+            "message": "尚未开启 1Password CLI 集成",
+            "action_hint": "请打开 1Password → 设置 → 开发者，开启「与 1Password CLI 集成（Integrate with 1Password CLI）」"
+          },
           "snapshot": {
             "active": false,
             "item_count": 0,
@@ -95,16 +112,34 @@ struct SwiftContractVerifier {
             guard p.opVersionChanged,
                   p.knownOpVersion == "2.43.0",
                   p.realOpVersion == "2.44.0",
+                  p.opReadiness?.ready == false,
+                  p.opReadiness?.code == "cli_integration_disabled",
+                  p.opReadiness?.opInstalled == true,
+                  p.opReadiness?.appInstalled == true,
+                  p.opReadiness?.appRunning == true,
+                  p.opReadiness?.cliIntegrationEnabled == false,
                   p.lastSnapshotEnd?.kind == "expired",
                   p.lastSnapshotEnd?.itemCount == 42,
                   p.preauthProgress?.lastError == "用户取消指纹",
                   p.recentEvents.first?.missReason == "no_snapshot" else {
                 throw NSError(domain: "Contract", code: 4, userInfo: [NSLocalizedDescriptionKey: "synthetic mismatch"])
             }
-            print("  [PASS] Swift decode synthetic upgrade + last_snapshot_end + miss_reason + error payload")
+            print("  [PASS] Swift decode synthetic upgrade + op_readiness + last_snapshot_end + miss_reason + error payload")
             passed += 1
         } catch {
             print("  [FAIL] Swift decode synthetic: \(error)")
+            failed += 1
+        }
+
+        // Verify prefixed Layer-2 prompt guard errors translate cleanly in English mode (no mixed Chinese).
+        let zhPrefixed = "预授权未完成：未检测到 1Password 桌面端 CLI 集成或已登录账号，请先打开 1Password 登录并在「设置 → 开发者」中开启「与 1Password CLI 集成」"
+        let enPrefixed = L10n.localizeDaemonText(zhPrefixed, en: true)
+        let hasCJK = enPrefixed.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+        if enPrefixed.hasPrefix("Pre-auth failed: ") && !hasCJK {
+            print("  [PASS] Swift English localization of prefixed prompt-guard error")
+            passed += 1
+        } else {
+            print("  [FAIL] Swift English localization still mixed: \(enPrefixed)")
             failed += 1
         }
 

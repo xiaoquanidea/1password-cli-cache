@@ -158,6 +158,9 @@ struct DashboardView: View {
         .sheet(item: $inspectedCacheItem) { item in
             cacheItemDetailSheet(item)
         }
+        .sheet(isPresented: $service.showOpSetupGuide) {
+            opSetupGuideSheet
+        }
         .onAppear {
             service.applyAppearance()
             onTitleChange?(selectedTab.title(en: service.isEnglish))
@@ -438,6 +441,7 @@ struct DashboardView: View {
 
     @ViewBuilder
     private var noticeStack: some View {
+        let opIssue = service.opSetupIssue
         let snap = service.status?.snapshot
         let isExpiring = snap?.active == true && (snap?.remainingSeconds ?? 0) > 0 && (snap?.remainingSeconds ?? 0) <= 900
         let hasNewItems = snap?.active == true && (snap?.newItemsDetected ?? 0) > 0
@@ -445,7 +449,8 @@ struct DashboardView: View {
         let sshUnloaded = snapshotEnded == nil && service.sshNeedsPreauth
         let sshRuleMissing = service.config.sshAgentEnabled && service.status?.running == true && service.status?.sshConfigManaged == false
         let opConflict = !(service.status?.opPathConflict ?? "").isEmpty
-        let hasNotice = service.status?.preauthProgress?.running == true
+        let hasNotice = opIssue != nil
+            || service.status?.preauthProgress?.running == true
             || isExpiring
             || hasNewItems
             || snapshotEnded != nil
@@ -456,6 +461,9 @@ struct DashboardView: View {
 
         if hasNotice {
             VStack(spacing: 8) {
+                if let issue = opIssue {
+                    opSetupGuidanceStrip(issue)
+                }
                 if let prog = service.status?.preauthProgress, prog.running {
                     preauthProgressStrip(prog)
                 } else if let snap, isExpiring {
@@ -2556,6 +2564,360 @@ struct DashboardView: View {
         }
     }
 
+    private func opSetupGuidanceStrip(_ issue: OpReadiness) -> some View {
+        let headline: String = {
+            switch issue.code {
+            case "op_missing":
+                return issue.appInstalled
+                    ? service.t("未检测到官方 1Password CLI（op）", "Official 1Password CLI (op) not found")
+                    : service.t("尚未安装 1Password 桌面端与官方 CLI（op）", "1Password Desktop and CLI (op) are not installed")
+            case "app_missing":
+                return service.t("未检测到 1Password 桌面端", "1Password Desktop app not found")
+            case "app_not_setup":
+                return service.t("1Password 桌面端尚未登录初始化", "1Password Desktop has not been signed in yet")
+            case "cli_integration_disabled":
+                return service.t("1Password 尚未开启「与 1Password CLI 集成」", "1Password CLI integration is disabled")
+            case "app_not_running":
+                return service.t("1Password 桌面端当前未运行", "1Password Desktop is not running")
+            default:
+                return service.t("1Password 环境尚未就绪", "1Password environment needs setup")
+            }
+        }()
+
+        let detail: String = {
+            switch issue.code {
+            case "op_missing":
+                return issue.appInstalled
+                    ? service.t("安装官方 op CLI 后即可正常缓存与一键提前授权", "Install official op CLI to enable caching and Pre-Auth")
+                    : service.t("请先安装 1Password 与官方 CLI，再在 1Password 中开启 CLI 集成", "Install 1Password & CLI first, then enable CLI integration in 1Password")
+            case "app_missing":
+                return service.t("一键提前授权与指纹解锁需要安装并登录 1Password 桌面端", "Pre-Auth and Touch ID require 1Password Desktop installed and signed in")
+            case "app_not_setup":
+                return service.t("请先打开 1Password 登录账号，再到「设置 → 开发者」开启 CLI 集成", "Open 1Password to sign in, then enable CLI integration in Settings → Developer")
+            case "cli_integration_disabled":
+                return service.t("请打开 1Password → 设置 (⌘,) → 开发者，勾选「与 1Password CLI 集成」", "Open 1Password → Settings (⌘,) → Developer → enable \"Integrate with 1Password CLI\"")
+            case "app_not_running":
+                return service.t("请先启动并解锁 1Password 桌面端，再执行一键提前授权", "Open and unlock 1Password Desktop before running Pre-Auth")
+            default:
+                return service.localizeDaemonText(issue.actionHint)
+            }
+        }()
+
+        return HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.orange)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(headline)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(detail)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 6) {
+                if issue.appInstalled && (issue.code == "app_not_setup" || issue.code == "cli_integration_disabled" || issue.code == "app_not_running") {
+                    Button(service.t("打开 1Password", "Open 1Password")) {
+                        service.open1PasswordApp()
+                    }
+                    .modifier(TahoeProminentButtonModifier())
+                    .controlSize(.regular)
+                    .fixedSize()
+                } else if issue.code == "app_missing" {
+                    Button(service.t("下载 1Password", "Download 1Password")) {
+                        service.open1PasswordDownloadPage(forCLI: false)
+                    }
+                    .modifier(TahoeProminentButtonModifier())
+                    .controlSize(.regular)
+                    .fixedSize()
+                } else if issue.code == "op_missing" {
+                    Button(service.t("复制安装命令", "Copy Install Cmd")) {
+                        let cmd = issue.appInstalled
+                            ? "brew install --cask 1password-cli"
+                            : "brew install --cask 1password 1password-cli"
+                        service.copyInstallCommand(cmd)
+                    }
+                    .modifier(TahoeProminentButtonModifier())
+                    .controlSize(.regular)
+                    .fixedSize()
+                }
+
+                Button(service.t("配置引导", "Setup Guide")) {
+                    service.showOpSetupGuide = true
+                }
+                .modifier(TahoeRegularButtonModifier())
+                .controlSize(.regular)
+                .fixedSize()
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .modifier(TahoeGlassPillSurface(cornerRadius: 14, tint: .orange))
+    }
+
+    private var opSetupGuideSheet: some View {
+        let r = service.status?.opReadiness
+        let appInstalled = r?.appInstalled ?? false
+        let opInstalled = r?.opInstalled ?? false
+        let appInitialized = r?.appInitialized ?? false
+        let appRunning = r?.appRunning ?? false
+        let cliEnabled = r?.cliIntegrationEnabled ?? false
+        let allReady = (r?.ready ?? false)
+        let isNonDesktopAuth = allReady && !(r?.authMode ?? "").isEmpty && r?.authMode != "desktop_app"
+
+        return VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .center, spacing: 11) {
+                ZStack {
+                    Circle()
+                        .fill((allReady ? Color.green : Color.orange).opacity(colorScheme == .dark ? 0.22 : 0.14))
+                        .frame(width: 34, height: 34)
+                    Image(systemName: allReady ? "checkmark.shield.fill" : "wrench.and.screwdriver.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(allReady ? .green : .orange)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(allReady
+                        ? service.t("1Password 环境已就绪", "1Password Environment Ready")
+                        : service.t("配置 1Password 环境", "Set Up 1Password Environment"))
+                        .font(.system(size: 15.5, weight: .semibold))
+                    Text(allReady
+                        ? service.t("所有前置条件已满足，现在可以立即开始一键提前授权。", "All prerequisites are met. You can start Pre-Authorization now.")
+                        : service.t("完成下方检查项后即可一键提前授权，避免授权时卡住无弹窗。", "Complete the checklist below so Pre-Authorization works smoothly without stalling."))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+            }
+
+            if isNonDesktopAuth {
+                HStack(alignment: .center, spacing: 11) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 15))
+                        .foregroundStyle(Color.green)
+                        .frame(width: 20)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(service.t("已通过独立 CLI / 令牌模式就绪", "Ready via Standalone CLI / Token Mode"))
+                            .font(.system(size: 12.5, weight: .semibold))
+                        Text(service.t(
+                            "检测到当前认证方式为 \(r?.authMode ?? "")（无需依赖 1Password 桌面端集成）。",
+                            "Detected active auth mode: \(r?.authMode ?? "") (no 1Password Desktop integration required)."
+                        ))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.035))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.07), lineWidth: 0.75)
+                        )
+                )
+            } else {
+                VStack(spacing: 0) {
+                    setupCheckRow(
+                        step: 1,
+                        ok: appInstalled,
+                        title: service.t("安装 1Password 桌面端", "Install 1Password Desktop"),
+                        subtitle: appInstalled
+                            ? service.t("已检测到 1Password 桌面端", "1Password Desktop detected")
+                            : service.t("需先安装 1Password 8 桌面端（brew install --cask 1password 或官网下载）", "Install 1Password 8 Desktop via Homebrew or 1password.com")
+                    ) {
+                        if !appInstalled {
+                            HStack(spacing: 6) {
+                                Button(service.t("官网下载", "Download")) {
+                                    service.open1PasswordDownloadPage(forCLI: false)
+                                }
+                                .modifier(TahoeRegularButtonModifier())
+                                .controlSize(.small)
+                                Button(service.t("复制 brew 命令", "Copy brew")) {
+                                    service.copyInstallCommand("brew install --cask 1password")
+                                }
+                                .modifier(TahoeRegularButtonModifier())
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+
+                    insetDivider
+
+                    setupCheckRow(
+                        step: 2,
+                        ok: opInstalled,
+                        title: service.t("安装官方 1Password CLI（op）", "Install Official 1Password CLI (op)"),
+                        subtitle: opInstalled
+                            ? service.t("已检测到官方 op（\(r?.opPath ?? "op")）", "Official op detected (\(r?.opPath ?? "op"))")
+                            : service.t("在终端执行 brew install --cask 1password-cli 安装官方命令行工具", "Run brew install --cask 1password-cli in Terminal to install op")
+                    ) {
+                        if !opInstalled {
+                            HStack(spacing: 6) {
+                                Button(service.t("复制安装命令", "Copy Command")) {
+                                    service.copyInstallCommand("brew install --cask 1password-cli")
+                                }
+                                .modifier(TahoeRegularButtonModifier())
+                                .controlSize(.small)
+                                Button(service.t("安装文档", "Docs")) {
+                                    service.open1PasswordDownloadPage(forCLI: true)
+                                }
+                                .modifier(TahoeRegularButtonModifier())
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+
+                    insetDivider
+
+                    let appReadyStep = appInstalled && appInitialized && appRunning
+                    setupCheckRow(
+                        step: 3,
+                        ok: appReadyStep,
+                        title: service.t("打开并登录 1Password 桌面端", "Open & Sign In to 1Password"),
+                        subtitle: {
+                            if appReadyStep {
+                                return service.t("1Password 桌面端运行中且已完成初始化", "1Password Desktop is running and initialized")
+                            }
+                            if !appInstalled {
+                                return service.t("完成第 1 步安装后，打开 1Password 并登录账号", "After step 1, launch 1Password and sign in to your account")
+                            }
+                            if !appInitialized {
+                                return service.t("检测到已安装 1Password，但尚未打开并登录账号", "1Password is installed but hasn't been opened and signed in yet")
+                            }
+                            return service.t("1Password 当前未运行，请先打开并解锁", "1Password is currently closed — launch and unlock it first")
+                        }()
+                    ) {
+                        if appInstalled && !appReadyStep {
+                            Button(service.t("打开 1Password", "Open 1Password")) {
+                                service.open1PasswordApp()
+                            }
+                            .modifier(TahoeRegularButtonModifier())
+                            .controlSize(.small)
+                        }
+                    }
+
+                    insetDivider
+
+                    setupCheckRow(
+                        step: 4,
+                        ok: cliEnabled,
+                        title: service.t("开启「与 1Password CLI 集成」", "Enable \"Integrate with 1Password CLI\""),
+                        subtitle: cliEnabled
+                            ? service.t("已开启 1Password 桌面端 CLI 集成", "1Password Desktop CLI integration is enabled")
+                            : service.t("在 1Password 中打开「设置 (⌘,) → 开发者」，勾选「与 1Password CLI 集成」", "In 1Password, open Settings (⌘,) → Developer and check \"Integrate with 1Password CLI\"")
+                    ) {
+                        if appInstalled && !cliEnabled {
+                            Button(service.t("打开 1Password", "Open 1Password")) {
+                                service.open1PasswordApp()
+                            }
+                            .modifier(TahoeRegularButtonModifier())
+                            .controlSize(.small)
+                        }
+                    }
+                }
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.035))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.07), lineWidth: 0.75)
+                        )
+                )
+            }
+
+            Text(service.t(
+                "提示：检查状态每 2 秒自动刷新；如使用 Service Account Token 等纯命令行模式，可直接在终端设置环境变量。",
+                "Tip: Status refreshes automatically every 2s. Headless modes (e.g. OP_SERVICE_ACCOUNT_TOKEN) are also supported automatically."
+            ))
+            .font(.system(size: 11))
+            .foregroundStyle(.tertiary)
+
+            HStack(spacing: 10) {
+                Button {
+                    Task { await service.recheckEnvironment() }
+                } label: {
+                    Label(service.t("重新检测", "Re-Check"), systemImage: "arrow.clockwise")
+                        .font(.system(size: 12.5, weight: .medium))
+                }
+                .modifier(TahoeRegularButtonModifier())
+                .controlSize(.large)
+                .disabled(service.isBusy)
+
+                Spacer()
+
+                Button {
+                    service.showOpSetupGuide = false
+                } label: {
+                    Text(service.t("关闭", "Close"))
+                        .font(.system(size: 13, weight: allReady ? .medium : .semibold))
+                        .padding(.horizontal, 6)
+                }
+                .modifier(TahoeRegularButtonModifier())
+                .controlSize(.large)
+
+                if allReady {
+                    Button {
+                        service.showOpSetupGuide = false
+                        Task { await service.runPreauthWithSavedDefaults() }
+                    } label: {
+                        Label(service.t("立即一键提前授权", "Pre-Authorize Now"), systemImage: "touchid")
+                            .font(.system(size: 13, weight: .semibold))
+                            .padding(.horizontal, 4)
+                    }
+                    .modifier(TahoeProminentButtonModifier())
+                    .controlSize(.large)
+                    .keyboardShortcut(.defaultAction)
+                }
+            }
+        }
+        .padding(22)
+        .frame(width: 560)
+    }
+
+    private func setupCheckRow<ActionView: View>(
+        step: Int,
+        ok: Bool,
+        title: String,
+        subtitle: String,
+        @ViewBuilder action: () -> ActionView
+    ) -> some View {
+        HStack(alignment: .center, spacing: 11) {
+            Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                .font(.system(size: 15))
+                .foregroundStyle(ok ? Color.green : Color.orange)
+                .frame(width: 20)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text("\(step). \(title)")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                }
+                Text(subtitle)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 8)
+
+            action()
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10.5)
+    }
+
     private func preauthProgressStrip(_ prog: PreauthProgress) -> some View {
         heroGlassCard(padding: 12) {
             VStack(alignment: .leading, spacing: 7) {
@@ -3165,13 +3527,14 @@ struct DashboardView: View {
 
     private var statusColor: Color {
         if !service.config.enabled { return .orange }
-        if service.snapshotUnexpectedEnd != nil || service.sshNeedsPreauth { return .orange }
+        if service.hasOpSetupIssue || service.snapshotUnexpectedEnd != nil || service.sshNeedsPreauth { return .orange }
         if service.status?.running == true { return .green }
         return .secondary
     }
 
     private var statusShortText: String {
         if !service.config.enabled { return service.t("已暂停", "Paused") }
+        if service.hasOpSetupIssue { return service.t("需配置 1Password", "Setup 1Password") }
         if service.status?.snapshot?.active == true { return service.t("提前授权中", "Pre-Auth") }
         if let end = service.snapshotUnexpectedEnd {
             return end.kind == "expired" ? service.t("已过期", "Expired") : service.t("已失效", "Cleared")

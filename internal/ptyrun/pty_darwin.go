@@ -9,7 +9,9 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -179,6 +181,19 @@ func RunInSharedPTYWithPipe(script string, env []string) (stdout []byte, ptyLog 
 // capturing its clean stdout over a dedicated OS pipe. All child processes spawned by
 // that executable inherit the same controlling TTY and share a single 1Password Touch ID session.
 func RunCommandInSharedPTY(bin string, args []string, env []string) (stdout []byte, ptyLog string, err error) {
+	return RunCommandInSharedPTYWithGuard(bin, args, env, nil)
+}
+
+// RunCommandInSharedPTYWithGuard is like RunCommandInSharedPTY, with an optional live
+// output guard invoked as bytes arrive on the PTY master (e.g. direct /dev/tty writes).
+// If guard returns (reason, true), the PTY process group is terminated immediately and
+// reason is returned as ptyLog and err instead of hanging until a timeout.
+func RunCommandInSharedPTYWithGuard(
+	bin string,
+	args []string,
+	env []string,
+	guard func(ptyOutput string) (string, bool),
+) (stdout []byte, ptyLog string, err error) {
 	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR|syscall.O_NOCTTY, 0)
 	if err != nil {
 		return nil, "", fmt.Errorf("open /dev/ptmx: %w", err)
@@ -253,6 +268,8 @@ func RunCommandInSharedPTY(bin string, args []string, env []string) (stdout []by
 
 	var outBuf bytes.Buffer
 	var logBuf bytes.Buffer
+	var guardMu sync.Mutex
+	var guardReason string
 	doneOut := make(chan struct{})
 	doneLog := make(chan struct{})
 
@@ -262,16 +279,61 @@ func RunCommandInSharedPTY(bin string, args []string, env []string) (stdout []by
 		close(doneOut)
 	}()
 	go func() {
-		_, _ = io.Copy(&logBuf, master)
-		close(doneLog)
+		defer close(doneLog)
+		if guard == nil {
+			_, _ = io.Copy(&logBuf, master)
+			return
+		}
+		tmp := make([]byte, 4096)
+		triggered := false
+		for {
+			nr, rerr := master.Read(tmp)
+			if nr > 0 {
+				logBuf.Write(tmp[:nr])
+				if !triggered {
+					if reason, matched := guard(logBuf.String()); matched {
+						triggered = true
+						guardMu.Lock()
+						guardReason = reason
+						guardMu.Unlock()
+						_ = syscall.Kill(-childPID, syscall.SIGTERM)
+						go func() {
+							t := time.NewTimer(500 * time.Millisecond)
+							defer t.Stop()
+							select {
+							case <-t.C:
+								_ = syscall.Kill(-childPID, syscall.SIGKILL)
+							case <-stopSig:
+							}
+						}()
+					}
+				}
+			}
+			if rerr != nil {
+				return
+			}
+		}
 	}()
 
 	waitErr := cmd.Wait()
 	close(stopSig)
 	signal.Stop(sigCh)
+
+	guardMu.Lock()
+	reason := guardReason
+	guardMu.Unlock()
+	if reason != "" {
+		// Ensure no grandchild (e.g. `op`) outlives the worker and keeps the PTY slave open.
+		_ = syscall.Kill(-childPID, syscall.SIGKILL)
+	}
+
 	_ = master.Close()
 	<-doneOut
 	<-doneLog
+
+	if reason != "" {
+		return outBuf.Bytes(), reason, fmt.Errorf("%s", reason)
+	}
 	return outBuf.Bytes(), logBuf.String(), waitErr
 }
 

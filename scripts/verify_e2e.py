@@ -44,6 +44,19 @@ if "--version" in args or "-v" in args:
 if opts.get("sleep_vault") and len(args) >= 2 and args[0] == "vault" and args[1] == "list":
     time.sleep(float(opts["sleep_vault"]))
 
+if opts.get("interactive_prompt_stderr") and len(args) >= 2 and args[0] == "vault" and args[1] == "list":
+    sys.stderr.write("No accounts configured for use with 1Password CLI.\nDo you want to add an account manually now? [Y/n] ")
+    sys.stderr.flush()
+    time.sleep(30)
+    sys.exit(1)
+
+if opts.get("interactive_prompt_tty") and len(args) >= 2 and args[0] == "vault" and args[1] == "list":
+    with open("/dev/tty", "w", encoding="utf-8") as tty:
+        tty.write("Enter the password for alice@example.com at my.1password.com: ")
+        tty.flush()
+    time.sleep(30)
+    sys.exit(1)
+
 delay = float(opts.get("delay", 0))
 if delay > 0:
     time.sleep(delay)
@@ -854,7 +867,68 @@ class Runner:
                 return "disable cleared RAM & bypassed cache"
             self.check("Pause toggle clears RAM and restores cleanly", t_pause)
 
-            # 13. Restart & Stop
+            # 14. 1Password readiness reporting + interactive-prompt stall guard (stderr & /dev/tty)
+            def t_readiness_and_prompt_guard():
+                st, _ = self.status_json(fast=True)
+                rd = st.get("op_readiness") or {}
+                assert rd.get("ready") is True and rd.get("code") == "ready", f"unexpected op_readiness: {rd}"
+
+                # Missing `op` binary must fail fast with actionable guidance (never spin or fall back to host op)
+                env_no_op = self.env()
+                env_no_op["OP_REAL_BIN"] = str(self.tmpdir / "nonexistent-op-bin")
+                t0 = time.time()
+                p_no_op = subprocess.run(
+                    [str(self.cli_copy), "preauth", "--scope=work", "--ttl=4h"],
+                    env=env_no_op,
+                    text=True,
+                    capture_output=True,
+                    timeout=10,
+                )
+                assert p_no_op.returncode != 0, "expected preauth without op to fail"
+                assert "1Password CLI" in p_no_op.stderr, f"expected CLI guidance in stderr, got: {p_no_op.stderr!r}"
+                assert (time.time() - t0) < 3.0, "missing op preflight took too long"
+
+                # Interactive prompt on stderr must abort in <3s instead of hanging 30s/120s
+                self.set_fake_opts(interactive_prompt_stderr=True)
+                t1 = time.time()
+                p_stderr = self.cli(["preauth", "--scope=work", "--ttl=4h"], timeout=15)
+                dt_stderr = time.time() - t1
+                assert p_stderr.returncode != 0, "expected interactive stderr prompt to fail"
+                assert "CLI 集成" in p_stderr.stderr, f"expected CLI integration guidance, got: {p_stderr.stderr!r}"
+                assert dt_stderr < 3.0, f"stderr prompt guard took too long: {dt_stderr:.2f}s"
+
+                # Detached daemon preauth with interactive prompt must also finish fast and report last_error
+                t1d = time.time()
+                p_det = self.cli(["preauth", "--detach", "--scope=work", "--ttl=4h"], timeout=10)
+                assert p_det.returncode == 0, p_det.stderr
+                deadline = time.time() + 5
+                st_det = None
+                while time.time() < deadline:
+                    st_det, _ = self.status_json(fast=True)
+                    prog = st_det.get("preauth_progress") or {}
+                    if not prog.get("running") and prog.get("last_error"):
+                        break
+                    time.sleep(0.05)
+                dt_det = time.time() - t1d
+                prog = (st_det or {}).get("preauth_progress") or {}
+                assert prog.get("running") is False, f"detached preauth still running: {prog}"
+                assert "CLI 集成" in prog.get("last_error", ""), f"expected CLI guidance in last_error: {prog}"
+                assert dt_det < 4.0, f"detached prompt guard took too long: {dt_det:.2f}s"
+
+                # Interactive prompt written directly to /dev/tty must also abort in <3s
+                self.set_fake_opts(interactive_prompt_tty=True)
+                t2 = time.time()
+                p_tty = self.cli(["preauth", "--scope=work", "--ttl=4h"], timeout=15)
+                dt_tty = time.time() - t2
+                assert p_tty.returncode != 0, "expected interactive /dev/tty prompt to fail"
+                assert "CLI 集成" in p_tty.stderr, f"expected CLI integration guidance on tty abort, got: {p_tty.stderr!r}"
+                assert dt_tty < 3.0, f"tty prompt guard took too long: {dt_tty:.2f}s"
+
+                self.set_fake_opts()
+                return f"op_readiness=OK missing-op=fast stderr={dt_stderr:.2f}s detach={dt_det:.2f}s tty={dt_tty:.2f}s"
+            self.check("1Password readiness preflight & interactive-prompt stall guard (stderr + /dev/tty)", t_readiness_and_prompt_guard)
+
+            # 15. Restart & Stop
             def t_restart_stop():
                 pid1 = self.status_json(fast=True)[0]["pid"]
                 p = self.cli(["restart"])
