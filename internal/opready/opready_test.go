@@ -216,6 +216,54 @@ func TestCheckWithOptions_AllStates(t *testing.T) {
 			t.Fatalf("expected conservative allow when settings.json unreadable/malformed, got %+v", st)
 		}
 	})
+
+	t.Run("directory_permission_denied_conservative_allow_when_app_installed", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses 0000 directory permissions")
+		}
+		dir := t.TempDir()
+		appDir := filepath.Join(dir, "1Password.app")
+		if err := os.MkdirAll(appDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		lockedDir := filepath.Join(dir, "locked-container")
+		if err := os.MkdirAll(lockedDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		settingsPath := filepath.Join(lockedDir, "settings.json")
+		if err := os.WriteFile(settingsPath, []byte(`{"developers.cliSharedLockState.enabled": true}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(lockedDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chmod(lockedDir, 0o700) }()
+
+		st := CheckWithOptions(Options{
+			HomeDir:          dir,
+			AppPaths:         []string{appDir},
+			SettingsPath:     settingsPath,
+			OpConfigPath:     filepath.Join(dir, "no-op-config"),
+			FindOpFunc:       func() (string, error) { return "/opt/homebrew/bin/op", nil },
+			IsAppRunningFunc: func() bool { return true },
+		})
+		if !st.Ready || st.Code != CodeReady {
+			t.Fatalf("expected conservative allow on directory EACCES/EPERM when app installed, got %+v", st)
+		}
+
+		// When app is NOT installed and NOT running, directory permission error must NOT falsely mark AppInstalled.
+		stMissing := CheckWithOptions(Options{
+			HomeDir:          dir,
+			AppPaths:         []string{filepath.Join(dir, "missing.app")},
+			SettingsPath:     settingsPath,
+			OpConfigPath:     filepath.Join(dir, "no-op-config"),
+			FindOpFunc:       func() (string, error) { return "/opt/homebrew/bin/op", nil },
+			IsAppRunningFunc: func() bool { return false },
+		})
+		if stMissing.Ready || stMissing.Code != CodeAppMissing || stMissing.AppInstalled {
+			t.Fatalf("expected app_missing without false AppInstalled on locked dir, got %+v", stMissing)
+		}
+	})
 }
 
 func TestCheckWithOptions_HeadlessAndCustomModes(t *testing.T) {
@@ -289,6 +337,8 @@ func TestDetectInteractivePrompt(t *testing.T) {
 		"\x1b[1mEnter the sign-in address for your 1Password account:\x1b[0m ",
 		"Enter the password for alice@example.com at my.1password.com: ",
 		"Select account (use the arrow keys to navigate):",
+		"Select an account to use:",
+		"Choose an account:",
 		"There are no accounts configured for use with 1Password CLI.",
 	}
 	for _, s := range positives {

@@ -177,6 +177,14 @@ func CheckWithOptions(opts Options) Status {
 		st.AppInstalled = true
 	}
 
+	// If macOS TCC / directory permissions prevented reading settings.json (EPERM/EACCES),
+	// conservatively allow when 1Password Desktop is installed or running so we never falsely
+	// block legitimate users; Layer 2 PTY prompt guard still catches real stalls.
+	if settingsState.unreadable && !settingsState.exists && st.AppInstalled {
+		st.AppInitialized = true
+		st.CLIIntegrationEnabled = true
+	}
+
 	// 3. Evaluate final readiness code.
 	if !st.OpInstalled {
 		st.Ready = false
@@ -262,6 +270,7 @@ func CheckWithOptions(opts Options) Status {
 type desktopSettingsState struct {
 	exists     bool
 	parsed     bool
+	unreadable bool
 	cliEnabled bool
 }
 
@@ -274,9 +283,12 @@ func readDesktopSettings(path string) desktopSettingsState {
 		if errors.Is(err, os.ErrNotExist) {
 			return desktopSettingsState{exists: false}
 		}
-		// File exists (or container path exists) but couldn't be read (e.g. permission error).
+		if errors.Is(err, os.ErrPermission) {
+			return desktopSettingsState{unreadable: true}
+		}
+		// File exists (or container path exists) but couldn't be read for another reason.
 		if _, statErr := os.Stat(path); statErr == nil {
-			return desktopSettingsState{exists: true, parsed: false}
+			return desktopSettingsState{exists: true, parsed: false, unreadable: true}
 		}
 		return desktopSettingsState{exists: false}
 	}
@@ -330,7 +342,11 @@ func hasStandaloneOpAccounts(configPath string) bool {
 func is1PasswordDesktopRunning() bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "pgrep", "-x", "1Password").Output()
+	pgrepBin := "/usr/bin/pgrep"
+	if _, err := os.Stat(pgrepBin); err != nil {
+		pgrepBin = "pgrep"
+	}
+	out, err := exec.CommandContext(ctx, pgrepBin, "-x", "1Password").Output()
 	if err != nil {
 		return false
 	}
@@ -374,6 +390,8 @@ func DetectInteractivePrompt(raw string) (string, bool) {
 		strings.Contains(lower, "please enter your password"):
 		return "1Password CLI 正在等待终端输入主密码（未连接桌面端集成），请确认 1Password 桌面端已打开解锁并开启「与 1Password CLI 集成」", true
 	case strings.Contains(lower, "select account") ||
+		strings.Contains(lower, "select an account") ||
+		strings.Contains(lower, "choose an account") ||
 		strings.Contains(lower, "use the arrow keys to navigate"):
 		return "1Password CLI 需要交互选择账号，请先在 1Password 桌面端确认账号状态后重试", true
 	default:

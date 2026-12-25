@@ -1130,10 +1130,6 @@ func (d *Daemon) handleStartPreauth(pr *PreauthRequest) Response {
 	d.preauthErrUntil = time.Time{}
 	d.mu.Unlock()
 
-	if readiness := opready.Check(); !readiness.Ready {
-		return Response{Status: "error", Error: readiness.FullMessage()}
-	}
-
 	self, err := os.Executable()
 	if err != nil {
 		d.setPreauthErrorIfSeq(mySeq, "无法定位 CLI 可执行文件："+err.Error())

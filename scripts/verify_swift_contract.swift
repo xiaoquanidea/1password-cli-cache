@@ -131,6 +131,18 @@ struct SwiftContractVerifier {
             failed += 1
         }
 
+        // Verify prefixed Layer-2 prompt guard errors translate cleanly in English mode (no mixed Chinese).
+        let zhPrefixed = "预授权未完成：未检测到 1Password 桌面端 CLI 集成或已登录账号，请先打开 1Password 登录并在「设置 → 开发者」中开启「与 1Password CLI 集成」"
+        let enPrefixed = L10n.localizeDaemonText(zhPrefixed, en: true)
+        let hasCJK = enPrefixed.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+        if enPrefixed.hasPrefix("Pre-auth failed: ") && !hasCJK {
+            print("  [PASS] Swift English localization of prefixed prompt-guard error")
+            passed += 1
+        } else {
+            print("  [FAIL] Swift English localization still mixed: \(enPrefixed)")
+            failed += 1
+        }
+
         print("\nSwift Contract Summary: \(passed) passed, \(failed) failed")
         exit(failed == 0 ? 0 : 1)
     }

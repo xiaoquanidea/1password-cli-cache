@@ -1344,6 +1344,9 @@ final class CacheService: ObservableObject {
 
     func loadCatalog(refresh: Bool = true) async {
         guard !isLoadingCatalog else { return }
+        isLoadingCatalog = true
+        defer { isLoadingCatalog = false }
+
         if hasOpSetupIssue {
             await self.refresh(checkOpVersion: true)
             if hasOpSetupIssue {
@@ -1351,8 +1354,6 @@ final class CacheService: ObservableObject {
                 return
             }
         }
-        isLoadingCatalog = true
-        defer { isLoadingCatalog = false }
 
         var args = ["catalog"]
         if refresh {
@@ -1483,6 +1484,9 @@ final class CacheService: ObservableObject {
         full: Bool = false
     ) async {
         guard !isPreauthRunning && !isBusy else { return }
+        beginBusy()
+        defer { endBusy() }
+
         if hasOpSetupIssue || status?.opReadiness == nil {
             await refresh(checkOpVersion: true)
             if hasOpSetupIssue {
@@ -1490,8 +1494,6 @@ final class CacheService: ObservableObject {
                 return
             }
         }
-        beginBusy()
-        defer { endBusy() }
 
         if Self.hasNotificationBundle {
             Task { _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) }

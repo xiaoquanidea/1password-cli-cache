@@ -3,6 +3,7 @@ package cache
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -187,5 +188,33 @@ func TestDaemonAbortRecordsMatchingMissEvent(t *testing.T) {
 	}
 	if missEvents != 1 {
 		t.Fatalf("expected 1 matching miss event after AbortWithInfo, got %d (events=%+v)", missEvents, stats.RecentEvents)
+	}
+}
+
+func TestDaemonStartPreauthPreflightDoesNotLeakRunning(t *testing.T) {
+	t.Setenv("OP_REAL_BIN", filepath.Join(t.TempDir(), "nonexistent-op"))
+
+	sock := shortTempSock(t)
+	d := NewDaemon(sock, 10*time.Second)
+	if err := d.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer d.Stop()
+
+	c := NewClient(sock)
+	err := c.StartPreauth(PreauthRequest{Scope: "work", TTL: "4h"})
+	if err == nil {
+		t.Fatalf("expected StartPreauth preflight error when op binary missing")
+	}
+	if !strings.Contains(err.Error(), "1Password CLI") {
+		t.Fatalf("expected actionable CLI guidance error, got: %v", err)
+	}
+
+	stats, serr := c.Status()
+	if serr != nil {
+		t.Fatalf("Status: %v", serr)
+	}
+	if stats.PreauthProgress != nil && stats.PreauthProgress.Running {
+		t.Fatalf("preauthProgress.Running must stay false after preflight failure, got %+v", stats.PreauthProgress)
 	}
 }

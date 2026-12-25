@@ -2669,6 +2669,7 @@ struct DashboardView: View {
         let appRunning = r?.appRunning ?? false
         let cliEnabled = r?.cliIntegrationEnabled ?? false
         let allReady = (r?.ready ?? false)
+        let isNonDesktopAuth = allReady && !(r?.authMode ?? "").isEmpty && r?.authMode != "desktop_app"
 
         return VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .center, spacing: 11) {
@@ -2696,113 +2697,143 @@ struct DashboardView: View {
                 Spacer()
             }
 
-            VStack(spacing: 0) {
-                setupCheckRow(
-                    step: 1,
-                    ok: appInstalled,
-                    title: service.t("安装 1Password 桌面端", "Install 1Password Desktop"),
-                    subtitle: appInstalled
-                        ? service.t("已检测到 1Password 桌面端", "1Password Desktop detected")
-                        : service.t("需先安装 1Password 8 桌面端（brew install --cask 1password 或官网下载）", "Install 1Password 8 Desktop via Homebrew or 1password.com")
-                ) {
-                    if !appInstalled {
-                        HStack(spacing: 6) {
-                            Button(service.t("官网下载", "Download")) {
-                                service.open1PasswordDownloadPage(forCLI: false)
-                            }
-                            .modifier(TahoeRegularButtonModifier())
-                            .controlSize(.small)
-                            Button(service.t("复制 brew 命令", "Copy brew")) {
-                                service.copyInstallCommand("brew install --cask 1password")
-                            }
-                            .modifier(TahoeRegularButtonModifier())
-                            .controlSize(.small)
-                        }
+            if isNonDesktopAuth {
+                HStack(alignment: .center, spacing: 11) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 15))
+                        .foregroundStyle(Color.green)
+                        .frame(width: 20)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(service.t("已通过独立 CLI / 令牌模式就绪", "Ready via Standalone CLI / Token Mode"))
+                            .font(.system(size: 12.5, weight: .semibold))
+                        Text(service.t(
+                            "检测到当前认证方式为 \(r?.authMode ?? "")（无需依赖 1Password 桌面端集成）。",
+                            "Detected active auth mode: \(r?.authMode ?? "") (no 1Password Desktop integration required)."
+                        ))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
                     }
+                    Spacer()
                 }
-
-                insetDivider
-
-                setupCheckRow(
-                    step: 2,
-                    ok: opInstalled,
-                    title: service.t("安装官方 1Password CLI（op）", "Install Official 1Password CLI (op)"),
-                    subtitle: opInstalled
-                        ? service.t("已检测到官方 op（\(r?.opPath ?? "op")）", "Official op detected (\(r?.opPath ?? "op"))")
-                        : service.t("在终端执行 brew install --cask 1password-cli 安装官方命令行工具", "Run brew install --cask 1password-cli in Terminal to install op")
-                ) {
-                    if !opInstalled {
-                        HStack(spacing: 6) {
-                            Button(service.t("复制安装命令", "Copy Command")) {
-                                service.copyInstallCommand("brew install --cask 1password-cli")
-                            }
-                            .modifier(TahoeRegularButtonModifier())
-                            .controlSize(.small)
-                            Button(service.t("安装文档", "Docs")) {
-                                service.open1PasswordDownloadPage(forCLI: true)
-                            }
-                            .modifier(TahoeRegularButtonModifier())
-                            .controlSize(.small)
-                        }
-                    }
-                }
-
-                insetDivider
-
-                let appReadyStep = appInstalled && appInitialized && appRunning
-                setupCheckRow(
-                    step: 3,
-                    ok: appReadyStep,
-                    title: service.t("打开并登录 1Password 桌面端", "Open & Sign In to 1Password"),
-                    subtitle: {
-                        if appReadyStep {
-                            return service.t("1Password 桌面端运行中且已完成初始化", "1Password Desktop is running and initialized")
-                        }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.035))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.07), lineWidth: 0.75)
+                        )
+                )
+            } else {
+                VStack(spacing: 0) {
+                    setupCheckRow(
+                        step: 1,
+                        ok: appInstalled,
+                        title: service.t("安装 1Password 桌面端", "Install 1Password Desktop"),
+                        subtitle: appInstalled
+                            ? service.t("已检测到 1Password 桌面端", "1Password Desktop detected")
+                            : service.t("需先安装 1Password 8 桌面端（brew install --cask 1password 或官网下载）", "Install 1Password 8 Desktop via Homebrew or 1password.com")
+                    ) {
                         if !appInstalled {
-                            return service.t("完成第 1 步安装后，打开 1Password 并登录账号", "After step 1, launch 1Password and sign in to your account")
+                            HStack(spacing: 6) {
+                                Button(service.t("官网下载", "Download")) {
+                                    service.open1PasswordDownloadPage(forCLI: false)
+                                }
+                                .modifier(TahoeRegularButtonModifier())
+                                .controlSize(.small)
+                                Button(service.t("复制 brew 命令", "Copy brew")) {
+                                    service.copyInstallCommand("brew install --cask 1password")
+                                }
+                                .modifier(TahoeRegularButtonModifier())
+                                .controlSize(.small)
+                            }
                         }
-                        if !appInitialized {
-                            return service.t("检测到已安装 1Password，但尚未打开并登录账号", "1Password is installed but hasn't been opened and signed in yet")
+                    }
+
+                    insetDivider
+
+                    setupCheckRow(
+                        step: 2,
+                        ok: opInstalled,
+                        title: service.t("安装官方 1Password CLI（op）", "Install Official 1Password CLI (op)"),
+                        subtitle: opInstalled
+                            ? service.t("已检测到官方 op（\(r?.opPath ?? "op")）", "Official op detected (\(r?.opPath ?? "op"))")
+                            : service.t("在终端执行 brew install --cask 1password-cli 安装官方命令行工具", "Run brew install --cask 1password-cli in Terminal to install op")
+                    ) {
+                        if !opInstalled {
+                            HStack(spacing: 6) {
+                                Button(service.t("复制安装命令", "Copy Command")) {
+                                    service.copyInstallCommand("brew install --cask 1password-cli")
+                                }
+                                .modifier(TahoeRegularButtonModifier())
+                                .controlSize(.small)
+                                Button(service.t("安装文档", "Docs")) {
+                                    service.open1PasswordDownloadPage(forCLI: true)
+                                }
+                                .modifier(TahoeRegularButtonModifier())
+                                .controlSize(.small)
+                            }
                         }
-                        return service.t("1Password 当前未运行，请先打开并解锁", "1Password is currently closed — launch and unlock it first")
-                    }()
-                ) {
-                    if appInstalled && !appReadyStep {
-                        Button(service.t("打开 1Password", "Open 1Password")) {
-                            service.open1PasswordApp()
+                    }
+
+                    insetDivider
+
+                    let appReadyStep = appInstalled && appInitialized && appRunning
+                    setupCheckRow(
+                        step: 3,
+                        ok: appReadyStep,
+                        title: service.t("打开并登录 1Password 桌面端", "Open & Sign In to 1Password"),
+                        subtitle: {
+                            if appReadyStep {
+                                return service.t("1Password 桌面端运行中且已完成初始化", "1Password Desktop is running and initialized")
+                            }
+                            if !appInstalled {
+                                return service.t("完成第 1 步安装后，打开 1Password 并登录账号", "After step 1, launch 1Password and sign in to your account")
+                            }
+                            if !appInitialized {
+                                return service.t("检测到已安装 1Password，但尚未打开并登录账号", "1Password is installed but hasn't been opened and signed in yet")
+                            }
+                            return service.t("1Password 当前未运行，请先打开并解锁", "1Password is currently closed — launch and unlock it first")
+                        }()
+                    ) {
+                        if appInstalled && !appReadyStep {
+                            Button(service.t("打开 1Password", "Open 1Password")) {
+                                service.open1PasswordApp()
+                            }
+                            .modifier(TahoeRegularButtonModifier())
+                            .controlSize(.small)
                         }
-                        .modifier(TahoeRegularButtonModifier())
-                        .controlSize(.small)
+                    }
+
+                    insetDivider
+
+                    setupCheckRow(
+                        step: 4,
+                        ok: cliEnabled,
+                        title: service.t("开启「与 1Password CLI 集成」", "Enable \"Integrate with 1Password CLI\""),
+                        subtitle: cliEnabled
+                            ? service.t("已开启 1Password 桌面端 CLI 集成", "1Password Desktop CLI integration is enabled")
+                            : service.t("在 1Password 中打开「设置 (⌘,) → 开发者」，勾选「与 1Password CLI 集成」", "In 1Password, open Settings (⌘,) → Developer and check \"Integrate with 1Password CLI\"")
+                    ) {
+                        if appInstalled && !cliEnabled {
+                            Button(service.t("打开 1Password", "Open 1Password")) {
+                                service.open1PasswordApp()
+                            }
+                            .modifier(TahoeRegularButtonModifier())
+                            .controlSize(.small)
+                        }
                     }
                 }
-
-                insetDivider
-
-                setupCheckRow(
-                    step: 4,
-                    ok: cliEnabled,
-                    title: service.t("开启「与 1Password CLI 集成」", "Enable \"Integrate with 1Password CLI\""),
-                    subtitle: cliEnabled
-                        ? service.t("已开启 1Password 桌面端 CLI 集成", "1Password Desktop CLI integration is enabled")
-                        : service.t("在 1Password 中打开「设置 (⌘,) → 开发者」，勾选「与 1Password CLI 集成」", "In 1Password, open Settings (⌘,) → Developer and check \"Integrate with 1Password CLI\"")
-                ) {
-                    if appInstalled && !cliEnabled {
-                        Button(service.t("打开 1Password", "Open 1Password")) {
-                            service.open1PasswordApp()
-                        }
-                        .modifier(TahoeRegularButtonModifier())
-                        .controlSize(.small)
-                    }
-                }
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.035))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.07), lineWidth: 0.75)
+                        )
+                )
             }
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.035))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.07), lineWidth: 0.75)
-                    )
-            )
 
             Text(service.t(
                 "提示：检查状态每 2 秒自动刷新；如使用 Service Account Token 等纯命令行模式，可直接在终端设置环境变量。",

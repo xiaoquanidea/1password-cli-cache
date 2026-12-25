@@ -318,13 +318,19 @@ func RunCommandInSharedPTYWithGuard(
 	waitErr := cmd.Wait()
 	close(stopSig)
 	signal.Stop(sigCh)
-	_ = master.Close()
-	<-doneOut
-	<-doneLog
 
 	guardMu.Lock()
 	reason := guardReason
 	guardMu.Unlock()
+	if reason != "" {
+		// Ensure no grandchild (e.g. `op`) outlives the worker and keeps the PTY slave open.
+		_ = syscall.Kill(-childPID, syscall.SIGKILL)
+	}
+
+	_ = master.Close()
+	<-doneOut
+	<-doneLog
+
 	if reason != "" {
 		return outBuf.Bytes(), reason, fmt.Errorf("%s", reason)
 	}
