@@ -24,6 +24,7 @@ import (
 	"github.com/xiaoquanidea/1password-cli-cache/internal/cache"
 	"github.com/xiaoquanidea/1password-cli-cache/internal/classify"
 	"github.com/xiaoquanidea/1password-cli-cache/internal/config"
+	"github.com/xiaoquanidea/1password-cli-cache/internal/opready"
 	"github.com/xiaoquanidea/1password-cli-cache/internal/ptyrun"
 	"github.com/xiaoquanidea/1password-cli-cache/internal/realop"
 	"github.com/xiaoquanidea/1password-cli-cache/internal/sshagent"
@@ -59,8 +60,9 @@ type statusJSON struct {
 	ConfigPath       string                    `json:"config_path"`
 	RealOp           string                    `json:"real_op"`
 	RealOpVersion    string                    `json:"real_op_version"`
-	KnownOpVersion   string                    `json:"known_op_version"`
-	OpVersionChanged bool                      `json:"op_version_changed"`
+	KnownOpVersion   string                      `json:"known_op_version"`
+	OpVersionChanged bool                        `json:"op_version_changed"`
+	OpReadiness      *opready.Status             `json:"op_readiness,omitempty"`
 	Config           config.Config               `json:"config"`
 	Snapshot         *vaultindex.SnapshotSummary `json:"snapshot,omitempty"`
 	LastSnapshotEnd  *cache.SnapshotEndInfo      `json:"last_snapshot_end,omitempty"`
@@ -308,7 +310,11 @@ func runStatus(client *cache.Client, sock string, args []string) int {
 		}
 	}
 
-	realBin, _ := realop.Find()
+	readiness := opready.Check()
+	realBin := readiness.OpPath
+	if realBin == "" {
+		realBin, _ = realop.Find()
+	}
 	cfg := config.Load()
 
 	var realVer string
@@ -355,6 +361,7 @@ func runStatus(client *cache.Client, sock string, args []string) int {
 			RealOpVersion:    realVer,
 			KnownOpVersion:   knownVer,
 			OpVersionChanged: opChanged,
+			OpReadiness:      &readiness,
 			Config:           cfg,
 			Snapshot:         &vaultindex.SnapshotSummary{Active: false},
 			PreauthProgress:  &cache.PreauthProgress{Running: false},
@@ -419,6 +426,9 @@ func runStatus(client *cache.Client, sock string, args []string) int {
 		if realBin != "" {
 			fmt.Printf("Real op:     %s (%s)\n", realBin, realVer)
 		}
+		if !readiness.Ready {
+			fmt.Printf("1Password:   %s\n", readiness.FullMessage())
+		}
 		if opChanged {
 			fmt.Printf("Notice:      official op changed (%s -> %s); unknown flags auto-passthrough\n", knownVer, realVer)
 		}
@@ -449,6 +459,9 @@ func runStatus(client *cache.Client, sock string, args []string) int {
 	fmt.Printf("Socket:      %s\n", stats.Socket)
 	if realBin != "" {
 		fmt.Printf("Real op:     %s (%s)\n", realBin, realVer)
+	}
+	if !readiness.Ready {
+		fmt.Printf("1Password:   %s\n", readiness.FullMessage())
 	}
 	if verMismatch {
 		fmt.Printf("Warning:     daemon v%s != CLI v%s; run '1password-cli-cache restart'\n", stats.DaemonVersion, version)
@@ -492,6 +505,11 @@ func runCatalog(client *cache.Client, args []string) int {
 		return 0
 	}
 
+	if readiness := opready.Check(); !readiness.Ready {
+		fmt.Fprintln(os.Stderr, readiness.FullMessage())
+		return 1
+	}
+
 	self, err := os.Executable()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "cannot determine self binary: %v\n", err)
@@ -502,7 +520,7 @@ func runCatalog(client *cache.Client, args []string) int {
 	}
 
 	env := append(os.Environ(), "OP_CACHE_ACTIVE=1")
-	outBytes, ptyLog, runErr := ptyrun.RunCommandInSharedPTY(self, []string{"_catalog-worker"}, env)
+	outBytes, ptyLog, runErr := ptyrun.RunCommandInSharedPTYWithGuard(self, []string{"_catalog-worker"}, env, opready.DetectInteractivePrompt)
 	if runErr != nil {
 		msg := strings.TrimSpace(strings.ReplaceAll(ptyLog, "\r", ""))
 		if msg != "" {
@@ -519,6 +537,10 @@ func runCatalog(client *cache.Client, args []string) int {
 }
 
 func runCatalogWorker() int {
+	if readiness := opready.Check(); !readiness.Ready {
+		fmt.Fprintln(os.Stderr, readiness.FullMessage())
+		return 1
+	}
 	realBin, err := realop.Find()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "找不到官方 op 命令：%v\n", err)
@@ -537,19 +559,7 @@ func runCatalogWorker() int {
 	opEnv = append(opEnv, "OP_CACHE_ACTIVE=1")
 
 	runRealOp := func(timeout time.Duration, opArgs ...string) ([]byte, string, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		defer cancel()
-		var outBuf, errBuf bytes.Buffer
-		cmd := exec.CommandContext(ctx, realBin, opArgs...)
-		cmd.Env = opEnv
-		cmd.Stdin = os.Stdin
-		cmd.Stdout = &outBuf
-		cmd.Stderr = &errBuf
-		err := cmd.Run()
-		if ctx.Err() == context.DeadlineExceeded {
-			return outBuf.Bytes(), "等待 1Password 授权或响应超时", ctx.Err()
-		}
-		return outBuf.Bytes(), strings.TrimSpace(errBuf.String()), err
+		return runRealOpWithPromptGuard(realBin, opEnv, timeout, opArgs...)
 	}
 
 	vaultsRaw, errText, err := runRealOp(90*time.Second, "vault", "list", "--format", "json")
@@ -692,6 +702,11 @@ func runPreauth(client *cache.Client, args []string) int {
 		}
 	}
 
+	if readiness := opready.Check(); !readiness.Ready {
+		fmt.Fprintln(os.Stderr, readiness.FullMessage())
+		return 1
+	}
+
 	self, err := os.Executable()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "cannot determine self binary: %v\n", err)
@@ -703,7 +718,7 @@ func runPreauth(client *cache.Client, args []string) int {
 
 	workerArgs := append([]string{"_preauth-worker"}, args...)
 	env := append(os.Environ(), "OP_CACHE_ACTIVE=1")
-	outBytes, ptyLog, runErr := ptyrun.RunCommandInSharedPTY(self, workerArgs, env)
+	outBytes, ptyLog, runErr := ptyrun.RunCommandInSharedPTYWithGuard(self, workerArgs, env, opready.DetectInteractivePrompt)
 	if len(outBytes) > 0 {
 		_, _ = os.Stdout.Write(outBytes)
 	}
@@ -759,6 +774,11 @@ func runPreauthWorker(client *cache.Client, args []string) int {
 		workers = 12
 	}
 
+	if readiness := opready.Check(); !readiness.Ready {
+		fmt.Fprintln(os.Stderr, readiness.FullMessage())
+		return 1
+	}
+
 	realBin, err := realop.Find()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "找不到官方 op 命令：%v\n", err)
@@ -805,22 +825,10 @@ func runPreauthWorker(client *cache.Client, args []string) int {
 	opEnv = append(opEnv, "OP_CACHE_ACTIVE=1")
 
 	// Helper: run official `op` with bounded timeout inheriting our controlling PTY
-	// while capturing clean stdout directly into an isolated RAM buffer.
+	// while capturing clean stdout directly into an isolated RAM buffer and aborting
+	// immediately if `op` falls back to an interactive terminal prompt.
 	runRealOp := func(timeout time.Duration, opArgs ...string) ([]byte, string, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		defer cancel()
-		var outBuf bytes.Buffer
-		var errBuf bytes.Buffer
-		cmd := exec.CommandContext(ctx, realBin, opArgs...)
-		cmd.Env = opEnv
-		cmd.Stdin = os.Stdin
-		cmd.Stdout = &outBuf
-		cmd.Stderr = &errBuf
-		err := cmd.Run()
-		if ctx.Err() == context.DeadlineExceeded {
-			return outBuf.Bytes(), "等待 1Password 授权或响应超时", ctx.Err()
-		}
-		return outBuf.Bytes(), strings.TrimSpace(errBuf.String()), err
+		return runRealOpWithPromptGuard(realBin, opEnv, timeout, opArgs...)
 	}
 
 	// Step 1: Unlock PTY session once via `op vault list --format json` (up to 120s for human Touch ID).
@@ -1298,6 +1306,78 @@ func runPreauthWorker(client *cache.Client, args []string) int {
 	return 0
 }
 
+// runRealOpWithPromptGuard executes official `op` inside the caller's shared controlling PTY
+// while streaming stderr so interactive terminal prompts (e.g. when Desktop App CLI integration
+// is off or no accounts are configured) abort immediately instead of stalling for 120s.
+func runRealOpWithPromptGuard(realBin string, opEnv []string, timeout time.Duration, opArgs ...string) ([]byte, string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	var outBuf bytes.Buffer
+	cmd := exec.CommandContext(ctx, realBin, opArgs...)
+	cmd.Env = opEnv
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = &outBuf
+	cmd.WaitDelay = 1 * time.Second
+
+	stderrPipe, perr := cmd.StderrPipe()
+	if perr != nil {
+		var errBuf bytes.Buffer
+		cmd.Stderr = &errBuf
+		err := cmd.Run()
+		if ctx.Err() == context.DeadlineExceeded {
+			return outBuf.Bytes(), "等待 1Password 授权或响应超时", ctx.Err()
+		}
+		return outBuf.Bytes(), strings.TrimSpace(errBuf.String()), err
+	}
+
+	if err := cmd.Start(); err != nil {
+		return nil, "", err
+	}
+
+	var errBuf bytes.Buffer
+	var promptMu sync.Mutex
+	var promptReason string
+	stderrDone := make(chan struct{})
+	go func() {
+		defer close(stderrDone)
+		tmp := make([]byte, 4096)
+		triggered := false
+		for {
+			nr, rerr := stderrPipe.Read(tmp)
+			if nr > 0 {
+				errBuf.Write(tmp[:nr])
+				if !triggered {
+					if reason, matched := opready.DetectInteractivePrompt(errBuf.String()); matched {
+						triggered = true
+						promptMu.Lock()
+						promptReason = reason
+						promptMu.Unlock()
+						cancel()
+					}
+				}
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+
+	<-stderrDone
+	err := cmd.Wait()
+
+	promptMu.Lock()
+	reason := promptReason
+	promptMu.Unlock()
+	if reason != "" {
+		return outBuf.Bytes(), reason, errors.New(reason)
+	}
+	if ctx.Err() == context.DeadlineExceeded {
+		return outBuf.Bytes(), "等待 1Password 授权或响应超时", ctx.Err()
+	}
+	return outBuf.Bytes(), strings.TrimSpace(errBuf.String()), err
+}
+
 // friendlyOpError turns raw 1Password CLI stderr (e.g. "[ERROR] 2026/12/10 20:26:04 authorization prompt dismissed...")
 // into concise, user-friendly Chinese messages.
 func friendlyOpError(raw string) string {
@@ -1315,6 +1395,9 @@ func friendlyOpError(raw string) string {
 			rest = strings.TrimSpace(parts[2])
 		}
 		s = rest
+	}
+	if promptMsg, matched := opready.DetectInteractivePrompt(s); matched {
+		return promptMsg
 	}
 	lower := strings.ToLower(s)
 	switch {
@@ -2035,9 +2118,37 @@ func runDoctor(client *cache.Client, sock string) int {
 	realBin, err := realop.Find()
 	if err != nil {
 		fmt.Printf("[FAIL] Official op not found: %v\n", err)
+		fmt.Printf("       Fix: brew install --cask 1password-cli\n")
 	} else {
 		realVer, _ := realop.Version(realBin)
 		fmt.Printf("[OK]   Official op -> %s (resolved: %s, version: %s)\n", realBin, realop.ResolvedPath(realBin), realVer)
+	}
+
+	readiness := opready.Check()
+	switch readiness.Code {
+	case opready.CodeReady:
+		switch readiness.AuthMode {
+		case "desktop_app":
+			fmt.Printf("[OK]   1Password Desktop App running & CLI integration enabled\n")
+		default:
+			fmt.Printf("[OK]   1Password auth ready (mode=%s)\n", readiness.AuthMode)
+		}
+	case opready.CodeOpMissing:
+		if !readiness.AppInstalled {
+			fmt.Printf("[WARN] 1Password Desktop App not found (install via 'brew install --cask 1password' or 1password.com)\n")
+		}
+	case opready.CodeAppMissing:
+		fmt.Printf("[FAIL] 1Password Desktop App not installed (and no standalone CLI account / service token)\n")
+		fmt.Printf("       Fix: %s\n", readiness.ActionHint)
+	case opready.CodeAppNotSetup:
+		fmt.Printf("[WARN] 1Password Desktop App installed (%s) but not yet initialized/signed in\n", readiness.AppPath)
+		fmt.Printf("       Fix: %s\n", readiness.ActionHint)
+	case opready.CodeCLIIntegrationDisabled:
+		fmt.Printf("[WARN] 1Password Desktop CLI integration is disabled\n")
+		fmt.Printf("       Fix: %s\n", readiness.ActionHint)
+	case opready.CodeAppNotRunning:
+		fmt.Printf("[WARN] 1Password Desktop App is not running (CLI integration enabled)\n")
+		fmt.Printf("       Fix: %s\n", readiness.ActionHint)
 	}
 
 	fmt.Printf("[INFO] Socket path (%d bytes): %s\n", len(sock), sock)

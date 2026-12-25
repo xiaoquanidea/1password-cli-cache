@@ -26,6 +26,7 @@ import (
 
 	"github.com/xiaoquanidea/1password-cli-cache/internal/classify"
 	"github.com/xiaoquanidea/1password-cli-cache/internal/config"
+	"github.com/xiaoquanidea/1password-cli-cache/internal/opready"
 	"github.com/xiaoquanidea/1password-cli-cache/internal/sshagent"
 	"github.com/xiaoquanidea/1password-cli-cache/internal/vaultindex"
 )
@@ -1064,6 +1065,33 @@ func (d *Daemon) handleStartPreauth(pr *PreauthRequest) Response {
 			return Response{Status: "ok"}
 		}
 	}
+	d.mu.Unlock()
+
+	// Run passive read-only environment readiness check outside the mutex so we fail fast
+	// with actionable guidance instead of entering waiting_auth and stalling in a hidden PTY.
+	if readiness := opready.Check(); !readiness.Ready {
+		return Response{Status: "error", Error: readiness.FullMessage()}
+	}
+
+	d.mu.Lock()
+	if d.stopping {
+		d.mu.Unlock()
+		return Response{Status: "error", Error: "daemon stopping"}
+	}
+	if !d.cfg.Enabled {
+		d.mu.Unlock()
+		return Response{Status: "error", Error: "缓存当前已暂停，请先启用缓存"}
+	}
+	if d.preauthProgress.Running {
+		if d.preauthPID > 0 && !processAlive(d.preauthPID) {
+			d.preauthProgress = PreauthProgress{}
+			d.preauthPID = 0
+			d.preauthPGID = 0
+		} else {
+			d.mu.Unlock()
+			return Response{Status: "ok"}
+		}
+	}
 	cfgSnap := d.cfg
 	scope := cfgSnap.PreauthScope
 	ttlStr := fmt.Sprintf("%d", cfgSnap.PreauthTTLSeconds)
@@ -1101,6 +1129,10 @@ func (d *Daemon) handleStartPreauth(pr *PreauthRequest) Response {
 	}
 	d.preauthErrUntil = time.Time{}
 	d.mu.Unlock()
+
+	if readiness := opready.Check(); !readiness.Ready {
+		return Response{Status: "error", Error: readiness.FullMessage()}
+	}
 
 	self, err := os.Executable()
 	if err != nil {
@@ -2724,6 +2756,10 @@ func (d *Daemon) handleCatalog(refresh bool) Response {
 		return Response{Status: "ok", Catalog: cat}
 	}
 	d.mu.Unlock()
+
+	if readiness := opready.Check(); !readiness.Ready {
+		return Response{Status: "error", Error: readiness.FullMessage()}
+	}
 
 	self, err := os.Executable()
 	if err != nil {

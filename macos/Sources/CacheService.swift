@@ -391,6 +391,52 @@ struct CatalogInfo: Codable, Equatable {
     }
 }
 
+struct OpReadiness: Codable, Equatable {
+    let ready: Bool
+    let code: String
+    let authMode: String
+    let opInstalled: Bool
+    let opPath: String
+    let appInstalled: Bool
+    let appPath: String
+    let appRunning: Bool
+    let appInitialized: Bool
+    let cliIntegrationEnabled: Bool
+    let message: String
+    let actionHint: String
+
+    enum CodingKeys: String, CodingKey {
+        case ready
+        case code
+        case authMode = "auth_mode"
+        case opInstalled = "op_installed"
+        case opPath = "op_path"
+        case appInstalled = "app_installed"
+        case appPath = "app_path"
+        case appRunning = "app_running"
+        case appInitialized = "app_initialized"
+        case cliIntegrationEnabled = "cli_integration_enabled"
+        case message
+        case actionHint = "action_hint"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ready = try c.decodeIfPresent(Bool.self, forKey: .ready) ?? true
+        self.code = try c.decodeIfPresent(String.self, forKey: .code) ?? "ready"
+        self.authMode = try c.decodeIfPresent(String.self, forKey: .authMode) ?? ""
+        self.opInstalled = try c.decodeIfPresent(Bool.self, forKey: .opInstalled) ?? false
+        self.opPath = try c.decodeIfPresent(String.self, forKey: .opPath) ?? ""
+        self.appInstalled = try c.decodeIfPresent(Bool.self, forKey: .appInstalled) ?? false
+        self.appPath = try c.decodeIfPresent(String.self, forKey: .appPath) ?? ""
+        self.appRunning = try c.decodeIfPresent(Bool.self, forKey: .appRunning) ?? false
+        self.appInitialized = try c.decodeIfPresent(Bool.self, forKey: .appInitialized) ?? false
+        self.cliIntegrationEnabled = try c.decodeIfPresent(Bool.self, forKey: .cliIntegrationEnabled) ?? false
+        self.message = try c.decodeIfPresent(String.self, forKey: .message) ?? ""
+        self.actionHint = try c.decodeIfPresent(String.self, forKey: .actionHint) ?? ""
+    }
+}
+
 struct StatusPayload: Codable, Equatable {
     let version: String
     let daemonVersion: String
@@ -419,6 +465,7 @@ struct StatusPayload: Codable, Equatable {
     var realOpVersion: String
     let knownOpVersion: String
     var opVersionChanged: Bool
+    let opReadiness: OpReadiness?
     let config: CacheConfig
     let snapshot: SnapshotSummary?
     let lastSnapshotEnd: SnapshotEndInfo?
@@ -456,6 +503,7 @@ struct StatusPayload: Codable, Equatable {
         case realOpVersion = "real_op_version"
         case knownOpVersion = "known_op_version"
         case opVersionChanged = "op_version_changed"
+        case opReadiness = "op_readiness"
         case config
         case snapshot
         case lastSnapshotEnd = "last_snapshot_end"
@@ -495,6 +543,7 @@ struct StatusPayload: Codable, Equatable {
         self.realOpVersion = try c.decodeIfPresent(String.self, forKey: .realOpVersion) ?? ""
         self.knownOpVersion = try c.decodeIfPresent(String.self, forKey: .knownOpVersion) ?? ""
         self.opVersionChanged = try c.decodeIfPresent(Bool.self, forKey: .opVersionChanged) ?? false
+        self.opReadiness = try c.decodeIfPresent(OpReadiness.self, forKey: .opReadiness)
         self.config = try c.decodeIfPresent(CacheConfig.self, forKey: .config) ?? .defaultValue
         self.snapshot = try c.decodeIfPresent(SnapshotSummary.self, forKey: .snapshot)
         self.lastSnapshotEnd = try c.decodeIfPresent(SnapshotEndInfo.self, forKey: .lastSnapshotEnd)
@@ -559,6 +608,7 @@ final class CacheService: ObservableObject {
     @Published private(set) var fetchedCatalogVaults: [String] = []
     @Published private(set) var fetchedCatalogTags: [String] = []
     @Published private(set) var isLoadingCatalog: Bool = false
+    @Published var showOpSetupGuide: Bool = false
     var skipAutoRefresh: Bool = false
 
     var availableVaults: [String] {
@@ -662,6 +712,18 @@ final class CacheService: ObservableObject {
         status?.preauthProgress?.running == true
     }
 
+    /// Non-nil when 1Password Desktop / CLI / CLI integration is missing or not ready for pre-auth.
+    var opSetupIssue: OpReadiness? {
+        guard let r = status?.opReadiness, !r.ready else {
+            return nil
+        }
+        return r
+    }
+
+    var hasOpSetupIssue: Bool {
+        opSetupIssue != nil
+    }
+
     /// Non-nil when the most recent pre-auth snapshot ended unexpectedly (expired or wiped by a mutation)
     /// and no replacement snapshot is currently active.
     var snapshotUnexpectedEnd: SnapshotEndInfo? {
@@ -689,6 +751,9 @@ final class CacheService: ObservableObject {
 
     /// True when the menu bar icon should surface a subtle attention dot.
     var needsPreauthAttention: Bool {
+        if hasOpSetupIssue {
+            return true
+        }
         if snapshotUnexpectedEnd != nil {
             return true
         }
@@ -1279,6 +1344,13 @@ final class CacheService: ObservableObject {
 
     func loadCatalog(refresh: Bool = true) async {
         guard !isLoadingCatalog else { return }
+        if hasOpSetupIssue {
+            await self.refresh(checkOpVersion: true)
+            if hasOpSetupIssue {
+                showOpSetupGuide = true
+                return
+            }
+        }
         isLoadingCatalog = true
         defer { isLoadingCatalog = false }
 
@@ -1302,12 +1374,90 @@ final class CacheService: ObservableObject {
             return
         }
 
+        await self.refresh()
+        if hasOpSetupIssue {
+            showOpSetupGuide = true
+            return
+        }
+
         let rawErr = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
         if rawErr.contains("已取消") || rawErr.lowercased().contains("cancel") || rawErr.lowercased().contains("dismiss") {
             showFeedback(t("已取消读取", "Cancelled loading list"), isError: false)
         } else {
             let msg = rawErr.isEmpty ? t("读取 1Password 列表失败", "Failed to load 1Password catalog") : localizeDaemonText(rawErr)
             showFeedback(msg, isError: true)
+        }
+    }
+
+    // MARK: - 1Password Environment Setup Guidance Actions
+
+    func open1PasswordApp() {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        var appURL: URL?
+        if let p = status?.opReadiness?.appPath, !p.isEmpty, fm.fileExists(atPath: p) {
+            appURL = URL(fileURLWithPath: p)
+        } else if let resolved = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.1password.1password") {
+            appURL = resolved
+        } else {
+            for candidate in ["/Applications/1Password.app", "\(home)/Applications/1Password.app"] {
+                if fm.fileExists(atPath: candidate) {
+                    appURL = URL(fileURLWithPath: candidate)
+                    break
+                }
+            }
+        }
+
+        guard let url = appURL else {
+            open1PasswordDownloadPage(forCLI: false)
+            return
+        }
+
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = true
+        let code = status?.opReadiness?.code ?? ""
+        NSWorkspace.shared.openApplication(at: url, configuration: cfg) { [weak self] _, err in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let err {
+                    self.showFeedback(self.t("打开 1Password 失败：\(err.localizedDescription)", "Failed to open 1Password: \(err.localizedDescription)"), isError: true)
+                    return
+                }
+                switch code {
+                case "cli_integration_disabled":
+                    self.showFeedback(self.t("已打开 1Password，请前往「设置 (⌘,) → 开发者」开启「与 1Password CLI 集成」", "Opened 1Password. Go to Settings (⌘,) → Developer and enable \"Integrate with 1Password CLI\"."), isError: false)
+                case "app_not_setup":
+                    self.showFeedback(self.t("已打开 1Password，请先登录账号，再在「设置 → 开发者」开启 CLI 集成", "Opened 1Password. Sign in first, then enable CLI integration in Settings → Developer."), isError: false)
+                default:
+                    self.showFeedback(self.t("已打开 1Password，解锁后可立即返回一键提前授权", "Opened 1Password. Unlock it and return to Pre-Authorize."), isError: false)
+                }
+            }
+        }
+    }
+
+    func open1PasswordDownloadPage(forCLI: Bool = false) {
+        let urlStr = forCLI
+            ? "https://developer.1password.com/docs/cli/get-started/"
+            : "https://1password.com/downloads/mac/"
+        if let url = URL(string: urlStr) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func copyInstallCommand(_ command: String) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(command, forType: .string)
+        showFeedback(t("已复制命令：\(command)", "Copied: \(command)"), isError: false)
+    }
+
+    func recheckEnvironment() async {
+        guard !isBusy else { return }
+        beginBusy()
+        defer { endBusy() }
+        await refresh(checkOpVersion: true)
+        if !hasOpSetupIssue {
+            showFeedback(t("1Password 环境已就绪，现在可以一键提前授权", "1Password environment is ready for Pre-Authorization"), isError: false)
         }
     }
 
@@ -1333,6 +1483,13 @@ final class CacheService: ObservableObject {
         full: Bool = false
     ) async {
         guard !isPreauthRunning && !isBusy else { return }
+        if hasOpSetupIssue || status?.opReadiness == nil {
+            await refresh(checkOpVersion: true)
+            if hasOpSetupIssue {
+                showOpSetupGuide = true
+                return
+            }
+        }
         beginBusy()
         defer { endBusy() }
 
@@ -1356,8 +1513,14 @@ final class CacheService: ObservableObject {
 
         let res = await runCLI(args, timeoutSeconds: 8.0)
         if res.exitCode != 0 {
-            let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            showFeedback(msg.isEmpty ? t("启动预授权失败", "Failed to start pre-authorization") : localizeDaemonText(msg), isError: true)
+            await refresh(checkOpVersion: true)
+            if hasOpSetupIssue {
+                showOpSetupGuide = true
+            } else {
+                let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                showFeedback(msg.isEmpty ? t("启动预授权失败", "Failed to start pre-authorization") : localizeDaemonText(msg), isError: true)
+            }
+            return
         } else {
             wasPreauthRunning = true
         }

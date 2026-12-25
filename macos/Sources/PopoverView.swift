@@ -54,6 +54,10 @@ struct PopoverView: View {
         VStack(alignment: .leading, spacing: 10) {
             headerSection
 
+            if let issue = service.opSetupIssue {
+                opSetupPopoverBanner(issue)
+            }
+
             if let st = service.status, st.opVersionChanged {
                 opVersionBanner(from: st.knownOpVersion, to: st.realOpVersion)
             }
@@ -110,6 +114,7 @@ struct PopoverView: View {
     private var controlCenterTiles: some View {
         let preauthSubtitle: String = {
             if service.isPreauthRunning { return service.t("正在载入…", "Loading…") }
+            if service.hasOpSetupIssue { return service.t("需先配置 1Password", "Setup required") }
             if let snap = service.status?.snapshot, snap.active {
                 let dur = formatShortDuration(snap.remainingSeconds)
                 return service.t("\(snap.itemCount) 条 · \(dur)", "\(snap.itemCount) items · \(dur)")
@@ -136,14 +141,29 @@ struct PopoverView: View {
 
         return HStack(spacing: 9) {
             ControlCenterGlassTile(
-                icon: "touchid",
-                title: service.isPreauthRunning ? service.t("授权中…", "Authorizing…") : service.t("一键提前授权", "Pre-Authorize"),
+                icon: service.hasOpSetupIssue ? "wrench.and.screwdriver" : "touchid",
+                title: service.isPreauthRunning
+                    ? service.t("授权中…", "Authorizing…")
+                    : (service.hasOpSetupIssue ? service.t("配置 1Password", "Set Up 1Password") : service.t("一键提前授权", "Pre-Authorize")),
                 subtitle: preauthSubtitle,
                 isAccent: service.config.enabled,
                 isLoading: service.isPreauthRunning,
                 isDisabled: service.isPreauthRunning || service.isBusy || !service.config.enabled
             ) {
-                Task { await service.runPreauthWithSavedDefaults() }
+                Task {
+                    if service.hasOpSetupIssue {
+                        await service.refresh(checkOpVersion: true)
+                        if service.hasOpSetupIssue {
+                            service.showOpSetupGuide = true
+                            onOpenDashboard()
+                            return
+                        }
+                    }
+                    await service.runPreauthWithSavedDefaults()
+                    if service.showOpSetupGuide {
+                        onOpenDashboard()
+                    }
+                }
             }
 
             ControlCenterGlassTile(
@@ -336,6 +356,112 @@ struct PopoverView: View {
 
     // MARK: - Notices & Footer
 
+    private func opSetupPopoverBanner(_ issue: OpReadiness) -> some View {
+        let title: String = {
+            switch issue.code {
+            case "op_missing":
+                return issue.appInstalled
+                    ? service.t("未安装官方 op CLI", "1Password CLI (op) missing")
+                    : service.t("未安装 1Password 与 CLI", "1Password & CLI not installed")
+            case "app_missing":
+                return service.t("未安装 1Password 桌面端", "1Password Desktop missing")
+            case "app_not_setup":
+                return service.t("请先打开并登录 1Password", "Sign in to 1Password first")
+            case "cli_integration_disabled":
+                return service.t("尚未开启 1Password CLI 集成", "CLI integration is disabled")
+            case "app_not_running":
+                return service.t("1Password 桌面端未运行", "1Password Desktop not running")
+            default:
+                return service.t("1Password 环境未就绪", "1Password setup required")
+            }
+        }()
+        let detail: String = {
+            switch issue.code {
+            case "op_missing":
+                return service.t("安装后即可一键提前授权", "Install CLI to enable Pre-Auth")
+            case "app_missing":
+                return service.t("安装并开启 CLI 集成后即可免弹窗", "Install & enable CLI integration")
+            case "app_not_setup":
+                return service.t("登录后在「设置 → 开发者」开启 CLI 集成", "Sign in, then enable CLI integration")
+            case "cli_integration_disabled":
+                return service.t("1Password → 设置 → 开发者 → CLI 集成", "1Password → Settings → Developer")
+            case "app_not_running":
+                return service.t("启动并解锁 1Password 后即可授权", "Open & unlock 1Password to continue")
+            default:
+                return service.localizeDaemonText(issue.actionHint)
+            }
+        }()
+
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .top, spacing: 7) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.orange)
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(detail)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 4)
+            }
+
+            HStack(spacing: 6) {
+                if issue.appInstalled && (issue.code == "app_not_setup" || issue.code == "cli_integration_disabled" || issue.code == "app_not_running") {
+                    Button {
+                        service.open1PasswordApp()
+                    } label: {
+                        Text(service.t("打开 1Password", "Open 1Password"))
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .modifier(TahoeRegularButtonModifier())
+                    .controlSize(.small)
+                } else if issue.code == "app_missing" {
+                    Button {
+                        service.open1PasswordDownloadPage(forCLI: false)
+                    } label: {
+                        Text(service.t("下载 1Password", "Download"))
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .modifier(TahoeRegularButtonModifier())
+                    .controlSize(.small)
+                } else if issue.code == "op_missing" {
+                    Button {
+                        let cmd = issue.appInstalled
+                            ? "brew install --cask 1password-cli"
+                            : "brew install --cask 1password 1password-cli"
+                        service.copyInstallCommand(cmd)
+                    } label: {
+                        Text(service.t("复制安装命令", "Copy Install Cmd"))
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .modifier(TahoeRegularButtonModifier())
+                    .controlSize(.small)
+                }
+
+                Button {
+                    service.showOpSetupGuide = true
+                    onOpenDashboard()
+                } label: {
+                    Text(service.t("查看引导", "Setup Guide"))
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .modifier(TahoeRegularButtonModifier())
+                .controlSize(.small)
+
+                Spacer()
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .modifier(TahoeGlassPillSurface(cornerRadius: 12, tint: .orange))
+    }
+
     private func opVersionBanner(from oldVer: String, to newVer: String) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle")
@@ -423,13 +549,23 @@ struct PopoverView: View {
 
     private var statusColor: Color {
         if !service.config.enabled { return .orange }
-        if service.snapshotUnexpectedEnd != nil || service.sshNeedsPreauth { return .orange }
+        if service.hasOpSetupIssue || service.snapshotUnexpectedEnd != nil || service.sshNeedsPreauth { return .orange }
         if service.status?.running == true { return .green }
         return .secondary
     }
 
     private var statusSubtitle: String {
         if !service.config.enabled { return service.t("缓存已暂停", "Cache paused") }
+        if let issue = service.opSetupIssue {
+            switch issue.code {
+            case "op_missing": return service.t("未安装 1Password CLI · 需配置", "op CLI missing · setup needed")
+            case "app_missing": return service.t("未安装 1Password · 需配置", "1Password missing · setup needed")
+            case "app_not_setup": return service.t("1Password 未登录 · 需配置", "1Password not signed in")
+            case "cli_integration_disabled": return service.t("未开启 CLI 集成 · 需配置", "CLI integration disabled")
+            case "app_not_running": return service.t("1Password 未运行 · 请先打开", "1Password not running")
+            default: return service.t("1Password 需先配置", "1Password setup required")
+            }
+        }
         if let prog = service.status?.preauthProgress, prog.running {
             if prog.total > 0 {
                 return service.t("正在载入缓存 \(prog.loaded)/\(prog.total)…", "Loading cache \(prog.loaded)/\(prog.total)…")
