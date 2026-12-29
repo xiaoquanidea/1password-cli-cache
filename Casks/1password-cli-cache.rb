@@ -1,6 +1,6 @@
 cask "1password-cli-cache" do
-  version "0.9.18"
-  sha256 "91cf0058479f20c652d27f478e8b0e840820c8a8e9cb0c1f8c07e5a2e4046597"
+  version "0.9.19"
+  sha256 "cd2d075da691e9cc06189e16afcb0b5bfb61fa8f75086a429c76e0931bb3560f"
 
   url "https://github.com/xiaoquanidea/1password-cli-cache/releases/download/v#{version}/1Password-CLI-Cache-#{version}-darwin-universal.zip"
   name "1Password CLI Cache"
