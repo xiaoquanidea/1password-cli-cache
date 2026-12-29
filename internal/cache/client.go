@@ -359,14 +359,21 @@ func (c *Client) Put(key, token string, ttl time.Duration, data []byte, summary 
 }
 
 func (c *Client) PutWithHint(key, token string, ttl time.Duration, data []byte, summary, targetHint string) error {
+	return c.PutWithUpsert(key, token, ttl, data, summary, targetHint, "", nil, nil)
+}
+
+func (c *Client) PutWithUpsert(key, token string, ttl time.Duration, data []byte, summary, targetHint, accountScope string, item *vaultindex.ItemMeta, fullJSON []byte) error {
 	resp, err := c.do(Request{
-		Op:         "put",
-		Key:        key,
-		Token:      token,
-		TTLSeconds: int64(ttl.Seconds()),
-		Data:       data,
-		Summary:    summary,
-		TargetHint: targetHint,
+		Op:           "put",
+		Key:          key,
+		Token:        token,
+		TTLSeconds:   int64(ttl.Seconds()),
+		Data:         data,
+		Summary:      summary,
+		TargetHint:   targetHint,
+		AccountScope: accountScope,
+		UpsertItem:   item,
+		UpsertData:   fullJSON,
 	}, 10*time.Second)
 	if err != nil {
 		return err
@@ -409,6 +416,24 @@ func (c *Client) ClearWithSource(reason, source string) (int, error) {
 
 func (c *Client) InvalidateMutation(kind, target, vault, reason string) (int, error) {
 	return c.InvalidateMutationWithUpsert(kind, target, vault, reason, "", nil, nil)
+}
+
+func (c *Client) InvalidateBypassRead(target, vault, reason, contentHash string) (int, error) {
+	resp, err := c.do(Request{
+		Op:                "invalidate_mutation",
+		MutateKind:        "bypass_read",
+		MutateTarget:      target,
+		MutateVault:       vault,
+		Reason:            reason,
+		BypassContentHash: contentHash,
+	}, 2*time.Second)
+	if err != nil {
+		return 0, err
+	}
+	if resp.Status != "ok" {
+		return 0, errors.New(resp.Error)
+	}
+	return resp.Cleared, nil
 }
 
 func (c *Client) InvalidateMutationWithUpsert(kind, target, vault, reason, accountScope string, item *vaultindex.ItemMeta, fullJSON []byte) (int, error) {

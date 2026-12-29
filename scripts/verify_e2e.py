@@ -719,11 +719,23 @@ class Runner:
                 assert pr.returncode == 0 and "db-pass-99" in pr.stdout
                 assert len(self.fake_calls()) == before_calls, "Prod DB should still hit RAM after editing GitLab"
 
-                # 10c. OP_NO_CACHE=1 op item get "Prod DB" bypass read evicts stale Prod DB (1 item remains)
-                pb = self.op(["item", "get", "Prod DB", "--format", "json"], extra_env={"OP_NO_CACHE": "1"})
-                assert pb.returncode == 0
+                # 10c. Unchanged OP_NO_CACHE=1 full-JSON get preserves snapshot item (incl. SSH keys),
+                #      while non-JSON bypass read (`op read`) still evicts only Prod DB and a subsequent
+                #      normal full-JSON get self-heals Prod DB back into the active snapshot!
+                pb_same = self.op(["item", "get", "Prod SSH Key", "--format", "json"], extra_env={"OP_NO_CACHE": "1"})
+                assert pb_same.returncode == 0
+                st_same, _ = self.status_json(fast=True)
+                assert st_same["snapshot"]["active"] is True and st_same["snapshot"]["item_count"] == 2, f"unchanged bypass read must preserve Prod SSH Key: {st_same['snapshot']}"
+
+                pb = self.op(["read", "op://Personal/Prod DB/password"], extra_env={"OP_NO_CACHE": "1"})
+                assert pb.returncode == 0 and "db-pass-99" in pb.stdout
                 st_b, _ = self.status_json(fast=True)
-                assert st_b["snapshot"]["active"] is True and st_b["snapshot"]["item_count"] == 1, f"bypass read should evict Prod DB: {st_b['snapshot']}"
+                assert st_b["snapshot"]["active"] is True and st_b["snapshot"]["item_count"] == 1, f"non-JSON bypass read should evict Prod DB: {st_b['snapshot']}"
+
+                ph = self.op(["item", "get", "Prod DB", "--format", "json"])
+                assert ph.returncode == 0 and "db-pass-99" in ph.stdout
+                st_h, _ = self.status_json(fast=True)
+                assert st_h["snapshot"]["active"] is True and st_h["snapshot"]["item_count"] == 2 and st_h["entries"] == 0, f"normal get should self-heal Prod DB into snapshot: {st_h}"
 
                 # 10d. Global mutation (vault delete) still wipes entire remaining snapshot + entries and records last_snapshot_end!
                 pg = self.op(["vault", "delete", "Work"], extra_env={"OP_NO_CACHE": "1"})

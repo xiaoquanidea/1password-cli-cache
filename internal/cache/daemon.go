@@ -807,6 +807,9 @@ func (d *Daemon) handleAcquire(key string, args []string, accountScope, defaultF
 }
 
 func (d *Daemon) handlePut(req Request) Response {
+	defer zeroBytes(req.Data)
+	defer zeroBytes(req.UpsertData)
+
 	if req.Key == "" || req.Token == "" {
 		return Response{Status: "error", Error: "missing key or inflight token"}
 	}
@@ -883,6 +886,33 @@ func (d *Daemon) handlePut(req Request) Response {
 		d.snapshotCoversPutLocked(req.Summary, req.TargetHint, req.Data) {
 		d.recordEventLocked(evTime, "op", "miss", "", in.caller, req.Summary, req.TargetHint, in.missReason, len(req.Data))
 		return Response{Status: "ok"}
+	}
+
+	// Self-heal active pre-authorized snapshot when a normal full-JSON `op item get` fetches an
+	// item that is still in snapshot.index.ListItems (e.g. evicted by a stale bypass_read or remote
+	// reconcile version bump, NOT manually deleted via delete-index) so cipherItems and sshPubKeys
+	// recover automatically without duplicating the secret in on-demand entries.
+	if req.UpsertItem != nil && len(req.UpsertData) > 0 && d.snapshot != nil && d.snapshot.index != nil &&
+		!isExpired(now, d.snapshot.expiresAt, d.snapshot.expiresAtMono) {
+		if _, alreadyInCipher := d.snapshot.cipherItems[req.UpsertItem.ID]; !alreadyInCipher {
+			inList := false
+			for _, lm := range d.snapshot.index.ListItems {
+				if lm.ID == req.UpsertItem.ID {
+					inList = true
+					break
+				}
+			}
+			if inList {
+				acctScope := req.AccountScope
+				if acctScope == "" {
+					acctScope = in.accountScope
+				}
+				if _, healed := d.upsertSnapshotItemLocked(now, *req.UpsertItem, req.UpsertData, acctScope); healed {
+					d.recordEventLocked(evTime, "op", "miss", "", in.caller, req.Summary, req.TargetHint, in.missReason, len(req.Data))
+					return Response{Status: "ok"}
+				}
+			}
+		}
 	}
 
 	if len(req.Data) <= d.cfg.MaxEntryBytes {
@@ -1756,15 +1786,23 @@ func (d *Daemon) handleDeleteSnapshotItem(itemID, caller string) bool {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	var itemTitle, itemVault string
+	var itemTitle, itemVaultID, itemVaultName string
 	if d.snapshot != nil && d.snapshot.index != nil {
 		for _, it := range d.snapshot.index.Items {
 			if it.ID == itemID {
 				itemTitle = it.Title
-				itemVault = it.VaultName
+				itemVaultID = it.VaultID
+				itemVaultName = it.VaultName
 				break
 			}
 		}
+	}
+	var vaultAliases []string
+	if itemVaultName != "" {
+		vaultAliases = append(vaultAliases, itemVaultName)
+	}
+	if itemVaultID != "" && !strings.EqualFold(itemVaultID, itemVaultName) {
+		vaultAliases = append(vaultAliases, itemVaultID)
 	}
 	title, ok := d.evictSnapshotItemLocked(itemID, true)
 	if !ok {
@@ -1773,8 +1811,8 @@ func (d *Daemon) handleDeleteSnapshotItem(itemID, caller string) bool {
 	// Also evict any stale on-demand cache entries for this same item so removing it from
 	// the pre-auth index guarantees the next read fetches a fresh value from official op.
 	for k, e := range d.entries {
-		if onDemandEntryMatchesTarget(e, itemID, itemVault) ||
-			(itemTitle != "" && onDemandEntryMatchesTarget(e, itemTitle, itemVault)) {
+		if onDemandEntryMatchesTarget(e, itemID, vaultAliases) ||
+			(itemTitle != "" && onDemandEntryMatchesTarget(e, itemTitle, vaultAliases)) {
 			d.deleteEntryLocked(k, e)
 		}
 	}
@@ -1796,7 +1834,80 @@ func snapshotItemMatchesTarget(it vaultindex.ItemMeta, target, vault string) boo
 	return it.ID == target || strings.EqualFold(it.Title, target)
 }
 
-func onDemandEntryMatchesTarget(e *cacheEntry, target, vault string) bool {
+// looksLikeOpID reports whether s looks like an opaque 1Password 26-char lowercase alphanumeric ID.
+func looksLikeOpID(s string) bool {
+	if len(s) != 26 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+// resolveVaultAliasesLocked returns all known equivalent vault identifiers (vault ID and vault name)
+// for a requested `--vault` selector so on-demand targetHint matching works identically whether the
+// caller passed a vault ID or vault name.
+func (d *Daemon) resolveVaultAliasesLocked(vault string, upsert *vaultindex.ItemMeta, matchedItems []vaultindex.ItemMeta) []string {
+	v := strings.TrimSpace(vault)
+	if v == "" {
+		return nil
+	}
+	aliases := []string{v}
+	addAlias := func(cand string) {
+		cand = strings.TrimSpace(cand)
+		if cand == "" {
+			return
+		}
+		for _, ex := range aliases {
+			if strings.EqualFold(ex, cand) {
+				return
+			}
+		}
+		aliases = append(aliases, cand)
+	}
+	if upsert != nil && (strings.EqualFold(upsert.VaultID, v) || strings.EqualFold(upsert.VaultName, v)) {
+		addAlias(upsert.VaultID)
+		addAlias(upsert.VaultName)
+	}
+	if d.snapshot != nil && d.snapshot.index != nil {
+		for _, sv := range d.snapshot.index.Vaults {
+			if strings.EqualFold(sv.ID, v) || strings.EqualFold(sv.Name, v) {
+				addAlias(sv.ID)
+				addAlias(sv.Name)
+			}
+		}
+	}
+	for _, it := range matchedItems {
+		if strings.EqualFold(it.VaultID, v) || strings.EqualFold(it.VaultName, v) {
+			addAlias(it.VaultID)
+			addAlias(it.VaultName)
+		}
+	}
+	return aliases
+}
+
+func vaultMatchesAliases(vaultPart string, vaultAliases []string) bool {
+	if len(vaultAliases) == 0 {
+		return true
+	}
+	for _, a := range vaultAliases {
+		if strings.EqualFold(vaultPart, a) {
+			return true
+		}
+	}
+	// Fail-safe when no ID<->Name resolution was available (only the raw caller selector exists)
+	// and one side is an opaque 1Password Vault ID while the other is a human vault name.
+	if len(vaultAliases) == 1 && looksLikeOpID(vaultAliases[0]) != looksLikeOpID(vaultPart) {
+		return true
+	}
+	return false
+}
+
+func onDemandEntryMatchesTarget(e *cacheEntry, target string, vaultAliases []string) bool {
 	if target == "" {
 		return false
 	}
@@ -1812,10 +1923,8 @@ func onDemandEntryMatchesTarget(e *cacheEntry, target, vault string) bool {
 		if idx := strings.LastIndex(h, " ("); idx > 0 {
 			titlePart := strings.TrimSpace(h[:idx])
 			vaultPart := strings.TrimSpace(h[idx+2 : len(h)-1])
-			if strings.EqualFold(titlePart, target) {
-				if vault == "" || strings.EqualFold(vaultPart, vault) {
-					return true
-				}
+			if strings.EqualFold(titlePart, target) && vaultMatchesAliases(vaultPart, vaultAliases) {
+				return true
 			}
 		}
 	}
@@ -1826,10 +1935,9 @@ func onDemandEntryMatchesTarget(e *cacheEntry, target, vault string) bool {
 			body = body[:q]
 		}
 		parts := strings.Split(body, "/")
-		if len(parts) >= 2 && strings.EqualFold(strings.TrimSpace(parts[1]), target) {
-			if vault == "" || strings.EqualFold(strings.TrimSpace(parts[0]), vault) {
-				return true
-			}
+		if len(parts) >= 2 && strings.EqualFold(strings.TrimSpace(parts[1]), target) &&
+			vaultMatchesAliases(strings.TrimSpace(parts[0]), vaultAliases) {
+			return true
 		}
 	}
 	return false
@@ -2026,6 +2134,7 @@ func (d *Daemon) handleInvalidateMutation(req Request, caller string) int {
 
 	var matchedIDs []string
 	var matchedTitles []string
+	var matchedItems []vaultindex.ItemMeta
 	exactIDMatch := false
 	hasMatchedID := func(id string) bool {
 		for _, mid := range matchedIDs {
@@ -2041,6 +2150,7 @@ func (d *Daemon) handleInvalidateMutation(req Request, caller string) int {
 			if snapshotItemMatchesTarget(it, target, vault) || matchByUpsertID {
 				if !hasMatchedID(it.ID) {
 					matchedIDs = append(matchedIDs, it.ID)
+					matchedItems = append(matchedItems, it)
 				}
 				if it.Title != "" {
 					matchedTitles = append(matchedTitles, it.Title)
@@ -2051,6 +2161,7 @@ func (d *Daemon) handleInvalidateMutation(req Request, caller string) int {
 			}
 		}
 	}
+	vaultAliases := d.resolveVaultAliasesLocked(vault, req.UpsertItem, matchedItems)
 
 	// Evict matching on-demand entries (plus list entries for mutations, not bypass_read).
 	// Do this before upsert so freed on-demand bytes are available under MaxTotalBytes and stale values never linger.
@@ -2071,7 +2182,7 @@ func (d *Daemon) handleInvalidateMutation(req Request, caller string) int {
 			continue
 		}
 		for _, t := range evictTargets {
-			if onDemandEntryMatchesTarget(e, t, vault) {
+			if onDemandEntryMatchesTarget(e, t, vaultAliases) {
 				lbl := e.targetHint
 				if lbl == "" {
 					lbl = target
@@ -2110,7 +2221,21 @@ func (d *Daemon) handleInvalidateMutation(req Request, caller string) int {
 			// Exact single-ID deletion removes the item cleanly from ListItems without needing list fallback.
 			markListStale = false
 		}
+		bypassHash := strings.TrimSpace(req.BypassContentHash)
 		for _, id := range matchedIDs {
+			if kind == "bypass_read" && bypassHash != "" {
+				if si, exists := d.snapshot.cipherItems[id]; exists {
+					if plain, derr := d.decryptSnapshotLocked(si.ciphertext); derr == nil {
+						curHash, hok := vaultindex.CanonicalItemHash(plain)
+						zeroBytes(plain)
+						if hok && curHash == bypassHash {
+							// Live bypass read matches cached snapshot item byte-for-byte; keep
+							// snapshot entry and any indexed SSH public key intact.
+							continue
+						}
+					}
+				}
+			}
 			if lbl, ok := d.evictSnapshotItemOptsLocked(id, removeFromList, markListStale); ok {
 				affected++
 				evictedLabels = append(evictedLabels, lbl)
@@ -2244,7 +2369,7 @@ func (d *Daemon) handleReconcileList(req Request, caller string) int {
 		allChanged = append(allChanged, deletedTitles...)
 		for k, e := range d.entries {
 			for _, t := range allChanged {
-				if onDemandEntryMatchesTarget(e, t, "") {
+				if onDemandEntryMatchesTarget(e, t, nil) {
 					d.deleteEntryLocked(k, e)
 					evicted++
 					break

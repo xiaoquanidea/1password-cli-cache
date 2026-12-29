@@ -455,6 +455,28 @@ func sanitizeItemJSON(raw []byte) (id string, category string, out []byte, ok bo
 	return id, category, b, true
 }
 
+// CanonicalItemHash computes a deterministic SHA-256 hex digest of a sanitized
+// single-item JSON payload (sorting JSON object keys via encoding/json.Marshal
+// so whitespace or field ordering differences never cause false mismatches).
+// Temporary canonical bytes are zeroed before returning.
+func CanonicalItemHash(sanitized []byte) (string, bool) {
+	trimmed := bytes.TrimSpace(sanitized)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return "", false
+	}
+	var obj any
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return "", false
+	}
+	canonical, err := json.Marshal(obj)
+	if err != nil {
+		return "", false
+	}
+	defer zeroSlice(canonical)
+	sum := sha256.Sum256(canonical)
+	return hex.EncodeToString(sum[:]), true
+}
+
 func isExcludedCategory(cat string) bool {
 	nc := normalizeCategory(cat)
 	for _, ex := range ExcludedSensitiveCategories {
