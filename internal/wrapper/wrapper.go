@@ -381,6 +381,8 @@ func isStandardFullItemGetJSON(args, env []string) bool {
 			format = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(arg, "--format=")))
 		case arg == "--fields" || strings.HasPrefix(arg, "--fields="):
 			return false
+		case arg == "--otp" || strings.HasPrefix(arg, "--otp="):
+			return false
 		case arg == "--share-link" || strings.HasPrefix(arg, "--share-link="):
 			return false
 		case arg == "--include-archive":

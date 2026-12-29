@@ -893,6 +893,15 @@ func makeTestEd25519SSHItemJSON(t *testing.T, id, title, vaultID, vaultName stri
 
 func TestBypassReadPreservesUnchangedSSHKeyAndSelfHealsStale(t *testing.T) {
 	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	t.Setenv("OP_CACHE_CONFIG", cfgPath)
+	t.Setenv("OP_CACHE_SSH_CONFIG", "none")
+	testCfg := config.Default()
+	testCfg.SSHAgentEnabled = true
+	if err := config.SaveTo(cfgPath, testCfg); err != nil {
+		t.Fatalf("SaveTo config: %v", err)
+	}
+
 	counterPath := filepath.Join(dir, "count")
 	sshOutFile := filepath.Join(dir, "ssh_item.json")
 	manualOutFile := filepath.Join(dir, "manual_item.json")
@@ -1070,6 +1079,8 @@ esac
 
 func TestEditWithVaultIDEvictsOnDemandEntryByVaultName(t *testing.T) {
 	dir := t.TempDir()
+	t.Setenv("OP_CACHE_CONFIG", filepath.Join(dir, "config.json"))
+	t.Setenv("OP_CACHE_SSH_CONFIG", "none")
 	counterPath := filepath.Join(dir, "count")
 	stateFile := filepath.Join(dir, "tag")
 	if err := os.WriteFile(stateFile, []byte("old-tag"), 0o600); err != nil {
