@@ -2,6 +2,13 @@ package wrapper
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"encoding/pem"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -827,5 +834,381 @@ func TestWrapperEnvironmentSecretAndProvisioningCompat(t *testing.T) {
 	}
 	if st.Entries != 0 {
 		t.Fatalf("expected provisioning configure to clear on-demand entries, got %d", st.Entries)
+	}
+}
+
+func makeTestEd25519SSHItemJSON(t *testing.T, id, title, vaultID, vaultName string, version int) ([]byte, []byte) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatalf("MarshalPKCS8PrivateKey: %v", err)
+	}
+	privPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8})
+
+	var keyBlob bytes.Buffer
+	writeStr := func(b []byte) {
+		var l [4]byte
+		binary.BigEndian.PutUint32(l[:], uint32(len(b)))
+		keyBlob.Write(l[:])
+		keyBlob.Write(b)
+	}
+	writeStr([]byte("ssh-ed25519"))
+	writeStr(pub)
+
+	pubLine := "ssh-ed25519 " + base64.StdEncoding.EncodeToString(keyBlob.Bytes()) + " " + title
+	compact, err := json.Marshal(map[string]any{
+		"id":       id,
+		"title":    title,
+		"version":  version,
+		"category": "SSH_KEY",
+		"vault":    map[string]any{"id": vaultID, "name": vaultName},
+		"fields": []map[string]any{
+			{"id": "public_key", "type": "STRING", "label": "public key", "value": pubLine},
+			{"id": "private_key", "type": "SSHKEY", "label": "private key", "value": string(privPEM)},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal ssh item: %v", err)
+	}
+	pretty, err := json.MarshalIndent(map[string]any{
+		"fields": []map[string]any{
+			{"label": "public key", "type": "STRING", "id": "public_key", "value": pubLine},
+			{"label": "private key", "type": "SSHKEY", "id": "private_key", "value": string(privPEM)},
+		},
+		"vault":    map[string]any{"name": vaultName, "id": vaultID},
+		"category": "SSH_KEY",
+		"version":  version,
+		"title":    title,
+		"id":       id,
+	}, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal pretty ssh item: %v", err)
+	}
+	return compact, pretty
+}
+
+func TestBypassReadPreservesUnchangedSSHKeyAndSelfHealsStale(t *testing.T) {
+	dir := t.TempDir()
+	counterPath := filepath.Join(dir, "count")
+	sshOutFile := filepath.Join(dir, "ssh_item.json")
+	manualOutFile := filepath.Join(dir, "manual_item.json")
+	fakeOp := filepath.Join(dir, "real-op")
+
+	sshCompactV1, sshPrettyV1 := makeTestEd25519SSHItemJSON(t, "ssh-item-1", "Test Laptop SSH", "va111111111111111111111111", "Personal", 1)
+	_, sshPrettyV2 := makeTestEd25519SSHItemJSON(t, "ssh-item-1", "Test Laptop SSH", "va111111111111111111111111", "Personal", 2)
+	manualItemJSON := []byte(`{"id":"manual-1","title":"Manually Evicted","version":1,"vault":{"id":"va111111111111111111111111","name":"Personal"},"category":"LOGIN","fields":[{"id":"password","type":"CONCEALED","label":"password","value":"m-pass"}]}`)
+
+	if err := os.WriteFile(sshOutFile, sshPrettyV1, 0o600); err != nil {
+		t.Fatalf("write sshOutFile: %v", err)
+	}
+	if err := os.WriteFile(manualOutFile, manualItemJSON, 0o600); err != nil {
+		t.Fatalf("write manualOutFile: %v", err)
+	}
+
+	script := `#!/bin/sh
+COUNT_FILE="` + counterPath + `"
+n=0
+if [ -f "$COUNT_FILE" ]; then n=$(cat "$COUNT_FILE"); fi
+n=$((n + 1))
+echo "$n" > "$COUNT_FILE"
+case "$*" in
+  *"ssh-item-1"*)
+    cat "` + sshOutFile + `"
+    ;;
+  *"manual-1"*)
+    cat "` + manualOutFile + `"
+    ;;
+  *)
+    echo '{}'
+    ;;
+esac
+`
+	if err := os.WriteFile(fakeOp, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fakeOp: %v", err)
+	}
+
+	sock := shortTempSock(t)
+	d := cache.NewDaemon(sock, 10*time.Minute)
+	if err := d.Start(); err != nil {
+		t.Fatalf("Start daemon: %v", err)
+	}
+	defer d.Stop()
+
+	client := cache.NewClient(sock)
+	cfg := config.Default()
+
+	if _, err := client.PutSnapshot(&vaultindex.SnapshotPayload{
+		Scope:      "work",
+		ScopeLabel: "工作与开发全量",
+		Categories: []string{"Login", "SSH Key"},
+		TTLSeconds: 3600,
+		KeepOnLock: true,
+		VaultsRaw:  []byte(`[{"id":"va111111111111111111111111","name":"Personal"}]`),
+		ItemSummaries: []vaultindex.ItemMeta{
+			{ID: "ssh-item-1", Title: "Test Laptop SSH", VaultID: "va111111111111111111111111", VaultName: "Personal", Category: "SSH_KEY", Version: 1, SummaryJSON: []byte(`{"id":"ssh-item-1","title":"Test Laptop SSH","vault":{"id":"va111111111111111111111111","name":"Personal"},"category":"SSH_KEY","version":1}`)},
+			{ID: "manual-1", Title: "Manually Evicted", VaultID: "va111111111111111111111111", VaultName: "Personal", Category: "LOGIN", Version: 1, SummaryJSON: []byte(`{"id":"manual-1","title":"Manually Evicted","vault":{"id":"va111111111111111111111111","name":"Personal"},"category":"LOGIN","version":1}`)},
+		},
+		ItemFullJSONs: map[string][]byte{
+			"ssh-item-1": sshCompactV1,
+			"manual-1":   manualItemJSON,
+		},
+	}); err != nil {
+		t.Fatalf("PutSnapshot: %v", err)
+	}
+
+	runOp := func(args []string, extraEnv ...string) (int, string) {
+		t.Helper()
+		var out, errBuf bytes.Buffer
+		env := append([]string{"PATH=" + os.Getenv("PATH")}, extraEnv...)
+		code := Run(Options{
+			RealBin: fakeOp,
+			Args:    args,
+			Env:     env,
+			Stdout:  &out,
+			Stderr:  &errBuf,
+			Client:  client,
+			Config:  &cfg,
+			TTL:     10 * time.Minute,
+		})
+		return code, out.String()
+	}
+
+	st0, err := client.Status()
+	if err != nil || st0.SSHAgentKeys != 1 {
+		t.Fatalf("expected 1 cached SSH key initially, got %+v err=%v", st0, err)
+	}
+
+	// 1. Read-only OP_NO_CACHE=1 get of UNCHANGED SSH key (even with pretty JSON / different key order)
+	//    MUST NOT evict the snapshot item or drop sshPubKeys!
+	code, bypassOut1 := runOp([]string{"item", "get", "ssh-item-1", "--format=json"}, "OP_NO_CACHE=1")
+	if code != 0 || !strings.Contains(bypassOut1, "Test Laptop SSH") {
+		t.Fatalf("unchanged bypass read failed: code=%d out=%q", code, bypassOut1)
+	}
+	st1, err := client.Status()
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if st1.SSHAgentKeys != 1 {
+		t.Fatalf("unchanged OP_NO_CACHE=1 read must preserve SSH key in RAM, got SSHAgentKeys=%d", st1.SSHAgentKeys)
+	}
+	if st1.Snapshot == nil || st1.Snapshot.ItemCount != 2 {
+		t.Fatalf("unchanged OP_NO_CACHE=1 read must preserve snapshot ItemCount=2, got %+v", st1.Snapshot)
+	}
+	for _, ev := range st1.RecentEvents {
+		if ev.Outcome == "delete" && strings.Contains(ev.TargetHint, "Test Laptop SSH") {
+			t.Fatalf("unchanged OP_NO_CACHE=1 read must not log spurious delete event: %+v", ev)
+		}
+	}
+
+	// 2. When the SSH key actually rotated on upstream, OP_NO_CACHE=1 read MUST evict the stale snapshot key
+	//    (and never write secrets on OP_NO_CACHE=1).
+	if err := os.WriteFile(sshOutFile, sshPrettyV2, 0o600); err != nil {
+		t.Fatalf("write rotated sshOutFile: %v", err)
+	}
+	code, _ = runOp([]string{"item", "get", "ssh-item-1", "--format=json"}, "OP_NO_CACHE=1")
+	if code != 0 {
+		t.Fatalf("rotated bypass read failed: code=%d", code)
+	}
+	st2, err := client.Status()
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if st2.SSHAgentKeys != 0 {
+		t.Fatalf("rotated OP_NO_CACHE=1 read must evict stale SSH key, got SSHAgentKeys=%d", st2.SSHAgentKeys)
+	}
+
+	// 3. Subsequent normal `op item get ssh-item-1 --format=json` fetches v2 once and self-heals snapshot + sshPubKeys!
+	callsBeforeHeal := readCount(t, counterPath)
+	code, healedOut := runOp([]string{"item", "get", "ssh-item-1", "--format=json"})
+	if code != 0 || !strings.Contains(healedOut, `"version": 2`) {
+		t.Fatalf("normal item get after stale eviction failed: code=%d out=%q", code, healedOut)
+	}
+	if got := readCount(t, counterPath); got != callsBeforeHeal+1 {
+		t.Fatalf("expected 1 upstream fetch to heal snapshot, got %d -> %d", callsBeforeHeal, got)
+	}
+	st3, err := client.Status()
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if st3.SSHAgentKeys != 1 {
+		t.Fatalf("normal item get should self-heal SSHAgentKeys back to 1, got %d", st3.SSHAgentKeys)
+	}
+	if st3.Entries != 0 {
+		t.Fatalf("self-healed snapshot item should not duplicate into on-demand entries, got Entries=%d", st3.Entries)
+	}
+	// Follow-up read hits healed snapshot with 0 upstream calls.
+	code, hitOut := runOp([]string{"item", "get", "ssh-item-1", "--format=json"})
+	if code != 0 || !strings.Contains(hitOut, `"version":2`) || readCount(t, counterPath) != callsBeforeHeal+1 {
+		t.Fatalf("expected healed snapshot hit with 0 extra calls: code=%d count=%d out=%q", code, readCount(t, counterPath), hitOut)
+	}
+
+	// 4. Manually evicted item (`delete-index`) MUST NOT be resurrected into snapshot by normal `op item get`.
+	if deleted, err := client.DeleteSnapshotItem("manual-1"); err != nil || !deleted {
+		t.Fatalf("DeleteSnapshotItem(manual-1) failed: deleted=%v err=%v", deleted, err)
+	}
+	code, _ = runOp([]string{"item", "get", "manual-1", "--format=json"})
+	if code != 0 {
+		t.Fatalf("normal get of manually deleted item failed: code=%d", code)
+	}
+	st4, err := client.Status()
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	for _, it := range st4.Snapshot.Items {
+		if it.ID == "manual-1" {
+			t.Fatalf("manually deleted snapshot item must NOT be resurrected into snapshot: %+v", it)
+		}
+	}
+	if st4.Entries != 1 {
+		t.Fatalf("manually deleted item should fall back to on-demand entry only, got Entries=%d", st4.Entries)
+	}
+}
+
+func TestEditWithVaultIDEvictsOnDemandEntryByVaultName(t *testing.T) {
+	dir := t.TempDir()
+	counterPath := filepath.Join(dir, "count")
+	stateFile := filepath.Join(dir, "tag")
+	if err := os.WriteFile(stateFile, []byte("old-tag"), 0o600); err != nil {
+		t.Fatalf("write stateFile: %v", err)
+	}
+	fakeOp := filepath.Join(dir, "real-op")
+
+	const personalVaultID = "va111111111111111111111111"
+	const workVaultID = "va222222222222222222222222"
+
+	script := `#!/bin/sh
+COUNT_FILE="` + counterPath + `"
+n=0
+if [ -f "$COUNT_FILE" ]; then n=$(cat "$COUNT_FILE"); fi
+n=$((n + 1))
+echo "$n" > "$COUNT_FILE"
+TAG=$(cat "` + stateFile + `")
+case "$1 $2" in
+  "item get")
+    case "$*" in
+      *"Work"*|*"` + workVaultID + `"*)
+        echo '{"id":"it-work","title":"Shared Console","version":1,"vault":{"id":"` + workVaultID + `","name":"Work"},"category":"LOGIN","tags":["work/ops"],"fields":[{"id":"password","type":"CONCEALED","label":"password","value":"work-pw"}]}'
+        ;;
+      *)
+        echo '{"id":"it-personal","title":"Shared Console","version":1,"vault":{"id":"` + personalVaultID + `","name":"Personal"},"category":"LOGIN","tags":["'"$TAG"'"],"fields":[{"id":"password","type":"CONCEALED","label":"password","value":"personal-pw"}]}'
+        ;;
+    esac
+    ;;
+  "read op://Personal/Shared")
+    echo "personal-$TAG"
+    ;;
+  "read "*)
+    echo "personal-$TAG"
+    ;;
+  "item edit")
+    echo "new-tag" > "` + stateFile + `"
+    case "$*" in
+      *"--format"*)
+        echo '{"id":"it-personal","title":"Shared Console","version":2,"vault":{"id":"` + personalVaultID + `","name":"Personal"},"category":"LOGIN","tags":["new-tag"],"fields":[{"id":"password","type":"CONCEALED","label":"password","value":"personal-new-tag"}]}'
+        ;;
+      *)
+        echo "Edited Shared Console"
+        ;;
+    esac
+    ;;
+  *)
+    echo '{}'
+    ;;
+esac
+`
+	if err := os.WriteFile(fakeOp, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fakeOp: %v", err)
+	}
+
+	sock := shortTempSock(t)
+	d := cache.NewDaemon(sock, 10*time.Minute)
+	if err := d.Start(); err != nil {
+		t.Fatalf("Start daemon: %v", err)
+	}
+	defer d.Stop()
+
+	client := cache.NewClient(sock)
+	cfg := config.Default()
+
+	// Install snapshot that knows vault ID <-> Name mappings (without it-personal / it-work in snapshot
+	// so `op item get` caches them in on-demand entries with enriched `Title (VaultName)` targetHint).
+	otherJSON := []byte(`{"id":"other-1","title":"Other","version":1,"vault":{"id":"` + personalVaultID + `","name":"Personal"},"category":"LOGIN","fields":[{"id":"password","label":"password","value":"p"}]}`)
+	if _, err := client.PutSnapshot(&vaultindex.SnapshotPayload{
+		Scope:      "work",
+		ScopeLabel: "工作与开发全量",
+		Categories: []string{"Login"},
+		TTLSeconds: 3600,
+		VaultsRaw:  []byte(`[{"id":"` + personalVaultID + `","name":"Personal"},{"id":"` + workVaultID + `","name":"Work"}]`),
+		ItemSummaries: []vaultindex.ItemMeta{
+			{ID: "other-1", Title: "Other", VaultID: personalVaultID, VaultName: "Personal", Category: "LOGIN", Version: 1, SummaryJSON: []byte(`{"id":"other-1","title":"Other","vault":{"id":"` + personalVaultID + `","name":"Personal"},"category":"LOGIN","version":1}`)},
+		},
+		ItemFullJSONs: map[string][]byte{"other-1": otherJSON},
+	}); err != nil {
+		t.Fatalf("PutSnapshot: %v", err)
+	}
+
+	runOp := func(args []string) (int, string) {
+		t.Helper()
+		var out, errBuf bytes.Buffer
+		code := Run(Options{
+			RealBin: fakeOp,
+			Args:    args,
+			Env:     []string{"PATH=" + os.Getenv("PATH")},
+			Stdout:  &out,
+			Stderr:  &errBuf,
+			Client:  client,
+			Config:  &cfg,
+			TTL:     10 * time.Minute,
+		})
+		return code, out.String()
+	}
+
+	// Warm on-demand entries for Personal (get + read) and Work (get).
+	if c, o := runOp([]string{"item", "get", "it-personal", "--format=json"}); c != 0 || !strings.Contains(o, "old-tag") {
+		t.Fatalf("warm personal get failed: %d %q", c, o)
+	}
+	if c, o := runOp([]string{"read", "op://Personal/Shared Console/password"}); c != 0 || strings.TrimSpace(o) != "personal-old-tag" {
+		t.Fatalf("warm personal read failed: %d %q", c, o)
+	}
+	if c, o := runOp([]string{"item", "get", "it-work", "--vault", "Work", "--format=json"}); c != 0 || !strings.Contains(o, "work/ops") {
+		t.Fatalf("warm work get failed: %d %q", c, o)
+	}
+
+	// Edit it-personal using Vault ID (NOT vault name "Personal") + JSON write-through.
+	if c, o := runOp([]string{"item", "edit", "it-personal", "--vault", personalVaultID, "--tags", "new-tag", "--format=json"}); c != 0 || !strings.Contains(o, "new-tag") {
+		t.Fatalf("edit with vault ID failed: %d %q", c, o)
+	}
+
+	// Personal on-demand get + read MUST be evicted (no stale "old-tag"!), while Work entry MUST remain cached.
+	callsBeforeWorkCheck := readCount(t, counterPath)
+	if c, o := runOp([]string{"item", "get", "it-work", "--vault", "Work", "--format=json"}); c != 0 || !strings.Contains(o, "work/ops") || readCount(t, counterPath) != callsBeforeWorkCheck {
+		t.Fatalf("Work vault on-demand entry should remain cached after Personal edit: code=%d calls=%d/%d out=%q", c, readCount(t, counterPath), callsBeforeWorkCheck, o)
+	}
+	if c, o := runOp([]string{"item", "get", "it-personal", "--format=json"}); c != 0 || !strings.Contains(o, "new-tag") {
+		t.Fatalf("Personal get after vault-ID edit must return new-tag, not stale old-tag: code=%d out=%q", c, o)
+	}
+	if c, o := runOp([]string{"read", "op://Personal/Shared Console/password"}); c != 0 || strings.TrimSpace(o) != "personal-new-tag" {
+		t.Fatalf("Personal op read after vault-ID edit must return fresh value: code=%d out=%q", c, o)
+	}
+
+	// Cold on-demand mode (no snapshot, plain-text edit with 26-char vault ID) must fail-safe evict `Title (Personal)`.
+	if _, err := client.Clear(); err != nil {
+		t.Fatalf("Clear: %v", err)
+	}
+	if err := os.WriteFile(stateFile, []byte("old-tag"), 0o600); err != nil {
+		t.Fatalf("reset stateFile: %v", err)
+	}
+	if c, o := runOp([]string{"item", "get", "Shared Console", "--format=json"}); c != 0 || !strings.Contains(o, "old-tag") {
+		t.Fatalf("cold warm failed: %d %q", c, o)
+	}
+	if c, _ := runOp([]string{"item", "edit", "Shared Console", "--vault", personalVaultID, "--tags", "new-tag"}); c != 0 {
+		t.Fatalf("cold plain edit failed: %d", c)
+	}
+	if c, o := runOp([]string{"item", "get", "Shared Console", "--format=json"}); c != 0 || !strings.Contains(o, "new-tag") {
+		t.Fatalf("cold get after vault-ID plain edit must not return stale old-tag: code=%d out=%q", c, o)
 	}
 }

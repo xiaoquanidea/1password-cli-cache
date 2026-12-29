@@ -119,11 +119,12 @@ type Request struct {
 	Reason         string                      `json:"reason,omitempty"`
 	Source         string                      `json:"source,omitempty"` // e.g. "screen_lock"
 	Refresh        bool                        `json:"refresh,omitempty"`
-	MutateKind     string                      `json:"mutate_kind,omitempty"`
-	MutateTarget   string                      `json:"mutate_target,omitempty"`
-	MutateVault    string                      `json:"mutate_vault,omitempty"`
-	UpsertItem     *vaultindex.ItemMeta        `json:"upsert_item,omitempty"`
-	UpsertData     []byte                      `json:"upsert_data,omitempty"`
+	MutateKind        string                      `json:"mutate_kind,omitempty"`
+	MutateTarget      string                      `json:"mutate_target,omitempty"`
+	MutateVault       string                      `json:"mutate_vault,omitempty"`
+	BypassContentHash string                      `json:"bypass_content_hash,omitempty"`
+	UpsertItem        *vaultindex.ItemMeta        `json:"upsert_item,omitempty"`
+	UpsertData        []byte                      `json:"upsert_data,omitempty"`
 	ReconcileItems []vaultindex.ItemMeta       `json:"reconcile_items,omitempty"`
 	ReconcileVault string                      `json:"reconcile_vault,omitempty"`
 	ReconcileFull  bool                        `json:"reconcile_full,omitempty"`

@@ -143,12 +143,44 @@ func Run(opts Options) int {
 	}
 
 	// Forced bypass reads (`OP_NO_CACHE=1` / `--cache=false`):
-	// - On `item get` / `read`: after real `op` succeeds, evict the stale item from RAM so
-	//   subsequent normal `op` calls never fall back to the old password.
+	// - On `item get` / `read`: after real `op` succeeds, evict stale cached entries so subsequent
+	//   normal `op` calls never fall back to an old secret. When output is a standard full-item JSON
+	//   from `op item get`, send ONLY its non-secret canonical SHA-256 hash so the daemon preserves
+	//   unchanged pre-authorized snapshot items (including SSH keys) without ever writing plaintext
+	//   secrets on OP_NO_CACHE=1.
 	// - On `item list` (JSON): passively reconcile fresh version/updated_at metadata against
 	//   the active snapshot with zero extra Touch ID prompts!
 	if decision.BypassCache && opts.Client != nil {
 		if decision.BypassTarget != "" {
+			if decision.CmdKey == "item get" && isStandardFullItemGetJSON(opts.Args, opts.Env) {
+				limit := cfg.MaxEntryBytes
+				if limit <= 0 {
+					limit = cache.MaxEntryBytes
+				}
+				capBuf := &cappedBuffer{limit: limit}
+				multiOut := io.MultiWriter(opts.Stdout, capBuf)
+				code := runSubprocess(opts, multiOut)
+				captured := capBuf.buf.Bytes()
+				defer zeroSlice(captured)
+				if code == 0 {
+					contentHash := ""
+					if !capBuf.exceeded {
+						if _, sanitized, ok := vaultindex.ParseSingleItem(captured); ok {
+							if h, hok := vaultindex.CanonicalItemHash(sanitized); hok {
+								contentHash = h
+							}
+							zeroSlice(sanitized)
+						}
+					}
+					_, _ = opts.Client.InvalidateBypassRead(
+						decision.BypassTarget,
+						decision.BypassVault,
+						"穿透读取刷新缓存 ("+decision.Summary+")",
+						contentHash,
+					)
+				}
+				return code
+			}
 			code := runSubprocess(opts, opts.Stdout)
 			if code == 0 {
 				_, _ = opts.Client.InvalidateMutation(
@@ -277,7 +309,16 @@ func runCacheable(opts Options, cfg config.Config, decision classify.Decision) i
 		!classify.ContainsExcludedCategoryOutput(decision.CmdKey, captured) {
 		ttl := effectiveTTL(opts, cfg, decision)
 		hint := enrichTargetHint(decision.CmdKey, decision.TargetHint, captured)
-		if err := opts.Client.PutWithHint(key, token, ttl, captured, decision.Summary, hint); err != nil {
+		var upsertItem *vaultindex.ItemMeta
+		var upsertData []byte
+		if decision.CmdKey == "item get" && bypassReason == "" && isStandardFullItemGetJSON(opts.Args, opts.Env) {
+			if meta, sanitized, ok := vaultindex.ParseSingleItem(captured); ok {
+				upsertItem = &meta
+				upsertData = sanitized
+				defer zeroSlice(upsertData)
+			}
+		}
+		if err := opts.Client.PutWithUpsert(key, token, ttl, captured, decision.Summary, hint, acctScope, upsertItem, upsertData); err != nil {
 			if opts.Debug {
 				fmt.Fprintf(opts.Stderr, "[1password-cli-cache] put error: %v\n", err)
 			}
@@ -313,6 +354,65 @@ func runCacheable(opts Options, cfg config.Config, decision classify.Decision) i
 		opts.Client.AbortWithInfo(key, token, decision.Summary, abortHint)
 	}
 	return code
+}
+
+// isStandardFullItemGetJSON reports whether args/env invoke `op item get` returning a
+// full single-item JSON object in standard UTF-8 / non-ISO format (no `--fields`,
+// `--share-link`, `--include-archive`, `--iso-timestamps`, or custom `--config`).
+func isStandardFullItemGetJSON(args, env []string) bool {
+	if isTruthyEnv(env, "OP_INCLUDE_ARCHIVE") || isTruthyEnv(env, "OP_ISO_TIMESTAMPS") {
+		return false
+	}
+	envEnc := strings.ToLower(strings.TrimSpace(envValue(env, "OP_ENCODING")))
+	if envEnc != "" && envEnc != "utf-8" && envEnc != "utf8" {
+		return false
+	}
+	format := strings.ToLower(strings.TrimSpace(envValue(env, "OP_FORMAT")))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		switch {
+		case arg == "--format" && i+1 < len(args):
+			i++
+			format = strings.ToLower(strings.TrimSpace(args[i]))
+		case strings.HasPrefix(arg, "--format="):
+			format = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(arg, "--format=")))
+		case arg == "--fields" || strings.HasPrefix(arg, "--fields="):
+			return false
+		case arg == "--share-link" || strings.HasPrefix(arg, "--share-link="):
+			return false
+		case arg == "--include-archive":
+			return false
+		case strings.HasPrefix(arg, "--include-archive="):
+			v := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(arg, "--include-archive=")))
+			if v != "false" && v != "0" {
+				return false
+			}
+		case arg == "--iso-timestamps":
+			return false
+		case strings.HasPrefix(arg, "--iso-timestamps="):
+			v := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(arg, "--iso-timestamps=")))
+			if v != "false" && v != "0" {
+				return false
+			}
+		case arg == "--encoding" && i+1 < len(args):
+			i++
+			enc := strings.ToLower(strings.TrimSpace(args[i]))
+			if enc != "" && enc != "utf-8" && enc != "utf8" {
+				return false
+			}
+		case strings.HasPrefix(arg, "--encoding="):
+			enc := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(arg, "--encoding=")))
+			if enc != "" && enc != "utf-8" && enc != "utf8" {
+				return false
+			}
+		case arg == "--config" || strings.HasPrefix(arg, "--config="):
+			return false
+		}
+	}
+	return format == "json"
 }
 
 // enrichTargetHint turns opaque 1Password UUIDs (e.g. "item1111111111111111111111")

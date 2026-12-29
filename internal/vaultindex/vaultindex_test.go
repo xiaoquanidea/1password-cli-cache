@@ -252,3 +252,28 @@ func TestParseSingleItemSanitizesAndWhitelistsSummary(t *testing.T) {
 		}
 	}
 }
+
+func TestCanonicalItemHash(t *testing.T) {
+	a := []byte(`{"id":"i1","title":"SSH Key","version":1,"fields":[{"id":"public_key","value":"ssh-ed25519 AAA"}]}`)
+	b := []byte("{\n  \"fields\": [\n    {\"value\": \"ssh-ed25519 AAA\", \"id\": \"public_key\"}\n  ],\n  \"version\": 1,\n  \"title\": \"SSH Key\",\n  \"id\": \"i1\"\n}")
+	c := []byte(`{"id":"i1","title":"SSH Key","version":2,"fields":[{"id":"public_key","value":"ssh-ed25519 BBB"}]}`)
+
+	ha, ok := CanonicalItemHash(a)
+	if !ok || len(ha) != 64 {
+		t.Fatalf("CanonicalItemHash(a) failed: ok=%v hash=%q", ok, ha)
+	}
+	hb, ok := CanonicalItemHash(b)
+	if !ok || ha != hb {
+		t.Fatalf("expected identical hash across whitespace/key order: %q vs %q", ha, hb)
+	}
+	hc, ok := CanonicalItemHash(c)
+	if !ok || ha == hc {
+		t.Fatalf("expected distinct hash for changed item: %q vs %q", ha, hc)
+	}
+	if _, ok := CanonicalItemHash([]byte("not json")); ok {
+		t.Fatalf("expected invalid JSON to fail CanonicalItemHash")
+	}
+	if _, ok := CanonicalItemHash([]byte("[]")); ok {
+		t.Fatalf("expected non-object JSON to fail CanonicalItemHash")
+	}
+}
