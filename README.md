@@ -94,7 +94,7 @@ brew uninstall --cask 1password-cli-cache
 Like `ssh-agent` or `sudo` timestamp caching, any **non-sandboxed local process running under your same macOS user UID** can invoke `op` and read secrets that are currently unlocked in RAM during their TTL. Cross-user processes, App Store sandboxed apps, and remote hosts cannot access the socket. To minimize blast radius:
 
 - Financial cards, identity documents, and live OTP codes are strictly excluded from RAM cache.
-- Nothing is ever written to disk (zero plaintext or ciphertext cache files).
+- Cached secrets and SSH private keys never touch disk (zero plaintext or ciphertext cache files). Non-sensitive usage counts & sanitized audit telemetry are persisted locally in SQLite (`~/.local/share/1password-cli-cache/analytics.db`, `0600`) for multi-day analytics—configurable, redactable (`--analytics-record-target-hint=false`), or disableable (`--analytics=false`).
 - Every access is recorded in the audit timeline with caller process/script name and item title.
 - Keep default on-demand caching for everyday desk work, and use one-click pre-auth (`dev` scope recommended) only when running unattended tasks.
 
@@ -103,6 +103,7 @@ Like `ssh-agent` or `sudo` timestamp caching, any **non-sandboxed local process 
 ```bash
 1password-cli-cache preauth [--scope=work|dev|all] [--ttl=8h] [--vault=...] [--tags=...] [--keep-on-lock=true]
 1password-cli-cache status [--json] [--fast]   # Show daemon status, snapshot, stats, and audit log
+1password-cli-cache stats [--days=30] [--json] # Show persistent multi-day SQLite analytics (subcommands: export, path, reset)
 1password-cli-cache delete-index <item-id>     # Evict a single item from the pre-auth encrypted index
 1password-cli-cache delete <entry-id>          # Evict a single on-demand cached entry
 1password-cli-cache clear                      # Shred RAM keys and wipe all cached secrets immediately
@@ -127,6 +128,7 @@ Like `ssh-agent` or `sudo` timestamp caching, any **non-sandboxed local process 
 | `OP_REAL_BIN` | auto-detected | Explicit path to the official `op` binary |
 | `OP_CACHE_SOCK` | `~/Library/Caches/op-cache/d.sock` | Override Unix domain socket path |
 | `OP_CACHE_SSH_CONFIG` | `~/.ssh/config` | Override SSH config path (set `none` to skip editing `~/.ssh/config`) |
+| `OP_CACHE_ANALYTICS_DB` | `~/.local/share/1password-cli-cache/analytics.db` | Override SQLite analytics DB path (set `none` or `off` to disable persistence) |
 
 ## Build from Source
 

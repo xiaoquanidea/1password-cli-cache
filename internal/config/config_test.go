@@ -136,3 +136,54 @@ func TestSSHAgentModeValidation(t *testing.T) {
 		t.Fatalf("expected bogus mode to clamp to %q, got %q", DefaultSSHAgentMode, clamped.SSHAgentMode)
 	}
 }
+
+func TestAnalyticsConfigDefaultsValidationAndLegacyMigration(t *testing.T) {
+	// Legacy config JSON lacking analytics_* keys must load with analytics enabled and 90d retention.
+	path := filepath.Join(t.TempDir(), "legacy-config.json")
+	legacy := `{"enabled":true,"ttl_seconds":14400,"preauth_scope":"dev"}`
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatalf("write legacy config: %v", err)
+	}
+	got := LoadFrom(path)
+	if !got.AnalyticsEnabled || got.AnalyticsRetentionDays != DefaultAnalyticsRetentionDays || !got.AnalyticsRecordTargetHint {
+		t.Fatalf("expected legacy config to inherit analytics defaults, got %+v", got)
+	}
+
+	// Explicit retention=0 (forever) and analytics_enabled=false must be preserved.
+	explicitPath := filepath.Join(t.TempDir(), "explicit-config.json")
+	explicit := Default()
+	explicit.AnalyticsEnabled = false
+	explicit.AnalyticsRetentionDays = 0
+	explicit.AnalyticsRecordTargetHint = false
+	if err := SaveTo(explicitPath, explicit); err != nil {
+		t.Fatalf("SaveTo explicit: %v", err)
+	}
+	loaded := LoadFrom(explicitPath)
+	if loaded.AnalyticsEnabled || loaded.AnalyticsRetentionDays != 0 || loaded.AnalyticsRecordTargetHint {
+		t.Fatalf("expected explicit analytics settings preserved, got %+v", loaded)
+	}
+
+	// Out-of-range retention fails Validate() and clamps cleanly.
+	bad := Default()
+	bad.AnalyticsRetentionDays = 3
+	if err := bad.Validate(); err == nil {
+		t.Fatal("expected retention=3 to fail validation")
+	}
+	if clamped := bad.Clamp(); clamped.AnalyticsRetentionDays != MinAnalyticsRetentionDays {
+		t.Fatalf("expected retention=3 to clamp to %d, got %d", MinAnalyticsRetentionDays, clamped.AnalyticsRetentionDays)
+	}
+	bad.AnalyticsRetentionDays = -5
+	if err := bad.Validate(); err == nil {
+		t.Fatal("expected negative retention to fail validation")
+	}
+	if clamped := bad.Clamp(); clamped.AnalyticsRetentionDays != DefaultAnalyticsRetentionDays {
+		t.Fatalf("expected negative retention to clamp to %d, got %d", DefaultAnalyticsRetentionDays, clamped.AnalyticsRetentionDays)
+	}
+	bad.AnalyticsRetentionDays = 99999
+	if err := bad.Validate(); err == nil {
+		t.Fatal("expected oversized retention to fail validation")
+	}
+	if clamped := bad.Clamp(); clamped.AnalyticsRetentionDays != MaxAnalyticsRetentionDays {
+		t.Fatalf("expected oversized retention to clamp to %d, got %d", MaxAnalyticsRetentionDays, clamped.AnalyticsRetentionDays)
+	}
+}

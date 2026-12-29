@@ -24,6 +24,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/xiaoquanidea/1password-cli-cache/internal/analytics"
 	"github.com/xiaoquanidea/1password-cli-cache/internal/classify"
 	"github.com/xiaoquanidea/1password-cli-cache/internal/config"
 	"github.com/xiaoquanidea/1password-cli-cache/internal/opready"
@@ -161,11 +162,13 @@ type Daemon struct {
 	events          []ActivityEvent
 	eventTimes      []time.Time
 
-	lockFile  *os.File
-	listener  net.Listener
-	sshSyncMu sync.Mutex
-	sshServer *sshagent.Server
-	stopCh    chan struct{}
+	lockFile        *os.File
+	listener        net.Listener
+	sshSyncMu       sync.Mutex
+	sshServer       *sshagent.Server
+	analyticsSyncMu sync.Mutex
+	analytics       *analytics.Store
+	stopCh          chan struct{}
 	stoppedCh chan struct{}
 	stopOnce  sync.Once
 }
@@ -318,10 +321,14 @@ func (d *Daemon) recordMetricLocked(now time.Time, isHit bool) {
 }
 
 func (d *Daemon) appendEventLocked(now time.Time, caller, cmd, hint, outcome string, sizeBytes int) {
-	d.appendEventWithReasonLocked(now, caller, cmd, hint, outcome, sizeBytes, "")
+	d.recordEventLocked(now, "daemon", outcome, "", caller, cmd, hint, "", sizeBytes)
 }
 
 func (d *Daemon) appendEventWithReasonLocked(evTime time.Time, caller, cmd, hint, outcome string, sizeBytes int, missReason string) {
+	d.recordEventLocked(evTime, "daemon", outcome, "", caller, cmd, hint, missReason, sizeBytes)
+}
+
+func (d *Daemon) recordEventLocked(evTime time.Time, channel, outcome, hitSource, caller, cmd, hint, missReason string, sizeBytes int) {
 	if evTime.IsZero() {
 		evTime = time.Now()
 	}
@@ -365,6 +372,8 @@ func (d *Daemon) appendEventWithReasonLocked(evTime time.Time, caller, cmd, hint
 		copy(d.eventTimes, d.eventTimes[trim:])
 		d.eventTimes = d.eventTimes[:MaxEvents]
 	}
+
+	d.persistEventLocked(evTime, channel, outcome, hitSource, caller, cmd, hint, missReason, sizeBytes)
 }
 
 // Start creates the 0700 directory, acquires an exclusive flock, and listens on a 0600 Unix socket.
@@ -416,6 +425,7 @@ func (d *Daemon) Start() error {
 	d.lockFile = lf
 	d.listener = ln
 
+	d.syncAnalytics(true, true)
 	d.syncSSHAgent(true)
 
 	go d.sweepLoop()
@@ -466,6 +476,15 @@ func (d *Daemon) Stop() {
 		d.shredSnapshotLocked()
 		d.totalBytes = 0
 		for k, in := range d.inflight {
+			evTime := in.startedAt
+			if evTime.IsZero() {
+				evTime = time.Now()
+			}
+			reason := in.missReason
+			if reason == "" {
+				reason = "daemon_stopped"
+			}
+			d.persistEventLocked(evTime, "op", "miss", "", in.caller, "op", "", reason, 0)
 			close(in.done)
 			delete(d.inflight, k)
 		}
@@ -477,6 +496,9 @@ func (d *Daemon) Stop() {
 
 		killPreauthProcess(pgid, pid)
 		d.syncSSHAgent(false)
+		// Flush and checkpoint SQLite BEFORE releasing daemon.lock so an immediate restart
+		// observes all committed metrics and events cleanly.
+		d.syncAnalytics(false, false)
 
 		_ = os.Remove(d.sockPath)
 		if d.lockFile != nil {
@@ -527,6 +549,15 @@ func (d *Daemon) sweepLoop() {
 			d.mu.Lock()
 			for k, in := range d.inflight {
 				if !now.Before(in.expiresAt) || (in.peerPID > 0 && !processAlive(in.peerPID)) {
+					evTime := in.startedAt
+					if evTime.IsZero() {
+						evTime = now
+					}
+					reason := in.missReason
+					if reason == "" {
+						reason = "inflight_expired"
+					}
+					d.recordEventLocked(evTime, "op", "miss", "", in.caller, "op", "", reason, 0)
 					close(in.done)
 					delete(d.inflight, k)
 				}
@@ -650,6 +681,15 @@ func (d *Daemon) handleConn(conn net.Conn) {
 	case "status":
 		stats := d.handleStatus()
 		d.writeResp(conn, Response{Status: "ok", Stats: stats})
+	case "analytics":
+		resp := d.handleAnalytics(req.AnalyticsDays)
+		d.writeResp(conn, resp)
+	case "analytics_flush":
+		resp := d.handleAnalyticsFlush()
+		d.writeResp(conn, resp)
+	case "analytics_reset":
+		resp := d.handleAnalyticsReset(req.EventsOnly)
+		d.writeResp(conn, resp)
 	case "shutdown":
 		d.writeResp(conn, Response{Status: "ok"})
 		go d.Stop()
@@ -677,7 +717,7 @@ func (d *Daemon) handleAcquire(key string, args []string, accountScope, defaultF
 				plain, err := d.decryptLocked(e.ciphertext)
 				if err == nil {
 					d.recordMetricLocked(now, true)
-					d.appendEventLocked(now, caller, e.summary, e.targetHint, "hit", e.plainSize)
+					d.recordEventLocked(now, "op", "hit", "ondemand", caller, e.summary, e.targetHint, "", e.plainSize)
 					d.mu.Unlock()
 					return Response{Status: "hit", Data: plain, HitSource: "ondemand"}
 				}
@@ -708,7 +748,7 @@ func (d *Daemon) handleAcquire(key string, args []string, accountScope, defaultF
 					})
 					if res.Matched {
 						d.recordMetricLocked(now, true)
-						d.appendEventLocked(now, caller, res.Summary, res.TargetHint, "hit", len(res.Output))
+						d.recordEventLocked(now, "op", "hit", "snapshot", caller, res.Summary, res.TargetHint, "", len(res.Output))
 						d.mu.Unlock()
 						return Response{Status: "hit", Data: res.Output, HitSource: "snapshot"}
 					}
@@ -730,6 +770,15 @@ func (d *Daemon) handleAcquire(key string, args []string, accountScope, defaultF
 					return Response{Status: "timeout"}
 				}
 			}
+			evTime := in.startedAt
+			if evTime.IsZero() {
+				evTime = now
+			}
+			reason := in.missReason
+			if reason == "" {
+				reason = "inflight_expired"
+			}
+			d.recordEventLocked(evTime, "op", "miss", "", in.caller, "op", "", reason, 0)
 			close(in.done)
 			delete(d.inflight, key)
 		}
@@ -780,6 +829,11 @@ func (d *Daemon) handlePut(req Request) Response {
 	}()
 
 	if in.gen != d.generation {
+		evTime := in.startedAt
+		if evTime.IsZero() {
+			evTime = time.Now()
+		}
+		d.persistEventLocked(evTime, "op", "miss", "", in.caller, req.Summary, req.TargetHint, in.missReason, len(req.Data))
 		return Response{Status: "ok"}
 	}
 
@@ -827,13 +881,14 @@ func (d *Daemon) handlePut(req Request) Response {
 		d.snapshot.seq != in.snapshotSeq &&
 		d.snapshot.index.AccountScopeMatches(in.accountScope) &&
 		d.snapshotCoversPutLocked(req.Summary, req.TargetHint, req.Data) {
-		d.appendEventWithReasonLocked(evTime, in.caller, req.Summary, req.TargetHint, "miss", len(req.Data), in.missReason)
+		d.recordEventLocked(evTime, "op", "miss", "", in.caller, req.Summary, req.TargetHint, in.missReason, len(req.Data))
 		return Response{Status: "ok"}
 	}
 
 	if len(req.Data) <= d.cfg.MaxEntryBytes {
 		sealed, err := d.encryptLocked(req.Data)
 		if err != nil {
+			d.persistEventLocked(evTime, "op", "miss", "", in.caller, req.Summary, req.TargetHint, in.missReason, len(req.Data))
 			return Response{Status: "error", Error: "encrypt failed"}
 		}
 
@@ -856,10 +911,10 @@ func (d *Daemon) handlePut(req Request) Response {
 		}
 		d.totalBytes += int64(len(req.Data))
 		d.recordSnapshotNewItemLocked(now, req.Summary, req.TargetHint, req.Key, in.missReason, in.accountScope, req.Data)
-		d.appendEventWithReasonLocked(evTime, in.caller, req.Summary, req.TargetHint, "miss", len(req.Data), in.missReason)
+		d.recordEventLocked(evTime, "op", "miss", "", in.caller, req.Summary, req.TargetHint, in.missReason, len(req.Data))
 	} else {
 		d.recordSnapshotNewItemLocked(now, req.Summary, req.TargetHint, req.Key, in.missReason, in.accountScope, req.Data)
-		d.appendEventWithReasonLocked(evTime, in.caller, req.Summary, req.TargetHint, "miss", len(req.Data), in.missReason)
+		d.recordEventLocked(evTime, "op", "miss", "", in.caller, req.Summary, req.TargetHint, in.missReason, len(req.Data))
 	}
 
 	return Response{Status: "ok"}
@@ -1021,7 +1076,7 @@ func (d *Daemon) handleAbort(req Request) Response {
 		if evTime.IsZero() {
 			evTime = time.Now()
 		}
-		d.appendEventWithReasonLocked(evTime, in.caller, cmd, req.TargetHint, "miss", 0, in.missReason)
+		d.recordEventLocked(evTime, "op", "miss", "", in.caller, cmd, req.TargetHint, in.missReason, 0)
 	}
 	d.mu.Unlock()
 	return Response{Status: "ok"}
@@ -2546,6 +2601,7 @@ func (d *Daemon) handleReloadConfig() *DaemonStats {
 		}
 	}
 	d.mu.Unlock()
+	d.syncAnalytics(true, false)
 	d.syncSSHAgent(true)
 	return d.handleStatus()
 }

@@ -22,6 +22,7 @@ const (
 	DefaultPreauthScope           = "work"
 	DefaultPreauthTTLSeconds      = 3 * 24 * 3600 // 3d unified cache duration
 	DefaultSSHAgentMode           = "match"       // "match" (OpenSSH Match exec) or "direct" (Host * compatible with tssh)
+	DefaultAnalyticsRetentionDays = 90            // 90d detailed events; daily_stats kept forever
 
 	MinTTLSeconds             = 60
 	MaxTTLSeconds             = 7 * 24 * 3600 // 7d unified max cache duration
@@ -36,6 +37,8 @@ const (
 	MaxMaxEntryBytes          = 16 * 1024 * 1024
 	MinMaxTotalBytes          = 1 * 1024 * 1024
 	MaxMaxTotalBytes          = 512 * 1024 * 1024
+	MinAnalyticsRetentionDays = 7
+	MaxAnalyticsRetentionDays = 3650
 )
 
 // WarmupItem describes a user-configured read-only command to pre-authorize in one batch.
@@ -59,11 +62,14 @@ type Config struct {
 	PreauthScope           string       `json:"preauth_scope"`
 	PreauthTTLSeconds      int64        `json:"preauth_ttl_seconds"`
 	PreauthKeepOnLock      bool         `json:"preauth_keep_on_lock"`
-	SSHAgentEnabled        bool         `json:"ssh_agent_enabled"`
-	SSHAgentMode           string       `json:"ssh_agent_mode,omitempty"`
-	SSHAgentUpstream       string       `json:"ssh_agent_upstream,omitempty"`
-	KnownOpVersion         string       `json:"known_op_version,omitempty"`
-	WarmupItems            []WarmupItem `json:"warmup_items,omitempty"`
+	SSHAgentEnabled           bool         `json:"ssh_agent_enabled"`
+	SSHAgentMode              string       `json:"ssh_agent_mode,omitempty"`
+	SSHAgentUpstream          string       `json:"ssh_agent_upstream,omitempty"`
+	AnalyticsEnabled          bool         `json:"analytics_enabled"`
+	AnalyticsRetentionDays    int          `json:"analytics_retention_days"`
+	AnalyticsRecordTargetHint bool         `json:"analytics_record_target_hint"`
+	KnownOpVersion            string       `json:"known_op_version,omitempty"`
+	WarmupItems               []WarmupItem `json:"warmup_items,omitempty"`
 }
 
 // Default returns the default configuration.
@@ -80,9 +86,12 @@ func Default() Config {
 		PreauthScope:           DefaultPreauthScope,
 		PreauthTTLSeconds:      DefaultPreauthTTLSeconds,
 		PreauthKeepOnLock:      true,
-		SSHAgentEnabled:        false,
-		SSHAgentMode:           DefaultSSHAgentMode,
-		WarmupItems:            []WarmupItem{},
+		SSHAgentEnabled:           false,
+		SSHAgentMode:              DefaultSSHAgentMode,
+		AnalyticsEnabled:          true,
+		AnalyticsRetentionDays:    DefaultAnalyticsRetentionDays,
+		AnalyticsRecordTargetHint: true,
+		WarmupItems:               []WarmupItem{},
 	}
 }
 
@@ -168,6 +177,9 @@ func (c Config) Validate() error {
 	default:
 		return fmt.Errorf("ssh_agent_mode must be match or direct (got %q)", c.SSHAgentMode)
 	}
+	if c.AnalyticsRetentionDays != 0 && (c.AnalyticsRetentionDays < MinAnalyticsRetentionDays || c.AnalyticsRetentionDays > MaxAnalyticsRetentionDays) {
+		return fmt.Errorf("analytics_retention_days must be 0 (forever) or between %d and %d", MinAnalyticsRetentionDays, MaxAnalyticsRetentionDays)
+	}
 	return nil
 }
 
@@ -219,6 +231,13 @@ func (c Config) Clamp() Config {
 		c.SSHAgentMode = "direct"
 	default:
 		c.SSHAgentMode = DefaultSSHAgentMode
+	}
+	if c.AnalyticsRetentionDays < 0 {
+		c.AnalyticsRetentionDays = DefaultAnalyticsRetentionDays
+	} else if c.AnalyticsRetentionDays > 0 && c.AnalyticsRetentionDays < MinAnalyticsRetentionDays {
+		c.AnalyticsRetentionDays = MinAnalyticsRetentionDays
+	} else if c.AnalyticsRetentionDays > MaxAnalyticsRetentionDays {
+		c.AnalyticsRetentionDays = MaxAnalyticsRetentionDays
 	}
 	return c
 }

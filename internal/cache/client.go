@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/xiaoquanidea/1password-cli-cache/internal/analytics"
 	"github.com/xiaoquanidea/1password-cli-cache/internal/vaultindex"
 )
 
@@ -177,7 +178,7 @@ func buildDaemonLaunchdPlist(label, binPath string, env []string) []byte {
 
 func sanitizedDaemonEnv(sockPath string) []string {
 	env := make([]string, 0, 10)
-	for _, k := range []string{"HOME", "USER", "LOGNAME", "PATH", "OP_CACHE_CONFIG", "OP_CACHE_SSH_CONFIG", "OP_REAL_BIN"} {
+	for _, k := range []string{"HOME", "USER", "LOGNAME", "PATH", "OP_CACHE_CONFIG", "OP_CACHE_SSH_CONFIG", "OP_CACHE_ANALYTICS_DB", "OP_REAL_BIN"} {
 		if v, ok := os.LookupEnv(k); ok && v != "" {
 			env = append(env, k+"="+v)
 		}
@@ -511,6 +512,42 @@ func (c *Client) Status() (*DaemonStats, error) {
 
 func (c *Client) Shutdown() error {
 	resp, err := c.do(Request{Op: "shutdown"}, 2*time.Second)
+	if err != nil {
+		return err
+	}
+	if resp.Status != "ok" {
+		return errors.New(resp.Error)
+	}
+	return nil
+}
+
+func (c *Client) AnalyticsReport(days int) (*analytics.Report, error) {
+	resp, err := c.do(Request{Op: "analytics", AnalyticsDays: days}, 5*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Status != "ok" || resp.Analytics == nil {
+		if resp.Error != "" {
+			return nil, errors.New(resp.Error)
+		}
+		return nil, errors.New("empty analytics response")
+	}
+	return resp.Analytics, nil
+}
+
+func (c *Client) FlushAnalytics() error {
+	resp, err := c.do(Request{Op: "analytics_flush"}, 5*time.Second)
+	if err != nil {
+		return err
+	}
+	if resp.Status != "ok" {
+		return errors.New(resp.Error)
+	}
+	return nil
+}
+
+func (c *Client) ResetAnalytics(eventsOnly bool) error {
+	resp, err := c.do(Request{Op: "analytics_reset", EventsOnly: eventsOnly}, 5*time.Second)
 	if err != nil {
 		return err
 	}

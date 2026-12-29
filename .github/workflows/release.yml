@@ -86,11 +86,15 @@ jobs:
           mkdir -p dist/arm64 dist/amd64 dist/bundle
           LDFLAGS="-s -w -X github.com/xiaoquanidea/1password-cli-cache/internal/cache.DaemonVersion=${REL_VER}"
 
-          GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" \
+          CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 \
+            CC="clang -arch arm64 -mmacosx-version-min=13.0" \
+            go build -trimpath -ldflags "$LDFLAGS" \
             -o dist/arm64/1password-cli-cache ./cmd/1password-cli-cache
           tar -C dist/arm64 -czf "dist/1password-cli-cache-${REL_VER}-darwin-arm64.tar.gz" 1password-cli-cache
 
-          GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS" \
+          CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 \
+            CC="clang -arch x86_64 -mmacosx-version-min=13.0" \
+            go build -trimpath -ldflags "$LDFLAGS" \
             -o dist/amd64/1password-cli-cache ./cmd/1password-cli-cache
           tar -C dist/amd64 -czf "dist/1password-cli-cache-${REL_VER}-darwin-amd64.tar.gz" 1password-cli-cache
 

@@ -94,7 +94,7 @@ brew uninstall --cask 1password-cli-cache
 与 `ssh-agent`、`sudo` 免密缓存同理：在缓存有效期内，**运行在你当前 macOS 用户（同 UID）下的非沙盒本地进程**可以通过 `op` 获取当前已解锁且在缓存范围内的明文凭据（跨用户进程、App Store 沙盒应用和外部网络无法访问 Socket）。为把风险半径降到最低：
 
 - 银行卡、信用卡、证件与实时验证码强制不进缓存，访问即触发官方 Touch ID；
-- 纯内存运行、绝不落盘，且每次调用都会记下调用方脚本/Agent 与条目标题，异常一眼可见；
+- 凭据明文、密文与 SSH 私钥 100% 纯内存运行、绝不落盘；仅脱敏的调用统计与审计元数据持久化到本地 SQLite（`~/.local/share/1password-cli-cache/analytics.db`，`0600` 权限，跨天与重启不丢失），支持按需关闭（`config set --analytics=false`）、隐藏条目名（`--analytics-record-target-hint=false`）或一键清空（`stats reset`）；
 - 建议日常使用默认按需缓存，仅在离开电脑挂机跑长任务时启用一键提前授权（优先选「仅开发运维」范围）。
 
 ## 常用管理命令
@@ -102,6 +102,7 @@ brew uninstall --cask 1password-cli-cache
 ```bash
 1password-cli-cache preauth [--scope=work|dev|all] [--ttl=8h] [--vault=...] [--tags=...] [--keep-on-lock=true]
 1password-cli-cache status [--json] [--fast]   # 查看状态、提前授权缓存、统计与近期调用记录
+1password-cli-cache stats [--days=30] [--json] # 查看跨天/重启持久化的 SQLite 调用分析（子命令：export / path / reset）
 1password-cli-cache delete-index <item-id>     # 从提前授权缓存中移出单条凭据
 1password-cli-cache delete <entry-id>          # 移出单条按需缓存
 1password-cli-cache clear                      # 立即碎纸清空全部缓存并轮换内存密钥
@@ -126,6 +127,7 @@ brew uninstall --cask 1password-cli-cache
 | `OP_REAL_BIN` | 自动探测 | 指定底层官方 `op` 路径 |
 | `OP_CACHE_SOCK` | `~/Library/Caches/op-cache/d.sock` | 覆盖 Unix Socket 路径 |
 | `OP_CACHE_SSH_CONFIG` | `~/.ssh/config` | 覆盖 SSH 配置文件路径（设为 `none` 可跳过修改） |
+| `OP_CACHE_ANALYTICS_DB` | `~/.local/share/1password-cli-cache/analytics.db` | 覆盖 SQLite 调用统计数据库路径（设为 `none` 或 `off` 可禁用落盘） |
 
 ## 从源码编译安装
 
