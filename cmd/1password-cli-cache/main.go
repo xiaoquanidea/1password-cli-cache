@@ -203,6 +203,9 @@ func runCLI(args []string) int {
 	case "status":
 		return runStatus(client, sock, args[1:])
 
+	case "stats":
+		return runStats(client, sock, args[1:])
+
 	case "config":
 		return runConfig(client, args[1:])
 
@@ -1883,6 +1886,9 @@ func runConfig(client *cache.Client, args []string) int {
 		fmt.Printf("preauth_keep_lock:%v\n", cfg.PreauthKeepOnLock)
 		fmt.Printf("ssh_agent_enabled:%v\n", cfg.SSHAgentEnabled)
 		fmt.Printf("ssh_agent_mode:   %s\n", cfg.SSHAgentMode)
+		fmt.Printf("analytics_enabled:%v\n", cfg.AnalyticsEnabled)
+		fmt.Printf("analytics_days:   %d\n", cfg.AnalyticsRetentionDays)
+		fmt.Printf("analytics_hints:  %v\n", cfg.AnalyticsRecordTargetHint)
 		fmt.Printf("known_op_version: %s\n", cfg.KnownOpVersion)
 		fmt.Printf("warmup_items:     %d\n", len(cfg.WarmupItems))
 		return 0
@@ -1948,6 +1954,9 @@ func runConfig(client *cache.Client, args []string) int {
 		preauthKeepStr := fs.String("preauth-keep-on-lock", "", "default preauth keep-on-lock (true/false)")
 		sshAgentStr := fs.String("ssh-agent", "", "enable or disable integrated SSH Agent cache proxy (true/false)")
 		sshAgentModeStr := fs.String("ssh-agent-mode", "", "SSH routing mode: match (OpenSSH Match exec) or direct (Host *, compatible with tssh)")
+		analyticsStr := fs.String("analytics", "", "enable or disable local SQLite usage analytics (true/false)")
+		analyticsRetentionDays := fs.Int("analytics-retention-days", -1, "detailed event retention in days (0 = forever, or 7..3650)")
+		analyticsHintsStr := fs.String("analytics-record-target-hint", "", "record non-sensitive item title / SSH host hint in analytics events (true/false)")
 
 		if err := fs.Parse(args[1:]); err != nil {
 			return 2
@@ -2066,6 +2075,25 @@ func runConfig(client *cache.Client, args []string) int {
 					cfg.SSHAgentUpstream = sshagent.DefaultUpstreamSocket()
 				}
 			}
+		}
+		if *analyticsStr != "" {
+			v, err := strconv.ParseBool(*analyticsStr)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "invalid --analytics %q: %v\n", *analyticsStr, err)
+				return 2
+			}
+			cfg.AnalyticsEnabled = v
+		}
+		if *analyticsRetentionDays >= 0 {
+			cfg.AnalyticsRetentionDays = *analyticsRetentionDays
+		}
+		if *analyticsHintsStr != "" {
+			v, err := strconv.ParseBool(*analyticsHintsStr)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "invalid --analytics-record-target-hint %q: %v\n", *analyticsHintsStr, err)
+				return 2
+			}
+			cfg.AnalyticsRecordTargetHint = v
 		}
 
 		if err := config.Save(cfg); err != nil {
@@ -3110,6 +3138,7 @@ Usage:
   1password-cli-cache preauth [--scope=work|dev|all] [--ttl=3d] [--vault=...] [--tags=...] [--keep-on-lock=true]
   1password-cli-cache catalog [--refresh]       List non-sensitive 1Password vault names & tags as JSON
   1password-cli-cache status [--json] [--fast]  Show status, stats, snapshot, chart buckets, and audit log
+  1password-cli-cache stats [--days=30] [--json] Show persistent multi-day SQLite analytics (subcommands: export, path, reset)
   1password-cli-cache warmup [run|list|add|remove|toggle]  Pre-authorize explicit custom commands in one PTY
   1password-cli-cache delete <id>               Delete a single cached entry by ID
   1password-cli-cache clear                     Shred RAM key and clear all cached entries

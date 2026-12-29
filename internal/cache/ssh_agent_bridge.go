@@ -292,8 +292,9 @@ func (d *Daemon) SignCachedWithContext(keyBlob, data []byte, flags uint32, ctx s
 	targetHint := formatSSHTargetHint(title, ctx.Target)
 
 	d.mu.Lock()
-	d.recordMetricLocked(time.Now(), true)
-	d.appendEventLocked(time.Now(), caller, cmd, targetHint, "hit", len(sigBlob))
+	evNow := time.Now()
+	d.recordMetricLocked(evNow, true)
+	d.recordEventLocked(evNow, "ssh", "hit", "ssh_key", caller, cmd, targetHint, "", len(sigBlob))
 	d.mu.Unlock()
 	return sigBlob, title, true, nil
 }
@@ -348,5 +349,5 @@ func (d *Daemon) RecordPassthroughWithContext(ctx sshagent.CallerContext, keyHin
 		reason = "no_ssh_keys_in_snapshot"
 	}
 	d.recordMetricLocked(now, false)
-	d.appendEventWithReasonLocked(now, caller, cmd, targetHint, "miss", 0, reason)
+	d.recordEventLocked(now, "ssh", "miss", "", caller, cmd, targetHint, reason, 0)
 }

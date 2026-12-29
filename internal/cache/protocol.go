@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xiaoquanidea/1password-cli-cache/internal/analytics"
 	"github.com/xiaoquanidea/1password-cli-cache/internal/config"
 	"github.com/xiaoquanidea/1password-cli-cache/internal/vaultindex"
 )
@@ -133,6 +134,8 @@ type Request struct {
 	Snapshot      *vaultindex.SnapshotPayload `json:"snapshot,omitempty"`
 	Progress      *PreauthProgress            `json:"progress,omitempty"`
 	Preauth       *PreauthRequest             `json:"preauth,omitempty"`
+	AnalyticsDays int                         `json:"analytics_days,omitempty"`
+	EventsOnly    bool                        `json:"events_only,omitempty"`
 }
 
 type Response struct {
@@ -148,6 +151,7 @@ type Response struct {
 	Snapshot     *vaultindex.SnapshotSummary `json:"snapshot,omitempty"`
 	SnapshotMeta *vaultindex.SnapshotMeta    `json:"snapshot_meta,omitempty"`
 	Catalog      *CatalogInfo                `json:"catalog,omitempty"`
+	Analytics    *analytics.Report           `json:"analytics,omitempty"`
 }
 
 // CachedItemSummary exposes strictly non-sensitive metadata for UI/status views.
