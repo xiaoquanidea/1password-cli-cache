@@ -157,6 +157,11 @@ func runStatsReset(client *cache.Client, sock string, args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "unexpected argument for stats reset: %s (did you mean --events-only?)\n\n", fs.Arg(0))
+		printStatsUsage()
+		return 2
+	}
 
 	if client != nil {
 		if _, statusErr := client.Status(); statusErr == nil {

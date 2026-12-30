@@ -1018,7 +1018,8 @@ struct DashboardView: View {
                         .font(.system(size: 11))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
-                    } else if let s = service.analytics?.summary {
+                    } else if let rep = service.analytics, rep.days == chartRange.rawValue {
+                        let s = rep.summary
                         let rateStr = String(format: "%.1f%%", s.hitRate)
                         let savedStr = formatSavedDuration(s.estimatedSavedSeconds)
                         Text(service.t(
@@ -1028,6 +1029,10 @@ struct DashboardView: View {
                         .font(.system(size: 11))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
+                    } else if service.isLoadingAnalytics {
+                        Text(service.t("正在加载近 \(chartRange.rawValue) 天统计…", "Loading \(chartRange.rawValue)-day statistics…"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.tertiary)
                     }
                     Spacer()
                 }
@@ -1080,7 +1085,7 @@ struct DashboardView: View {
                             VStack(spacing: 7) {
                                 ForEach(callers) { item in
                                     HStack(spacing: 8) {
-                                        Text(item.name)
+                                        Text(service.localizeDaemonText(item.name))
                                             .font(.system(size: 11.5, weight: .medium))
                                             .foregroundStyle(.primary)
                                             .lineLimit(1)
@@ -1183,30 +1188,34 @@ struct DashboardView: View {
 
     @ViewBuilder
     private func sourceCompositionBar(_ s: AnalyticsSummary) -> some View {
-        let totalKnown = s.opSnapshotHits + s.opOndemandHits + s.sshHits
+        let segments: [(id: String, color: Color, count: UInt64)] = [
+            ("snap", Color.accentColor, s.opSnapshotHits),
+            ("ondemand", Color.teal, s.opOndemandHits),
+            ("ssh", Color.purple, s.sshHits),
+        ].filter { $0.count > 0 }
+        let totalKnown = segments.reduce(UInt64(0)) { $0 + $1.count }
+
         VStack(alignment: .leading, spacing: 6) {
             GeometryReader { geo in
-                if totalKnown == 0 {
+                let fullW = max(0, geo.size.width)
+                if totalKnown == 0 || segments.isEmpty || fullW <= 0 {
                     Capsule()
                         .fill(Color.primary.opacity(colorScheme == .dark ? 0.09 : 0.06))
                 } else {
-                    HStack(spacing: 1.5) {
-                        if s.opSnapshotHits > 0 {
+                    let spacing: CGFloat = segments.count > 1 ? 1.5 : 0
+                    let availW = max(0, fullW - spacing * CGFloat(segments.count - 1))
+                    let minSeg = min(3.0, availW / CGFloat(segments.count))
+                    let flexW = max(0, availW - minSeg * CGFloat(segments.count))
+
+                    HStack(spacing: spacing) {
+                        ForEach(segments, id: \.id) { seg in
+                            let w = minSeg + flexW * CGFloat(seg.count) / CGFloat(totalKnown)
                             Rectangle()
-                                .fill(Color.accentColor)
-                                .frame(width: max(3, geo.size.width * CGFloat(s.opSnapshotHits) / CGFloat(totalKnown)))
-                        }
-                        if s.opOndemandHits > 0 {
-                            Rectangle()
-                                .fill(Color.teal)
-                                .frame(width: max(3, geo.size.width * CGFloat(s.opOndemandHits) / CGFloat(totalKnown)))
-                        }
-                        if s.sshHits > 0 {
-                            Rectangle()
-                                .fill(Color.purple)
-                                .frame(width: max(3, geo.size.width * CGFloat(s.sshHits) / CGFloat(totalKnown)))
+                                .fill(seg.color)
+                                .frame(width: w)
                         }
                     }
+                    .frame(width: fullW, alignment: .leading)
                     .clipShape(Capsule())
                 }
             }
@@ -1250,21 +1259,36 @@ struct DashboardView: View {
         return pathText
     }
 
+    private var analyticsRetentionSubtitle: String {
+        let days = service.config.analyticsRetentionDays
+        let presets: Set<Int> = [30, 90, 365, 0]
+        if !presets.contains(days) {
+            return service.t(
+                "当前：\(days) 天（自定义）· 仅控制单次调用明细，每日汇总始终永久保留",
+                "Current: \(days)d (Custom) · Controls event pruning only; daily summaries are kept forever"
+            )
+        }
+        return service.t(
+            "仅控制单次调用明细的自动清理周期，每日汇总数据始终永久保留",
+            "Controls auto-pruning of individual events; daily summaries are always kept forever"
+        )
+    }
+
     private func dailyChartSeries(days: Int) -> [AnalyticsDailyStat] {
         guard days > 0 else { return [] }
-        let byDay = Dictionary(uniqueKeysWithValues: (service.analytics?.daily ?? []).map { ($0.day, $0) })
+        let byDay = Dictionary(
+            (service.analytics?.daily ?? []).map { ($0.day, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
         let cal = Calendar.current
         let today = cal.startOfDay(for: Date())
-        let fmt = DateFormatter()
-        fmt.calendar = cal
-        fmt.locale = Locale(identifier: "en_US_POSIX")
-        fmt.dateFormat = "yyyy-MM-dd"
 
         var result: [AnalyticsDailyStat] = []
         result.reserveCapacity(days)
         for offset in stride(from: days - 1, through: 0, by: -1) {
             if let date = cal.date(byAdding: .day, value: -offset, to: today) {
-                let key = fmt.string(from: date)
+                let comps = cal.dateComponents([.year, .month, .day], from: date)
+                let key = String(format: "%04d-%02d-%02d", comps.year ?? 1970, comps.month ?? 1, comps.day ?? 1)
                 result.append(byDay[key] ?? AnalyticsDailyStat(day: key))
             }
         }
@@ -2923,10 +2947,7 @@ struct DashboardView: View {
 
                                 settingsRow(
                                     title: service.t("明细记录保留时长", "Detailed Event Retention"),
-                                    subtitle: service.t(
-                                        "仅控制单次调用明细的自动清理周期，每日汇总数据始终永久保留",
-                                        "Controls auto-pruning of individual events; daily summaries are always kept forever"
-                                    ),
+                                    subtitle: analyticsRetentionSubtitle,
                                     hint: service.t(
                                         "超过设定天数的单条明细会定期清理以控制数据库体积，不影响按天趋势和历史累计总次数。",
                                         "Older detailed events are pruned periodically to keep the database compact while daily totals remain intact."

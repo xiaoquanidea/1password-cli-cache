@@ -1302,6 +1302,9 @@ final class CacheService: ObservableObject {
            let existing = analytics,
            existing.days == targetDays,
            Date().timeIntervalSince(lastAnalyticsFetchedAt) < 5.0 {
+            // Invalidate any older in-flight fetch for a different window so it cannot overwrite cached targetDays.
+            analyticsSeq &+= 1
+            isLoadingAnalytics = false
             return
         }
         if Date() < cliBlockedUntil {
@@ -1318,7 +1321,7 @@ final class CacheService: ObservableObject {
         }
 
         let res = await runCLI(["stats", "--days=\(targetDays)", "--json"], timeoutSeconds: 5.0)
-        guard mySeq == analyticsSeq else { return }
+        guard mySeq == analyticsSeq, targetDays == analyticsDays else { return }
         guard res.exitCode == 0, let data = res.stdout.data(using: .utf8) else {
             return
         }

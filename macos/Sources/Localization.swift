@@ -82,6 +82,7 @@ enum L10n {
         var s = raw
         let exact: [String: String] = [
             "本应用 · 预授权": "This App · Pre-Auth",
+            "本应用": "This App",
             "终端 · 预授权": "Terminal · Pre-Auth",
             "一键预授权": "Pre-Authorize",
             "增量同步": "Incremental Sync",
