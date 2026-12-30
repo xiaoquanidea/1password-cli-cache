@@ -207,6 +207,9 @@ struct CacheConfig: Codable, Equatable {
     var preauthKeepOnLock: Bool
     var sshAgentEnabled: Bool
     var sshAgentMode: String
+    var analyticsEnabled: Bool
+    var analyticsRetentionDays: Int
+    var analyticsRecordTargetHint: Bool
     var knownOpVersion: String
 
     enum CodingKeys: String, CodingKey {
@@ -223,6 +226,9 @@ struct CacheConfig: Codable, Equatable {
         case preauthKeepOnLock = "preauth_keep_on_lock"
         case sshAgentEnabled = "ssh_agent_enabled"
         case sshAgentMode = "ssh_agent_mode"
+        case analyticsEnabled = "analytics_enabled"
+        case analyticsRetentionDays = "analytics_retention_days"
+        case analyticsRecordTargetHint = "analytics_record_target_hint"
         case knownOpVersion = "known_op_version"
     }
 
@@ -240,6 +246,9 @@ struct CacheConfig: Codable, Equatable {
         preauthKeepOnLock: true,
         sshAgentEnabled: false,
         sshAgentMode: "match",
+        analyticsEnabled: true,
+        analyticsRetentionDays: 90,
+        analyticsRecordTargetHint: true,
         knownOpVersion: ""
     )
 
@@ -257,6 +266,9 @@ struct CacheConfig: Codable, Equatable {
         preauthKeepOnLock: Bool,
         sshAgentEnabled: Bool = false,
         sshAgentMode: String = "match",
+        analyticsEnabled: Bool = true,
+        analyticsRetentionDays: Int = 90,
+        analyticsRecordTargetHint: Bool = true,
         knownOpVersion: String
     ) {
         self.enabled = enabled
@@ -272,6 +284,9 @@ struct CacheConfig: Codable, Equatable {
         self.preauthKeepOnLock = preauthKeepOnLock
         self.sshAgentEnabled = sshAgentEnabled
         self.sshAgentMode = sshAgentMode
+        self.analyticsEnabled = analyticsEnabled
+        self.analyticsRetentionDays = analyticsRetentionDays
+        self.analyticsRecordTargetHint = analyticsRecordTargetHint
         self.knownOpVersion = knownOpVersion
     }
 
@@ -292,6 +307,9 @@ struct CacheConfig: Codable, Equatable {
         self.sshAgentEnabled = try c.decodeIfPresent(Bool.self, forKey: .sshAgentEnabled) ?? d.sshAgentEnabled
         let rawMode = (try c.decodeIfPresent(String.self, forKey: .sshAgentMode) ?? d.sshAgentMode).trimmingCharacters(in: .whitespacesAndNewlines)
         self.sshAgentMode = rawMode == "direct" ? "direct" : "match"
+        self.analyticsEnabled = try c.decodeIfPresent(Bool.self, forKey: .analyticsEnabled) ?? d.analyticsEnabled
+        self.analyticsRetentionDays = try c.decodeIfPresent(Int.self, forKey: .analyticsRetentionDays) ?? d.analyticsRetentionDays
+        self.analyticsRecordTargetHint = try c.decodeIfPresent(Bool.self, forKey: .analyticsRecordTargetHint) ?? d.analyticsRecordTargetHint
         self.knownOpVersion = try c.decodeIfPresent(String.self, forKey: .knownOpVersion) ?? d.knownOpVersion
     }
 }
@@ -373,6 +391,220 @@ struct HourlyBucket: Codable, Identifiable, Equatable {
     let misses: UInt64
 
     var id: String { hour }
+}
+
+struct AnalyticsDailyStat: Codable, Identifiable, Equatable {
+    let day: String
+    let hits: UInt64
+    let misses: UInt64
+    let opSnapshotHits: UInt64
+    let opOndemandHits: UInt64
+    let sshHits: UInt64
+    let sshMisses: UInt64
+    let preauthCount: UInt64
+    let bytesServed: Int64
+
+    var id: String { day }
+
+    enum CodingKeys: String, CodingKey {
+        case day
+        case hits
+        case misses
+        case opSnapshotHits = "op_snapshot_hits"
+        case opOndemandHits = "op_ondemand_hits"
+        case sshHits = "ssh_hits"
+        case sshMisses = "ssh_misses"
+        case preauthCount = "preauth_count"
+        case bytesServed = "bytes_served"
+    }
+
+    init(
+        day: String,
+        hits: UInt64 = 0,
+        misses: UInt64 = 0,
+        opSnapshotHits: UInt64 = 0,
+        opOndemandHits: UInt64 = 0,
+        sshHits: UInt64 = 0,
+        sshMisses: UInt64 = 0,
+        preauthCount: UInt64 = 0,
+        bytesServed: Int64 = 0
+    ) {
+        self.day = day
+        self.hits = hits
+        self.misses = misses
+        self.opSnapshotHits = opSnapshotHits
+        self.opOndemandHits = opOndemandHits
+        self.sshHits = sshHits
+        self.sshMisses = sshMisses
+        self.preauthCount = preauthCount
+        self.bytesServed = bytesServed
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.day = try c.decodeIfPresent(String.self, forKey: .day) ?? ""
+        self.hits = try c.decodeIfPresent(UInt64.self, forKey: .hits) ?? 0
+        self.misses = try c.decodeIfPresent(UInt64.self, forKey: .misses) ?? 0
+        self.opSnapshotHits = try c.decodeIfPresent(UInt64.self, forKey: .opSnapshotHits) ?? 0
+        self.opOndemandHits = try c.decodeIfPresent(UInt64.self, forKey: .opOndemandHits) ?? 0
+        self.sshHits = try c.decodeIfPresent(UInt64.self, forKey: .sshHits) ?? 0
+        self.sshMisses = try c.decodeIfPresent(UInt64.self, forKey: .sshMisses) ?? 0
+        self.preauthCount = try c.decodeIfPresent(UInt64.self, forKey: .preauthCount) ?? 0
+        self.bytesServed = try c.decodeIfPresent(Int64.self, forKey: .bytesServed) ?? 0
+    }
+}
+
+struct AnalyticsBreakdownItem: Codable, Identifiable, Equatable {
+    let name: String
+    let hits: UInt64
+    let misses: UInt64
+    let total: UInt64
+
+    var id: String { name }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        self.hits = try c.decodeIfPresent(UInt64.self, forKey: .hits) ?? 0
+        self.misses = try c.decodeIfPresent(UInt64.self, forKey: .misses) ?? 0
+        self.total = try c.decodeIfPresent(UInt64.self, forKey: .total) ?? (hits + misses)
+    }
+}
+
+struct AnalyticsReasonCount: Codable, Identifiable, Equatable {
+    let reason: String
+    let count: UInt64
+
+    var id: String { reason }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.reason = try c.decodeIfPresent(String.self, forKey: .reason) ?? "unknown"
+        self.count = try c.decodeIfPresent(UInt64.self, forKey: .count) ?? 0
+    }
+}
+
+struct AnalyticsSummary: Codable, Equatable {
+    let hits: UInt64
+    let misses: UInt64
+    let hitRate: Double
+    let opSnapshotHits: UInt64
+    let opOndemandHits: UInt64
+    let sshHits: UInt64
+    let sshMisses: UInt64
+    let preauthCount: UInt64
+    let bytesServed: Int64
+    let activeDays: Int
+    let estimatedSavedSeconds: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case hits
+        case misses
+        case hitRate = "hit_rate"
+        case opSnapshotHits = "op_snapshot_hits"
+        case opOndemandHits = "op_ondemand_hits"
+        case sshHits = "ssh_hits"
+        case sshMisses = "ssh_misses"
+        case preauthCount = "preauth_count"
+        case bytesServed = "bytes_served"
+        case activeDays = "active_days"
+        case estimatedSavedSeconds = "estimated_saved_seconds"
+    }
+
+    static let empty = AnalyticsSummary(
+        hits: 0, misses: 0, hitRate: 0, opSnapshotHits: 0, opOndemandHits: 0,
+        sshHits: 0, sshMisses: 0, preauthCount: 0, bytesServed: 0, activeDays: 0, estimatedSavedSeconds: 0
+    )
+
+    init(
+        hits: UInt64,
+        misses: UInt64,
+        hitRate: Double,
+        opSnapshotHits: UInt64,
+        opOndemandHits: UInt64,
+        sshHits: UInt64,
+        sshMisses: UInt64,
+        preauthCount: UInt64,
+        bytesServed: Int64,
+        activeDays: Int,
+        estimatedSavedSeconds: Int64
+    ) {
+        self.hits = hits
+        self.misses = misses
+        self.hitRate = hitRate
+        self.opSnapshotHits = opSnapshotHits
+        self.opOndemandHits = opOndemandHits
+        self.sshHits = sshHits
+        self.sshMisses = sshMisses
+        self.preauthCount = preauthCount
+        self.bytesServed = bytesServed
+        self.activeDays = activeDays
+        self.estimatedSavedSeconds = estimatedSavedSeconds
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.hits = try c.decodeIfPresent(UInt64.self, forKey: .hits) ?? 0
+        self.misses = try c.decodeIfPresent(UInt64.self, forKey: .misses) ?? 0
+        self.hitRate = try c.decodeIfPresent(Double.self, forKey: .hitRate) ?? 0
+        self.opSnapshotHits = try c.decodeIfPresent(UInt64.self, forKey: .opSnapshotHits) ?? 0
+        self.opOndemandHits = try c.decodeIfPresent(UInt64.self, forKey: .opOndemandHits) ?? 0
+        self.sshHits = try c.decodeIfPresent(UInt64.self, forKey: .sshHits) ?? 0
+        self.sshMisses = try c.decodeIfPresent(UInt64.self, forKey: .sshMisses) ?? 0
+        self.preauthCount = try c.decodeIfPresent(UInt64.self, forKey: .preauthCount) ?? 0
+        self.bytesServed = try c.decodeIfPresent(Int64.self, forKey: .bytesServed) ?? 0
+        self.activeDays = try c.decodeIfPresent(Int.self, forKey: .activeDays) ?? 0
+        self.estimatedSavedSeconds = try c.decodeIfPresent(Int64.self, forKey: .estimatedSavedSeconds) ?? 0
+    }
+}
+
+struct AnalyticsReport: Codable, Equatable {
+    let dbPath: String
+    let days: Int
+    let fromDay: String
+    let toDay: String
+    let generatedAt: String
+    let summary: AnalyticsSummary
+    let lifetime: AnalyticsSummary
+    let daily: [AnalyticsDailyStat]
+    let topCallers: [AnalyticsBreakdownItem]
+    let topTargets: [AnalyticsBreakdownItem]
+    let missReasons: [AnalyticsReasonCount]
+    let eventCount: Int64
+    let retentionDays: Int
+
+    enum CodingKeys: String, CodingKey {
+        case dbPath = "db_path"
+        case days
+        case fromDay = "from_day"
+        case toDay = "to_day"
+        case generatedAt = "generated_at"
+        case summary
+        case lifetime
+        case daily
+        case topCallers = "top_callers"
+        case topTargets = "top_targets"
+        case missReasons = "miss_reasons"
+        case eventCount = "event_count"
+        case retentionDays = "retention_days"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.dbPath = try c.decodeIfPresent(String.self, forKey: .dbPath) ?? ""
+        self.days = try c.decodeIfPresent(Int.self, forKey: .days) ?? 30
+        self.fromDay = try c.decodeIfPresent(String.self, forKey: .fromDay) ?? ""
+        self.toDay = try c.decodeIfPresent(String.self, forKey: .toDay) ?? ""
+        self.generatedAt = try c.decodeIfPresent(String.self, forKey: .generatedAt) ?? ""
+        self.summary = try c.decodeIfPresent(AnalyticsSummary.self, forKey: .summary) ?? .empty
+        self.lifetime = try c.decodeIfPresent(AnalyticsSummary.self, forKey: .lifetime) ?? .empty
+        self.daily = try c.decodeIfPresent([AnalyticsDailyStat].self, forKey: .daily) ?? []
+        self.topCallers = try c.decodeIfPresent([AnalyticsBreakdownItem].self, forKey: .topCallers) ?? []
+        self.topTargets = try c.decodeIfPresent([AnalyticsBreakdownItem].self, forKey: .topTargets) ?? []
+        self.missReasons = try c.decodeIfPresent([AnalyticsReasonCount].self, forKey: .missReasons) ?? []
+        self.eventCount = try c.decodeIfPresent(Int64.self, forKey: .eventCount) ?? 0
+        self.retentionDays = try c.decodeIfPresent(Int.self, forKey: .retentionDays) ?? 90
+    }
 }
 
 struct CatalogInfo: Codable, Equatable {
@@ -599,6 +831,9 @@ private final class LockedCommandResultBox: @unchecked Sendable {
 final class CacheService: ObservableObject {
     @Published var status: StatusPayload?
     @Published var config: CacheConfig = .defaultValue
+    @Published var analytics: AnalyticsReport?
+    @Published var analyticsDays: Int = 7
+    @Published private(set) var isLoadingAnalytics: Bool = false
     @Published private(set) var isBusy: Bool = false
     @Published var feedbackMessage: String?
     @Published var feedbackIsError: Bool = false
@@ -682,6 +917,8 @@ final class CacheService: ObservableObject {
     private var lastRefreshCompletedAt: Date = .distantPast
     private var feedbackClearTask: Task<Void, Never>?
     private var refreshSeq: UInt64 = 0
+    private var analyticsSeq: UInt64 = 0
+    private var lastAnalyticsFetchedAt: Date = .distantPast
     private var configUpdateSeq: UInt64 = 0
     private var lastConfigTask: Task<Void, Never>?
     private var deletingIDs: Set<String> = []
@@ -1056,6 +1293,90 @@ final class CacheService: ObservableObject {
         }
     }
 
+    func refreshAnalytics(days: Int? = nil, force: Bool = false) async {
+        let targetDays = days ?? analyticsDays
+        if targetDays != analyticsDays {
+            analyticsDays = targetDays
+        }
+        if !force,
+           let existing = analytics,
+           existing.days == targetDays,
+           Date().timeIntervalSince(lastAnalyticsFetchedAt) < 5.0 {
+            return
+        }
+        if Date() < cliBlockedUntil {
+            return
+        }
+
+        analyticsSeq &+= 1
+        let mySeq = analyticsSeq
+        isLoadingAnalytics = true
+        defer {
+            if mySeq == analyticsSeq {
+                isLoadingAnalytics = false
+            }
+        }
+
+        let res = await runCLI(["stats", "--days=\(targetDays)", "--json"], timeoutSeconds: 5.0)
+        guard mySeq == analyticsSeq else { return }
+        guard res.exitCode == 0, let data = res.stdout.data(using: .utf8) else {
+            return
+        }
+        if let decoded = try? JSONDecoder().decode(AnalyticsReport.self, from: data) {
+            self.analytics = decoded
+            self.lastAnalyticsFetchedAt = Date()
+        }
+    }
+
+    func resetAnalytics(eventsOnly: Bool) async {
+        beginBusy()
+        defer { endBusy() }
+
+        var args = ["stats", "reset"]
+        if eventsOnly {
+            args.append("--events-only")
+        }
+        let res = await runCLI(args, timeoutSeconds: 5.0)
+        if res.exitCode != 0 {
+            let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            showFeedback(
+                msg.isEmpty ? t("清空调用统计失败", "Failed to clear analytics history") : localizeDaemonText(msg),
+                isError: true
+            )
+            return
+        }
+        await refresh()
+        await refreshAnalytics(force: true)
+        showFeedback(
+            eventsOnly
+                ? t("已清空调用明细（已保留每日汇总）", "Cleared detailed events (daily summaries preserved)")
+                : t("已清空全部调用统计历史", "Cleared all analytics history"),
+            isError: false
+        )
+    }
+
+    func revealAnalyticsDatabase() {
+        let rawPath = analytics?.dbPath ?? ""
+        let path: String
+        if !rawPath.isEmpty {
+            path = rawPath
+        } else {
+            let home = FileManager.default.homeDirectoryForCurrentUser.path
+            path = "\(home)/.local/share/1password-cli-cache/analytics.db"
+        }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: path) {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+            return
+        }
+        let dir = (path as NSString).deletingLastPathComponent
+        if fm.fileExists(atPath: dir) {
+            NSWorkspace.shared.open(URL(fileURLWithPath: dir))
+            return
+        }
+        showFeedback(t("尚未生成统计数据库文件", "Analytics database has not been created yet"), isError: false)
+    }
+
     @discardableResult
     func updateConfig(
         enabled: Bool? = nil,
@@ -1069,6 +1390,9 @@ final class CacheService: ObservableObject {
         preauthKeepOnLock: Bool? = nil,
         sshAgentEnabled: Bool? = nil,
         sshAgentMode: String? = nil,
+        analyticsEnabled: Bool? = nil,
+        analyticsRetentionDays: Int? = nil,
+        analyticsRecordTargetHint: Bool? = nil,
         notice: String? = nil
     ) async -> Bool {
         // Optimistically update local config immediately so switches/pickers never bounce or flash.
@@ -1084,6 +1408,9 @@ final class CacheService: ObservableObject {
         if let preauthKeepOnLock { nextConfig.preauthKeepOnLock = preauthKeepOnLock }
         if let sshAgentEnabled { nextConfig.sshAgentEnabled = sshAgentEnabled }
         if let sshAgentMode { nextConfig.sshAgentMode = sshAgentMode }
+        if let analyticsEnabled { nextConfig.analyticsEnabled = analyticsEnabled }
+        if let analyticsRetentionDays { nextConfig.analyticsRetentionDays = analyticsRetentionDays }
+        if let analyticsRecordTargetHint { nextConfig.analyticsRecordTargetHint = analyticsRecordTargetHint }
         self.config = nextConfig
 
         // Invalidate any in-flight background status poll so stale state cannot overwrite optimistic UI.
@@ -1103,6 +1430,9 @@ final class CacheService: ObservableObject {
         if let preauthKeepOnLock { args.append("--preauth-keep-on-lock=\(preauthKeepOnLock ? "true" : "false")") }
         if let sshAgentEnabled { args.append("--ssh-agent=\(sshAgentEnabled ? "true" : "false")") }
         if let sshAgentMode { args.append("--ssh-agent-mode=\(sshAgentMode)") }
+        if let analyticsEnabled { args.append("--analytics=\(analyticsEnabled ? "true" : "false")") }
+        if let analyticsRetentionDays { args.append("--analytics-retention-days=\(analyticsRetentionDays)") }
+        if let analyticsRecordTargetHint { args.append("--analytics-record-target-hint=\(analyticsRecordTargetHint ? "true" : "false")") }
 
         let previousTask = lastConfigTask
         let resultBox = LockedCommandResultBox()

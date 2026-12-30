@@ -50,6 +50,12 @@ enum InspectedCacheItem: Identifiable {
     }
 }
 
+private enum AnalyticsChartRange: Int, CaseIterable, Hashable {
+    case hours12 = 0
+    case days7 = 7
+    case days30 = 30
+}
+
 struct DashboardView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var service: CacheService
@@ -61,8 +67,11 @@ struct DashboardView: View {
     @State private var cacheSearchFromJump: Bool = false
 
     // Interactive chart & detail sheet state
+    @State private var chartRange: AnalyticsChartRange = .hours12
     @State private var selectedChartHour: String? = nil
     @State private var hoveredChartHour: String? = nil
+    @State private var selectedChartDay: String? = nil
+    @State private var hoveredChartDay: String? = nil
     @State private var inspectedEvent: ActivityEvent? = nil
     @State private var inspectedCacheItem: InspectedCacheItem? = nil
 
@@ -79,6 +88,7 @@ struct DashboardView: View {
     // Advanced parameters disclosure in Settings (collapsed by default)
     @State private var showAdvancedSettings: Bool = false
     @State private var showCleanupConfirm: Bool = false
+    @State private var showAnalyticsResetDialog: Bool = false
 
     @Namespace private var sidebarGlassNS
 
@@ -164,9 +174,18 @@ struct DashboardView: View {
         .onAppear {
             service.applyAppearance()
             onTitleChange?(selectedTab.title(en: service.isEnglish))
+            Task { await service.refreshAnalytics(days: chartRange == .days30 ? 30 : 7) }
         }
         .onChange(of: service.languageMode) { _ in
             onTitleChange?(selectedTab.title(en: service.isEnglish))
+        }
+        .onChange(of: chartRange) { newRange in
+            hoveredChartHour = nil
+            selectedChartHour = nil
+            hoveredChartDay = nil
+            selectedChartDay = nil
+            let days = newRange == .days30 ? 30 : 7
+            Task { await service.refreshAnalytics(days: days, force: newRange != .hours12) }
         }
         .onChange(of: selectedTab) { newTab in
             if newTab != .activity {
@@ -175,13 +194,48 @@ struct DashboardView: View {
             if newTab != .overview {
                 hoveredChartHour = nil
                 selectedChartHour = nil
+                hoveredChartDay = nil
+                selectedChartDay = nil
             }
             if newTab != .cache && cacheSearchFromJump {
                 cacheSearch = ""
                 cacheSearchFromJump = false
             }
             onTitleChange?(newTab.title(en: service.isEnglish))
-            Task { await service.refresh() }
+            Task {
+                await service.refresh()
+                if newTab == .overview || newTab == .settings {
+                    await service.refreshAnalytics(days: chartRange == .days30 ? 30 : 7)
+                }
+            }
+        }
+        .onChange(of: service.status?.hits) { _ in
+            if selectedTab == .overview || selectedTab == .settings {
+                Task { await service.refreshAnalytics() }
+            }
+        }
+        .onChange(of: service.status?.misses) { _ in
+            if selectedTab == .overview || selectedTab == .settings {
+                Task { await service.refreshAnalytics() }
+            }
+        }
+        .confirmationDialog(
+            service.t("清空调用统计历史", "Clear Usage Analytics"),
+            isPresented: $showAnalyticsResetDialog,
+            titleVisibility: .visible
+        ) {
+            Button(service.t("仅清空调用明细（保留每日汇总）", "Clear Detailed Events Only (Keep Daily Summaries)"), role: .destructive) {
+                Task { await service.resetAnalytics(eventsOnly: true) }
+            }
+            Button(service.t("全部清空（含每日汇总与累计计数）", "Clear All History & Daily Summaries"), role: .destructive) {
+                Task { await service.resetAnalytics(eventsOnly: false) }
+            }
+            Button(service.t("取消", "Cancel"), role: .cancel) {}
+        } message: {
+            Text(service.t(
+                "仅清理本地 SQLite 调用统计与审计历史，不会影响内存中的已缓存凭据或 1Password 数据。",
+                "Only clears local SQLite usage statistics and audit history. Cached RAM secrets and 1Password items are untouched."
+            ))
         }
         // Automatically keep status live: 1s while loading pre-auth, 2s while window is open.
         .task {
@@ -502,190 +556,13 @@ struct DashboardView: View {
 
                 telemetryStrip
 
-                // 12-Hour Trend Card
-                VStack(alignment: .leading, spacing: 7) {
-                    let hourly = service.status?.hourly ?? []
-                    let activeHour = selectedChartHour ?? hoveredChartHour
-                    let activeBucket = activeHour.flatMap { h in hourly.first(where: { $0.hour == h }) }
+                // Activity Trend Card (12h / 7d / 30d)
+                overviewTrendCard
 
-                    HStack(alignment: .center, spacing: 10) {
-                        sectionHeader(service.t("近 12 小时调用趋势", "12-Hour Activity Trend"))
-                        if let b = activeBucket {
-                            let total = b.hits + b.misses
-                            let rateText = total > 0 ? "\(Int((Double(b.hits) / Double(total) * 100.0).rounded()))%" : "--"
-                            HStack(spacing: 6) {
-                                Text(hourRangeLabel(b.hour))
-                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(.primary)
-                                Text(service.t("免弹窗 \(b.hits) · 弹指纹 \(b.misses) · \(rateText)", "Cached \(b.hits) · Touch ID \(b.misses) · \(rateText)"))
-                                    .font(.system(size: 11))
-                                    .monospacedDigit()
-                                    .foregroundStyle(.secondary)
-                                if selectedChartHour == b.hour {
-                                    Button {
-                                        activityHourFilter = b.hour
-                                        activityFilter = "all"
-                                        activitySearch = ""
-                                        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                                            selectedTab = .activity
-                                        }
-                                    } label: {
-                                        HStack(spacing: 2) {
-                                            Text(service.t("看明细", "Inspect"))
-                                            Image(systemName: "chevron.right")
-                                                .font(.system(size: 9, weight: .semibold))
-                                        }
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundStyle(Color.accentColor)
-                                    }
-                                    .buttonStyle(.plain)
-
-                                    Button {
-                                        withAnimation(.easeOut(duration: 0.16)) {
-                                            selectedChartHour = nil
-                                        }
-                                    } label: {
-                                        Image(systemName: "xmark.circle.fill")
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(.tertiary)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help(service.t("取消选中时段", "Clear selected hour"))
-                                }
-                            }
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 3)
-                            .background(
-                                Capsule()
-                                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.055))
-                            )
-                            .transition(.opacity)
-                        }
-                        Spacer()
-                        HStack(spacing: 14) {
-                            chartLegendItem(color: Color.accentColor, label: service.t("免弹窗命中", "Cache Hit"))
-                            chartLegendItem(color: Color.primary.opacity(0.22), label: service.t("弹了指纹", "Touch ID"))
-                        }
-                    }
-                    .frame(height: 22)
-
-                    translucentGlassCard(padding: 15) {
-                        if hourly.allSatisfy({ $0.hits == 0 && $0.misses == 0 }) {
-                            VStack(spacing: 6) {
-                                Image(systemName: "chart.bar")
-                                    .font(.system(size: 20, weight: .light))
-                                    .foregroundStyle(.tertiary)
-                                Text(service.t("近 12 小时暂无调用记录", "No activity in the last 12 hours"))
-                                    .font(.system(size: 12.5))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 132)
-                        } else {
-                            Chart {
-                                ForEach(hourly) { bucket in
-                                    let isDimmed = activeHour != nil && activeHour != bucket.hour
-                                    BarMark(
-                                        x: .value("时段", bucket.hour),
-                                        y: .value("次数", Int(bucket.hits))
-                                    )
-                                    .foregroundStyle(
-                                        LinearGradient(
-                                            colors: [Color.accentColor.opacity(isDimmed ? 0.35 : 0.92), Color.accentColor.opacity(isDimmed ? 0.20 : 0.54)],
-                                            startPoint: .top,
-                                            endPoint: .bottom
-                                        )
-                                    )
-                                    .cornerRadius(4)
-                                    .position(by: .value("类型", "命中"))
-
-                                    BarMark(
-                                        x: .value("时段", bucket.hour),
-                                        y: .value("次数", Int(bucket.misses))
-                                    )
-                                    .foregroundStyle(Color.primary.opacity(isDimmed ? 0.08 : 0.24))
-                                    .cornerRadius(3)
-                                    .position(by: .value("类型", "授权"))
-                                }
-                            }
-                            .chartXScale(domain: hourly.map(\.hour))
-                            .chartLegend(.hidden)
-                            .chartYAxis {
-                                AxisMarks(position: .leading) { _ in
-                                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 3]))
-                                        .foregroundStyle(Color.primary.opacity(0.1))
-                                    AxisValueLabel()
-                                        .font(.system(size: 10.5))
-                                        .foregroundStyle(Color.secondary.opacity(0.75))
-                                }
-                            }
-                            .chartXAxis {
-                                AxisMarks { _ in
-                                    AxisValueLabel()
-                                        .font(.system(size: 10.5))
-                                        .foregroundStyle(Color.secondary.opacity(0.75))
-                                }
-                            }
-                            .chartBackground { proxy in
-                                GeometryReader { geo in
-                                    let plotRect = chartPlotRect(proxy: proxy, geo: geo)
-                                    if let h = activeHour,
-                                       let posX = proxy.position(forX: h),
-                                       hourly.count > 0 {
-                                        let colW = max(24, min(40, plotRect.width / CGFloat(hourly.count) * 0.78))
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                            .fill(
-                                                selectedChartHour == h
-                                                    ? Color.accentColor.opacity(colorScheme == .dark ? 0.16 : 0.10)
-                                                    : Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.045)
-                                            )
-                                            .frame(width: colW, height: max(0, plotRect.height + 4))
-                                            .position(x: plotRect.origin.x + posX, y: plotRect.midY)
-                                            .allowsHitTesting(false)
-                                    }
-                                }
-                            }
-                            .chartOverlay { proxy in
-                                GeometryReader { geo in
-                                    let plotRect = chartPlotRect(proxy: proxy, geo: geo)
-                                    Rectangle()
-                                        .fill(Color.clear)
-                                        .contentShape(Rectangle())
-                                        .onContinuousHover { phase in
-                                            switch phase {
-                                            case .active(let loc):
-                                                let relX = loc.x - plotRect.origin.x
-                                                if relX >= 0, relX <= plotRect.width,
-                                                   let h = proxy.value(atX: relX, as: String.self) {
-                                                    if hoveredChartHour != h {
-                                                        hoveredChartHour = h
-                                                    }
-                                                } else if hoveredChartHour != nil {
-                                                    hoveredChartHour = nil
-                                                }
-                                            case .ended:
-                                                if hoveredChartHour != nil {
-                                                    hoveredChartHour = nil
-                                                }
-                                            }
-                                        }
-                                        .gesture(
-                                            SpatialTapGesture()
-                                                .onEnded { value in
-                                                    let relX = value.location.x - plotRect.origin.x
-                                                    if relX >= 0, relX <= plotRect.width,
-                                                       let h = proxy.value(atX: relX, as: String.self) {
-                                                        selectedChartHour = (selectedChartHour == h) ? nil : h
-                                                    } else {
-                                                        selectedChartHour = nil
-                                                    }
-                                                }
-                                        )
-                                }
-                            }
-                            .frame(height: 150)
-                        }
-                    }
+                // Multi-day Analytics Insights (Source breakdown, Top Callers, Miss Reasons)
+                if let rep = service.analytics,
+                   rep.summary.hits + rep.summary.misses > 0 || !rep.topCallers.isEmpty || !rep.missReasons.isEmpty {
+                    analyticsInsightsSection(rep)
                 }
 
                 // Recent Activity List
@@ -734,6 +611,693 @@ struct DashboardView: View {
             .padding(.trailing, 18)
             .padding(.bottom, 18)
         }
+    }
+
+    // MARK: - Overview Trend Card (12h / 7d / 30d) & Analytics Insights
+
+    private var overviewTrendCard: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            let hourly = service.status?.hourly ?? []
+            let activeHour = selectedChartHour ?? hoveredChartHour
+            let activeHourBucket = activeHour.flatMap { h in hourly.first(where: { $0.hour == h }) }
+
+            let dailySeries = chartRange == .hours12 ? [] : dailyChartSeries(days: chartRange.rawValue)
+            let activeDay = selectedChartDay ?? hoveredChartDay
+            let activeDayBucket = activeDay.flatMap { d in dailySeries.first(where: { $0.day == d }) }
+
+            HStack(alignment: .center, spacing: 8) {
+                sectionHeader(trendSectionTitle)
+
+                if chartRange == .hours12, let b = activeHourBucket {
+                    let total = b.hits + b.misses
+                    let rateText = total > 0 ? "\(Int((Double(b.hits) / Double(total) * 100.0).rounded()))%" : "--"
+                    HStack(spacing: 6) {
+                        Text(hourRangeLabel(b.hour))
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.primary)
+                        Text(service.t("免弹窗 \(b.hits) · 弹指纹 \(b.misses) · \(rateText)", "Cached \(b.hits) · Touch ID \(b.misses) · \(rateText)"))
+                            .font(.system(size: 11))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                        if selectedChartHour == b.hour {
+                            Button {
+                                activityHourFilter = b.hour
+                                activityFilter = "all"
+                                activitySearch = ""
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                                    selectedTab = .activity
+                                }
+                            } label: {
+                                HStack(spacing: 2) {
+                                    Text(service.t("看明细", "Inspect"))
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 9, weight: .semibold))
+                                }
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(Color.accentColor)
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    selectedChartHour = nil
+                                }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .buttonStyle(.plain)
+                            .help(service.t("取消选中时段", "Clear selected hour"))
+                        }
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3)
+                    .background(
+                        Capsule()
+                            .fill(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.055))
+                    )
+                    .transition(.opacity)
+                } else if chartRange != .hours12, let d = activeDayBucket {
+                    let total = d.hits + d.misses
+                    let rateText = total > 0 ? "\(Int((Double(d.hits) / Double(total) * 100.0).rounded()))%" : "--"
+                    HStack(spacing: 6) {
+                        Text(shortDayLabel(d.day))
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.primary)
+                        Text(service.t("免弹窗 \(d.hits) · 弹指纹 \(d.misses) · \(rateText)", "Cached \(d.hits) · Touch ID \(d.misses) · \(rateText)"))
+                            .font(.system(size: 11))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                        if selectedChartDay == d.day {
+                            Button {
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    selectedChartDay = nil
+                                }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .buttonStyle(.plain)
+                            .help(service.t("取消选中日期", "Clear selected day"))
+                        }
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3)
+                    .background(
+                        Capsule()
+                            .fill(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.055))
+                    )
+                    .transition(.opacity)
+                }
+
+                Spacer(minLength: 6)
+
+                HStack(spacing: 10) {
+                    if activeHourBucket == nil && activeDayBucket == nil {
+                        HStack(spacing: 12) {
+                            chartLegendItem(color: Color.accentColor, label: service.t("免弹窗命中", "Cache Hit"))
+                            chartLegendItem(color: Color.primary.opacity(0.22), label: service.t("弹了指纹", "Touch ID"))
+                        }
+                    }
+                    TahoeSegmentedControl(
+                        selection: $chartRange,
+                        options: [
+                            (AnalyticsChartRange.hours12, service.t("12h", "12h")),
+                            (AnalyticsChartRange.days7, service.t("7天", "7d")),
+                            (AnalyticsChartRange.days30, service.t("30天", "30d")),
+                        ]
+                    )
+                    .frame(width: 144)
+                }
+            }
+            .frame(minHeight: 24)
+
+            translucentGlassCard(padding: 15) {
+                if chartRange == .hours12 {
+                    hourlyTrendChart(hourly: hourly, activeHour: activeHour)
+                } else {
+                    dailyTrendChart(series: dailySeries, activeDay: activeDay, activeDayBucket: activeDayBucket)
+                }
+            }
+        }
+    }
+
+    private var trendSectionTitle: String {
+        switch chartRange {
+        case .hours12: return service.t("近 12 小时调用趋势", "12-Hour Activity Trend")
+        case .days7: return service.t("近 7 天调用趋势", "7-Day Activity Trend")
+        case .days30: return service.t("近 30 天调用趋势", "30-Day Activity Trend")
+        }
+    }
+
+    @ViewBuilder
+    private func hourlyTrendChart(hourly: [HourlyBucket], activeHour: String?) -> some View {
+        if hourly.allSatisfy({ $0.hits == 0 && $0.misses == 0 }) {
+            VStack(spacing: 6) {
+                Image(systemName: "chart.bar")
+                    .font(.system(size: 20, weight: .light))
+                    .foregroundStyle(.tertiary)
+                Text(service.t("近 12 小时暂无调用记录", "No activity in the last 12 hours"))
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 132)
+        } else {
+            Chart {
+                ForEach(hourly) { bucket in
+                    let isDimmed = activeHour != nil && activeHour != bucket.hour
+                    BarMark(
+                        x: .value("时段", bucket.hour),
+                        y: .value("次数", Int(bucket.hits))
+                    )
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [Color.accentColor.opacity(isDimmed ? 0.35 : 0.92), Color.accentColor.opacity(isDimmed ? 0.20 : 0.54)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .cornerRadius(4)
+                    .position(by: .value("类型", "命中"))
+
+                    BarMark(
+                        x: .value("时段", bucket.hour),
+                        y: .value("次数", Int(bucket.misses))
+                    )
+                    .foregroundStyle(Color.primary.opacity(isDimmed ? 0.08 : 0.24))
+                    .cornerRadius(3)
+                    .position(by: .value("类型", "授权"))
+                }
+            }
+            .chartXScale(domain: hourly.map(\.hour))
+            .chartLegend(.hidden)
+            .chartYAxis {
+                AxisMarks(position: .leading) { _ in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 3]))
+                        .foregroundStyle(Color.primary.opacity(0.1))
+                    AxisValueLabel()
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Color.secondary.opacity(0.75))
+                }
+            }
+            .chartXAxis {
+                AxisMarks { _ in
+                    AxisValueLabel()
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Color.secondary.opacity(0.75))
+                }
+            }
+            .chartBackground { proxy in
+                GeometryReader { geo in
+                    let plotRect = chartPlotRect(proxy: proxy, geo: geo)
+                    if let h = activeHour,
+                       let posX = proxy.position(forX: h),
+                       hourly.count > 0 {
+                        let colW = max(24, min(40, plotRect.width / CGFloat(hourly.count) * 0.78))
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(
+                                selectedChartHour == h
+                                    ? Color.accentColor.opacity(colorScheme == .dark ? 0.16 : 0.10)
+                                    : Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.045)
+                            )
+                            .frame(width: colW, height: max(0, plotRect.height + 4))
+                            .position(x: plotRect.origin.x + posX, y: plotRect.midY)
+                            .allowsHitTesting(false)
+                    }
+                }
+            }
+            .chartOverlay { proxy in
+                GeometryReader { geo in
+                    let plotRect = chartPlotRect(proxy: proxy, geo: geo)
+                    Rectangle()
+                        .fill(Color.clear)
+                        .contentShape(Rectangle())
+                        .onContinuousHover { phase in
+                            switch phase {
+                            case .active(let loc):
+                                let relX = loc.x - plotRect.origin.x
+                                if relX >= 0, relX <= plotRect.width,
+                                   let h = proxy.value(atX: relX, as: String.self) {
+                                    if hoveredChartHour != h {
+                                        hoveredChartHour = h
+                                    }
+                                } else if hoveredChartHour != nil {
+                                    hoveredChartHour = nil
+                                }
+                            case .ended:
+                                if hoveredChartHour != nil {
+                                    hoveredChartHour = nil
+                                }
+                            }
+                        }
+                        .gesture(
+                            SpatialTapGesture()
+                                .onEnded { value in
+                                    let relX = value.location.x - plotRect.origin.x
+                                    if relX >= 0, relX <= plotRect.width,
+                                       let h = proxy.value(atX: relX, as: String.self) {
+                                        selectedChartHour = (selectedChartHour == h) ? nil : h
+                                    } else {
+                                        selectedChartHour = nil
+                                    }
+                                }
+                        )
+                }
+            }
+            .frame(height: 150)
+        }
+    }
+
+    @ViewBuilder
+    private func dailyTrendChart(series: [AnalyticsDailyStat], activeDay: String?, activeDayBucket: AnalyticsDailyStat?) -> some View {
+        if series.allSatisfy({ $0.hits == 0 && $0.misses == 0 }) {
+            VStack(spacing: 6) {
+                Image(systemName: "chart.bar")
+                    .font(.system(size: 20, weight: .light))
+                    .foregroundStyle(.tertiary)
+                Text(service.t("近 \(chartRange.rawValue) 天暂无持久化调用记录", "No persisted activity in the last \(chartRange.rawValue) days"))
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 132)
+        } else {
+            let xLabels: [String] = {
+                if series.count <= 10 {
+                    return series.map(\.day)
+                }
+                let step = max(1, series.count / 6)
+                var ticks: [String] = []
+                for idx in stride(from: 0, to: series.count, by: step) {
+                    ticks.append(series[idx].day)
+                }
+                if let last = series.last?.day, ticks.last != last {
+                    ticks.append(last)
+                }
+                return ticks
+            }()
+
+            VStack(alignment: .leading, spacing: 10) {
+                Chart {
+                    ForEach(series) { bucket in
+                        let isDimmed = activeDay != nil && activeDay != bucket.day
+                        BarMark(
+                            x: .value("日期", bucket.day),
+                            y: .value("次数", Int(bucket.hits))
+                        )
+                        .foregroundStyle(
+                            LinearGradient(
+                                colors: [Color.accentColor.opacity(isDimmed ? 0.35 : 0.92), Color.accentColor.opacity(isDimmed ? 0.20 : 0.54)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .cornerRadius(3)
+                        .position(by: .value("类型", "命中"))
+
+                        BarMark(
+                            x: .value("日期", bucket.day),
+                            y: .value("次数", Int(bucket.misses))
+                        )
+                        .foregroundStyle(Color.primary.opacity(isDimmed ? 0.08 : 0.24))
+                        .cornerRadius(2.5)
+                        .position(by: .value("类型", "授权"))
+                    }
+                }
+                .chartXScale(domain: series.map(\.day))
+                .chartLegend(.hidden)
+                .chartYAxis {
+                    AxisMarks(position: .leading) { _ in
+                        AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [2, 3]))
+                            .foregroundStyle(Color.primary.opacity(0.1))
+                        AxisValueLabel()
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Color.secondary.opacity(0.75))
+                    }
+                }
+                .chartXAxis {
+                    AxisMarks(values: xLabels) { value in
+                        if let raw = value.as(String.self) {
+                            AxisValueLabel {
+                                Text(shortDayLabel(raw))
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(Color.secondary.opacity(0.75))
+                            }
+                        }
+                    }
+                }
+                .chartBackground { proxy in
+                    GeometryReader { geo in
+                        let plotRect = chartPlotRect(proxy: proxy, geo: geo)
+                        if let d = activeDay,
+                           let posX = proxy.position(forX: d),
+                           series.count > 0 {
+                            let colW = max(14, min(38, plotRect.width / CGFloat(series.count) * 0.82))
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(
+                                    selectedChartDay == d
+                                        ? Color.accentColor.opacity(colorScheme == .dark ? 0.16 : 0.10)
+                                        : Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.045)
+                                )
+                                .frame(width: colW, height: max(0, plotRect.height + 4))
+                                .position(x: plotRect.origin.x + posX, y: plotRect.midY)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                }
+                .chartOverlay { proxy in
+                    GeometryReader { geo in
+                        let plotRect = chartPlotRect(proxy: proxy, geo: geo)
+                        Rectangle()
+                            .fill(Color.clear)
+                            .contentShape(Rectangle())
+                            .onContinuousHover { phase in
+                                switch phase {
+                                case .active(let loc):
+                                    let relX = loc.x - plotRect.origin.x
+                                    if relX >= 0, relX <= plotRect.width,
+                                       let d = proxy.value(atX: relX, as: String.self) {
+                                        if hoveredChartDay != d {
+                                            hoveredChartDay = d
+                                        }
+                                    } else if hoveredChartDay != nil {
+                                        hoveredChartDay = nil
+                                    }
+                                case .ended:
+                                    if hoveredChartDay != nil {
+                                        hoveredChartDay = nil
+                                    }
+                                }
+                            }
+                            .gesture(
+                                SpatialTapGesture()
+                                    .onEnded { value in
+                                        let relX = value.location.x - plotRect.origin.x
+                                        if relX >= 0, relX <= plotRect.width,
+                                           let d = proxy.value(atX: relX, as: String.self) {
+                                            selectedChartDay = (selectedChartDay == d) ? nil : d
+                                        } else {
+                                            selectedChartDay = nil
+                                        }
+                                    }
+                            )
+                    }
+                }
+                .frame(height: 150)
+
+                // Footer strip: either focused day source breakdown or window summary
+                HStack(spacing: 12) {
+                    if let d = activeDayBucket, d.hits + d.misses > 0 {
+                        Text(service.t(
+                            "\(d.day)：预授权命中 \(d.opSnapshotHits) · 按需命中 \(d.opOndemandHits) · SSH 命中 \(d.sshHits) · 弹指纹 \(d.misses)",
+                            "\(d.day): Pre-Auth \(d.opSnapshotHits) · On-Demand \(d.opOndemandHits) · SSH \(d.sshHits) · Touch ID \(d.misses)"
+                        ))
+                        .font(.system(size: 11))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                    } else if let s = service.analytics?.summary {
+                        let rateStr = String(format: "%.1f%%", s.hitRate)
+                        let savedStr = formatSavedDuration(s.estimatedSavedSeconds)
+                        Text(service.t(
+                            "近 \(chartRange.rawValue) 天免弹窗 \(s.hits) 次 · 命中率 \(rateStr) · 约节省 \(savedStr)",
+                            "\(s.hits) cached in \(chartRange.rawValue)d · \(rateStr) hit rate · ~\(savedStr) saved"
+                        ))
+                        .font(.system(size: 11))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func analyticsInsightsSection(_ rep: AnalyticsReport) -> some View {
+        let winDays = rep.days > 0 ? rep.days : 30
+        let summary = rep.summary
+        let callers = Array(rep.topCallers.prefix(5))
+        let reasons = Array(rep.missReasons.prefix(5))
+
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .firstTextBaseline) {
+                sectionHeader(service.t("调用分析（近 \(winDays) 天）", "Usage Insights (Last \(winDays)d)"))
+                Spacer()
+                Text(service.t(
+                    "历史累计免弹窗 \(rep.lifetime.hits) 次 · 活跃 \(rep.lifetime.activeDays) 天",
+                    "\(rep.lifetime.hits) lifetime cached · \(rep.lifetime.activeDays) active day(s)"
+                ))
+                .font(.system(size: 11))
+                .monospacedDigit()
+                .foregroundStyle(.tertiary)
+            }
+
+            HStack(alignment: .top, spacing: 12) {
+                // Left Card: Source Composition & Top Callers
+                translucentGlassCard(padding: 14) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text(service.t("来源构成与高频调用方", "Sources & Top Callers"))
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            if summary.estimatedSavedSeconds > 0 {
+                                Text(service.t("省约 \(formatSavedDuration(summary.estimatedSavedSeconds))", "~\(formatSavedDuration(summary.estimatedSavedSeconds)) saved"))
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        sourceCompositionBar(summary)
+
+                        if !callers.isEmpty {
+                            Divider().opacity(colorScheme == .dark ? 0.2 : 0.35)
+                            let maxTotal = max(UInt64(1), callers.map(\.total).max() ?? 1)
+                            VStack(spacing: 7) {
+                                ForEach(callers) { item in
+                                    HStack(spacing: 8) {
+                                        Text(item.name)
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                            .frame(maxWidth: 130, alignment: .leading)
+
+                                        GeometryReader { geo in
+                                            let frac = CGFloat(item.total) / CGFloat(maxTotal)
+                                            ZStack(alignment: .leading) {
+                                                Capsule()
+                                                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05))
+                                                Capsule()
+                                                    .fill(Color.accentColor.opacity(0.75))
+                                                    .frame(width: max(4, geo.size.width * frac))
+                                            }
+                                        }
+                                        .frame(height: 5)
+
+                                        Text(service.t("\(item.hits) 命中 / \(item.misses) 弹", "\(item.hits)h / \(item.misses)m"))
+                                            .font(.system(size: 10.5))
+                                            .monospacedDigit()
+                                            .foregroundStyle(.secondary)
+                                            .fixedSize()
+                                    }
+                                }
+                            }
+                        } else {
+                            Text(service.t("暂无调用方明细", "No caller breakdown yet"))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.tertiary)
+                                .padding(.vertical, 6)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                // Right Card: Miss Reasons Breakdown
+                translucentGlassCard(padding: 14) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text(service.t("弹指纹原因分布", "Touch ID Prompt Reasons"))
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Text(service.t("共 \(summary.misses) 次", "\(summary.misses) total"))
+                                .font(.system(size: 10.5, weight: .medium))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+
+                        if reasons.isEmpty {
+                            HStack(spacing: 7) {
+                                Image(systemName: "checkmark.seal.fill")
+                                    .font(.system(size: 14))
+                                    .foregroundStyle(.green)
+                                Text(service.t("区间内暂无未命中弹指纹记录", "Zero Touch ID prompts in this window"))
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.vertical, 16)
+                        } else {
+                            let maxCnt = max(UInt64(1), reasons.map(\.count).max() ?? 1)
+                            VStack(spacing: 8) {
+                                ForEach(reasons) { item in
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                            Text(friendlyMissReason(item.reason))
+                                                .font(.system(size: 11.5))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                                .truncationMode(.tail)
+                                            Spacer(minLength: 4)
+                                            Text("\(item.count)")
+                                                .font(.system(size: 11, weight: .semibold))
+                                                .monospacedDigit()
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        GeometryReader { geo in
+                                            let frac = CGFloat(item.count) / CGFloat(maxCnt)
+                                            ZStack(alignment: .leading) {
+                                                Capsule()
+                                                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05))
+                                                Capsule()
+                                                    .fill(Color.orange.opacity(0.75))
+                                                    .frame(width: max(4, geo.size.width * frac))
+                                            }
+                                        }
+                                        .frame(height: 5)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func sourceCompositionBar(_ s: AnalyticsSummary) -> some View {
+        let totalKnown = s.opSnapshotHits + s.opOndemandHits + s.sshHits
+        VStack(alignment: .leading, spacing: 6) {
+            GeometryReader { geo in
+                if totalKnown == 0 {
+                    Capsule()
+                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.09 : 0.06))
+                } else {
+                    HStack(spacing: 1.5) {
+                        if s.opSnapshotHits > 0 {
+                            Rectangle()
+                                .fill(Color.accentColor)
+                                .frame(width: max(3, geo.size.width * CGFloat(s.opSnapshotHits) / CGFloat(totalKnown)))
+                        }
+                        if s.opOndemandHits > 0 {
+                            Rectangle()
+                                .fill(Color.teal)
+                                .frame(width: max(3, geo.size.width * CGFloat(s.opOndemandHits) / CGFloat(totalKnown)))
+                        }
+                        if s.sshHits > 0 {
+                            Rectangle()
+                                .fill(Color.purple)
+                                .frame(width: max(3, geo.size.width * CGFloat(s.sshHits) / CGFloat(totalKnown)))
+                        }
+                    }
+                    .clipShape(Capsule())
+                }
+            }
+            .frame(height: 7)
+
+            HStack(spacing: 12) {
+                sourceLegendDot(color: Color.accentColor, label: service.t("预授权 \(s.opSnapshotHits)", "Pre-Auth \(s.opSnapshotHits)"))
+                sourceLegendDot(color: Color.teal, label: service.t("按需 \(s.opOndemandHits)", "On-Demand \(s.opOndemandHits)"))
+                sourceLegendDot(color: Color.purple, label: service.t("SSH \(s.sshHits)", "SSH \(s.sshHits)"))
+            }
+        }
+    }
+
+    private func sourceLegendDot(color: Color, label: String) -> some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(color)
+                .frame(width: 6, height: 6)
+            Text(label)
+                .font(.system(size: 10.5))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var analyticsStorageSubtitle: String {
+        let rep = service.analytics
+        let pathText: String
+        if let p = rep?.dbPath, !p.isEmpty {
+            let home = FileManager.default.homeDirectoryForCurrentUser.path
+            pathText = p.hasPrefix(home) ? "~" + p.dropFirst(home.count) : p
+        } else {
+            pathText = "~/.local/share/1password-cli-cache/analytics.db"
+        }
+        if let rep, rep.lifetime.activeDays > 0 || rep.eventCount > 0 {
+            return service.t(
+                "\(pathText) · 已存 \(rep.eventCount) 条明细 · 累计 \(rep.lifetime.activeDays) 天",
+                "\(pathText) · \(rep.eventCount) events · \(rep.lifetime.activeDays) day(s)"
+            )
+        }
+        return pathText
+    }
+
+    private func dailyChartSeries(days: Int) -> [AnalyticsDailyStat] {
+        guard days > 0 else { return [] }
+        let byDay = Dictionary(uniqueKeysWithValues: (service.analytics?.daily ?? []).map { ($0.day, $0) })
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: Date())
+        let fmt = DateFormatter()
+        fmt.calendar = cal
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyy-MM-dd"
+
+        var result: [AnalyticsDailyStat] = []
+        result.reserveCapacity(days)
+        for offset in stride(from: days - 1, through: 0, by: -1) {
+            if let date = cal.date(byAdding: .day, value: -offset, to: today) {
+                let key = fmt.string(from: date)
+                result.append(byDay[key] ?? AnalyticsDailyStat(day: key))
+            }
+        }
+        return result
+    }
+
+    private func shortDayLabel(_ yyyyMMdd: String) -> String {
+        let parts = yyyyMMdd.split(separator: "-")
+        if parts.count == 3 {
+            return "\(parts[1])-\(parts[2])"
+        }
+        return yyyyMMdd
+    }
+
+    private func formatSavedDuration(_ seconds: Int64) -> String {
+        if seconds <= 0 {
+            return service.t("0 秒", "0s")
+        }
+        if seconds < 60 {
+            return service.t("\(seconds) 秒", "\(seconds)s")
+        }
+        let mins = seconds / 60
+        let secs = seconds % 60
+        if mins < 60 {
+            return secs > 0
+                ? service.t("\(mins) 分 \(secs) 秒", "\(mins)m \(secs)s")
+                : service.t("\(mins) 分钟", "\(mins)m")
+        }
+        let hrs = mins / 60
+        let remMins = mins % 60
+        return remMins > 0
+            ? service.t("\(hrs) 小时 \(remMins) 分", "\(hrs)h \(remMins)m")
+            : service.t("\(hrs) 小时", "\(hrs)h")
     }
 
     private var telemetryStrip: some View {
@@ -2320,6 +2884,144 @@ struct DashboardView: View {
                     }
                 }
 
+                VStack(alignment: .leading, spacing: 7) {
+                    sectionHeader(service.t("调用统计与持久化", "Usage Analytics & Storage"))
+
+                    translucentGlassList {
+                        VStack(spacing: 0) {
+                            settingsRow(
+                                title: service.t("本地持久化调用统计", "Persist Usage Analytics"),
+                                subtitle: service.t(
+                                    "跨午夜、重启和升级后保留历史数据；凭据与私钥仍 100% 仅存内存，绝不落盘",
+                                    "Preserves daily & historical stats across midnight, restarts, and upgrades; secrets remain 100% RAM-only"
+                                ),
+                                hint: service.t(
+                                    "使用 macOS 系统原生 SQLite 将脱敏后的命中/弹指纹计数与审计元数据保存到本地 0600 数据库。\n• 每日汇总（daily_stats）永久保留。\n• 任何 1Password 密码原文、密文或 SSH 私钥都不会写入磁盘。",
+                                    "Stores sanitized hit/miss counters and audit metadata in a local 0600 SQLite database.\n• Daily summaries are kept forever.\n• Plaintext secrets, ciphertexts, and SSH private keys never touch disk."
+                                )
+                            ) {
+                                Toggle("", isOn: Binding(
+                                    get: { service.config.analyticsEnabled },
+                                    set: { newVal in
+                                        Task {
+                                            await service.updateConfig(
+                                                analyticsEnabled: newVal,
+                                                notice: newVal
+                                                    ? service.t("已开启调用统计持久化", "Usage analytics persistence enabled")
+                                                    : service.t("已关闭调用统计持久化", "Usage analytics persistence disabled")
+                                            )
+                                            await service.refreshAnalytics(force: true)
+                                        }
+                                    }
+                                ))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                            }
+
+                            if service.config.analyticsEnabled {
+                                insetDivider
+
+                                settingsRow(
+                                    title: service.t("明细记录保留时长", "Detailed Event Retention"),
+                                    subtitle: service.t(
+                                        "仅控制单次调用明细的自动清理周期，每日汇总数据始终永久保留",
+                                        "Controls auto-pruning of individual events; daily summaries are always kept forever"
+                                    ),
+                                    hint: service.t(
+                                        "超过设定天数的单条明细会定期清理以控制数据库体积，不影响按天趋势和历史累计总次数。",
+                                        "Older detailed events are pruned periodically to keep the database compact while daily totals remain intact."
+                                    )
+                                ) {
+                                    TahoeSegmentedControl(
+                                        selection: Binding(
+                                            get: { service.config.analyticsRetentionDays },
+                                            set: { days in
+                                                let label = days == 0
+                                                    ? service.t("永久", "Forever")
+                                                    : service.t("\(days)天", "\(days)d")
+                                                Task {
+                                                    await service.updateConfig(
+                                                        analyticsRetentionDays: days,
+                                                        notice: service.t("明细保留时长已设为 \(label)", "Event retention set to \(label)")
+                                                    )
+                                                    await service.refreshAnalytics(force: true)
+                                                }
+                                            }
+                                        ),
+                                        options: [
+                                            (30, service.t("30天", "30d")),
+                                            (90, service.t("90天", "90d")),
+                                            (365, service.t("365天", "365d")),
+                                            (0, service.t("永久", "Forever")),
+                                        ]
+                                    )
+                                    .frame(width: 240)
+                                }
+
+                                insetDivider
+
+                                settingsRow(
+                                    title: service.t("记录条目标题与 SSH 主机", "Record Item Titles & SSH Hosts"),
+                                    subtitle: service.t(
+                                        "关闭后落盘明细自动脱敏隐藏条目名与主机名，仅保留次数与调用方",
+                                        "When off, item titles and SSH hostnames are stripped before writing to SQLite"
+                                    ),
+                                    hint: service.t(
+                                        "仅影响持久化写入本地 SQLite 的 target_hint 字段，绝不包含任何密码内容。",
+                                        "Controls whether non-sensitive target hints are stored in SQLite; secret values are never stored."
+                                    )
+                                ) {
+                                    Toggle("", isOn: Binding(
+                                        get: { service.config.analyticsRecordTargetHint },
+                                        set: { newVal in
+                                            Task {
+                                                await service.updateConfig(
+                                                    analyticsRecordTargetHint: newVal,
+                                                    notice: newVal
+                                                        ? service.t("已开启条目标题记录", "Target hint recording enabled")
+                                                        : service.t("已关闭条目标题落盘（高隐私模式）", "Target hints redacted from SQLite")
+                                                )
+                                            }
+                                        }
+                                    ))
+                                    .labelsHidden()
+                                    .toggleStyle(.switch)
+                                }
+                            }
+
+                            insetDivider
+
+                            settingsRow(
+                                title: service.t("本地统计数据库", "Local Analytics Database"),
+                                subtitle: analyticsStorageSubtitle,
+                                hint: service.t(
+                                    "数据库位于 ~/.local/share/1password-cli-cache/analytics.db，可直接用 sqlite3 / TablePlus / DuckDB 或 CLI（1password-cli-cache stats export）导出分析。",
+                                    "Stored at ~/.local/share/1password-cli-cache/analytics.db. Inspect with sqlite3/DuckDB or export via '1password-cli-cache stats export'."
+                                )
+                            ) {
+                                HStack(spacing: 8) {
+                                    Button {
+                                        service.revealAnalyticsDatabase()
+                                    } label: {
+                                        Text(service.t("在 Finder 中显示", "Show in Finder")).padding(.horizontal, 4)
+                                    }
+                                    .modifier(TahoeRegularButtonModifier())
+                                    .controlSize(.regular)
+
+                                    Button(role: .destructive) {
+                                        showAnalyticsResetDialog = true
+                                    } label: {
+                                        Text(service.t("清空统计", "Clear Data")).padding(.horizontal, 4)
+                                    }
+                                    .modifier(TahoeRegularButtonModifier())
+                                    .controlSize(.regular)
+                                    .disabled(service.isBusy)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 translucentGlassList {
                     FullRowDisclosure(
                         title: service.t("高级参数", "Advanced Settings"),
@@ -3619,6 +4321,10 @@ struct DashboardView: View {
             return service.t("命令包含特殊参数或格式，安全交由官方 op 处理", "Command uses special flags/format; handled directly by official op")
         case "ambiguous_item":
             return service.t("存在同名条目，交由官方 op 精确解析", "Multiple matching items; delegated to official op")
+        case "inflight_expired", "daemon_stopped":
+            return service.t("等待验证超时或服务停止导致请求中断", "Waiting request timed out or daemon stopped")
+        case "unknown":
+            return service.t("常规回源验证", "Standard official op authentication")
         default:
             return code
         }

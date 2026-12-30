@@ -140,4 +140,16 @@ func TestStatsCLIRunningAndStopped(t *testing.T) {
 	if repCleared.Lifetime.Hits != 0 || repCleared.Lifetime.Misses != 0 || len(repCleared.Daily) != 0 {
 		t.Fatalf("expected everything cleared after full reset, got %+v", repCleared)
 	}
+
+	// 7. Unknown stats subcommand must return exit code 2 (not silently print default report).
+	code, _ = captureStdout(t, func() int { return runCLI([]string{"stats", "exprt"}) })
+	if code != 2 {
+		t.Fatalf("expected unknown stats subcommand to return 2, got %d", code)
+	}
+
+	// 8. Negative --analytics-retention-days must fail validation instead of being silently ignored.
+	code, _ = captureStdout(t, func() int { return runCLI([]string{"config", "set", "--analytics-retention-days=-5"}) })
+	if code == 0 {
+		t.Fatalf("expected negative --analytics-retention-days to fail validation, got code 0")
+	}
 }

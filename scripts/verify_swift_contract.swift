@@ -25,6 +25,17 @@ struct SwiftContractVerifier {
             let path = "\(dir)/\(file)"
             do {
                 let data = try Data(contentsOf: URL(fileURLWithPath: path))
+                if file.hasPrefix("analytics_") {
+                    let report = try decoder.decode(AnalyticsReport.self, from: data)
+                    guard report.summary.hits > 0,
+                          !report.daily.isEmpty,
+                          report.eventCount > 0 else {
+                        throw NSError(domain: "Contract", code: 20, userInfo: [NSLocalizedDescriptionKey: "expected populated analytics report"])
+                    }
+                    print("  [PASS] Swift decode \(file) (days=\(report.days), hits=\(report.summary.hits), daily=\(report.daily.count), callers=\(report.topCallers.count), events=\(report.eventCount))")
+                    passed += 1
+                    continue
+                }
                 let payload = try decoder.decode(StatusPayload.self, from: data)
                 // Sanity-check key expectations per fixture
                 if file.contains("01_stopped") {
@@ -128,6 +139,44 @@ struct SwiftContractVerifier {
             passed += 1
         } catch {
             print("  [FAIL] Swift decode synthetic: \(error)")
+            failed += 1
+        }
+
+        // Verify synthetic minimal AnalyticsReport & legacy CacheConfig analytics defaults
+        let syntheticAnalytics = """
+        {
+          "db_path": "/tmp/analytics.db",
+          "days": 7,
+          "summary": { "hits": 12, "misses": 3, "hit_rate": 80.0, "op_snapshot_hits": 10, "op_ondemand_hits": 1, "ssh_hits": 1, "estimated_saved_seconds": 24 },
+          "daily": [ { "day": "2026-12-30", "hits": 12, "misses": 3, "op_snapshot_hits": 10, "op_ondemand_hits": 1, "ssh_hits": 1 } ],
+          "top_callers": [ { "name": "claude", "hits": 10, "misses": 1, "total": 11 } ],
+          "miss_reasons": [ { "reason": "no_snapshot", "count": 3 } ],
+          "event_count": 15,
+          "retention_days": 90
+        }
+        """.data(using: .utf8)!
+        let legacyConfigJSON = """
+        { "enabled": true, "ttl_seconds": 14400 }
+        """.data(using: .utf8)!
+        do {
+            let rep = try decoder.decode(AnalyticsReport.self, from: syntheticAnalytics)
+            let legacyCfg = try decoder.decode(CacheConfig.self, from: legacyConfigJSON)
+            guard rep.days == 7,
+                  rep.summary.hits == 12,
+                  rep.summary.opSnapshotHits == 10,
+                  rep.summary.sshHits == 1,
+                  rep.daily.count == 1,
+                  rep.topCallers.first?.name == "claude",
+                  rep.missReasons.first?.reason == "no_snapshot",
+                  legacyCfg.analyticsEnabled == true,
+                  legacyCfg.analyticsRetentionDays == 90,
+                  legacyCfg.analyticsRecordTargetHint == true else {
+                throw NSError(domain: "Contract", code: 21, userInfo: [NSLocalizedDescriptionKey: "analytics synthetic/legacy mismatch"])
+            }
+            print("  [PASS] Swift decode synthetic AnalyticsReport + legacy CacheConfig analytics defaults")
+            passed += 1
+        } catch {
+            print("  [FAIL] Swift decode synthetic analytics: \(error)")
             failed += 1
         }
 

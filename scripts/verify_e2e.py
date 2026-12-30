@@ -298,6 +298,7 @@ class Runner:
         self.sock_dir = self.tmpdir / "s"
         self.sock_path = self.sock_dir / "d.sock"
         self.cfg_path = self.tmpdir / "cfg" / "config.json"
+        self.analytics_db = self.tmpdir / "analytics.db"
         self.fake_op = self.tmpdir / "fake-op"
         self.fake_log = self.tmpdir / "fake-op.log"
         self.fake_opts = self.tmpdir / "fake-op-opts.json"
@@ -335,6 +336,7 @@ class Runner:
         e = os.environ.copy()
         e["OP_CACHE_SOCK"] = str(self.sock_path)
         e["OP_CACHE_CONFIG"] = str(self.cfg_path)
+        e["OP_CACHE_ANALYTICS_DB"] = str(self.analytics_db)
         e["OP_REAL_BIN"] = str(self.fake_op)
         e["FAKE_OP_LOG"] = str(self.fake_log)
         e["PATH"] = f"{self.tmpdir / 'bin'}:{e.get('PATH', '/usr/bin:/bin')}"
@@ -940,18 +942,37 @@ class Runner:
                 return f"op_readiness=OK missing-op=fast stderr={dt_stderr:.2f}s detach={dt_det:.2f}s tty={dt_tty:.2f}s"
             self.check("1Password readiness preflight & interactive-prompt stall guard (stderr + /dev/tty)", t_readiness_and_prompt_guard)
 
-            # 15. Restart & Stop
-            def t_restart_stop():
-                pid1 = self.status_json(fast=True)[0]["pid"]
+            # 15. Persistent SQLite analytics report + cross-restart hydration
+            def t_analytics_and_restart_stop():
+                p_stats = self.cli(["stats", "--days=30", "--json"])
+                assert p_stats.returncode == 0, p_stats.stderr
+                rep = json.loads(p_stats.stdout)
+                assert rep["summary"]["hits"] > 0, f"expected persisted hits > 0: {rep}"
+                assert len(rep["daily"]) >= 1, f"expected daily rows: {rep}"
+                assert rep["event_count"] > 0, f"expected event_count > 0: {rep}"
+                self.export_payload("analytics_01_report", p_stats.stdout)
+
+                st_before = self.status_json(fast=True)[0]
+                pid1 = st_before["pid"]
+                hits_before = st_before["hits"]
                 p = self.cli(["restart"])
-                assert p.returncode == 0
-                pid2 = self.status_json(fast=True)[0]["pid"]
+                assert p.returncode == 0, p.stderr
+                st_after = self.status_json(fast=True)[0]
+                pid2 = st_after["pid"]
                 assert pid2 != pid1 and pid2 > 0
+                assert st_after["hits"] >= hits_before and st_after["hits"] > 0, (
+                    f"expected hydrated hits >= {hits_before} after restart, got {st_after['hits']}"
+                )
                 p2 = self.cli(["stop"])
                 assert p2.returncode == 0
                 assert not self.sock_path.exists()
-                return f"restarted {pid1}->{pid2} and stopped cleanly"
-            self.check("Daemon restart & stop cleanup", t_restart_stop)
+                # Verify stopped CLI can still read persisted analytics directly from SQLite.
+                p_stopped = self.cli(["stats", "--days=30", "--json"])
+                assert p_stopped.returncode == 0, p_stopped.stderr
+                rep_stopped = json.loads(p_stopped.stdout)
+                assert rep_stopped["lifetime"]["hits"] >= hits_before
+                return f"restarted {pid1}->{pid2}, hydrated hits={st_after['hits']}, stopped-read OK"
+            self.check("SQLite analytics persistence, restart hydration & stop cleanup", t_analytics_and_restart_stop)
 
         finally:
             self.cleanup()
