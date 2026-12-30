@@ -548,4 +548,69 @@ func TestNeedsBiometricEnvFallbackWithOptions(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("skip_settings_probe_never_touches_tcc_and_respects_flags", func(t *testing.T) {
+		// Even with an unreadable settings.json path, SkipSettingsProbe=true succeeds without reading it.
+		appDir := filepath.Join(dir, "1Password.app")
+		if err := os.MkdirAll(appDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		st := CheckWithOptions(Options{
+			HomeDir:           dir,
+			AppPaths:          []string{appDir},
+			SettingsPath:      lockedSettings,
+			OpConfigPath:      missingCfg,
+			SkipSettingsProbe: true,
+			FindOpFunc:        func() (string, error) { return "/opt/homebrew/bin/op", nil },
+			IsAppRunningFunc:  func() bool { return true },
+		})
+		if !st.Ready || st.Code != CodeReady || st.AuthMode != "desktop_app" || st.SettingsUnreadable {
+			t.Fatalf("expected clean ready without touching settings.json, got %+v", st)
+		}
+
+		// Stopped desktop app is still detected cleanly without probing settings.json.
+		stStopped := CheckWithOptions(Options{
+			HomeDir:           dir,
+			AppPaths:          []string{appDir},
+			SettingsPath:      lockedSettings,
+			OpConfigPath:      missingCfg,
+			SkipSettingsProbe: true,
+			FindOpFunc:        func() (string, error) { return "/opt/homebrew/bin/op", nil },
+			IsAppRunningFunc:  func() bool { return false },
+		})
+		if stStopped.Ready || stStopped.Code != CodeAppNotRunning {
+			t.Fatalf("expected app_not_running with SkipSettingsProbe=true, got %+v", stStopped)
+		}
+
+		// NeedsBiometricEnvFallbackWithOptions with SkipSettingsProbe=true injects for normal commands...
+		if !NeedsBiometricEnvFallbackWithOptions(Options{
+			HomeDir:           dir,
+			SettingsPath:      readableSettings,
+			OpConfigPath:      missingCfg,
+			SkipSettingsProbe: true,
+			IsAppRunningFunc:  func() bool { return true },
+		}, []string{"item", "get", "Prod DB"}) {
+			t.Fatalf("expected true when SkipSettingsProbe=true and desktop app is running")
+		}
+
+		// ...and skips explicit --session / --help / -h / --version / -v flags.
+		for _, skipped := range [][]string{
+			{"item", "get", "--help"},
+			{"read", "-h"},
+			{"--version"},
+			{"-v"},
+			{"item", "get", "Prod DB", "--session", "tok123"},
+			{"--session=tok123", "read", "op://Work/DB/password"},
+		} {
+			if NeedsBiometricEnvFallbackWithOptions(Options{
+				HomeDir:           dir,
+				SettingsPath:      lockedSettings,
+				OpConfigPath:      missingCfg,
+				SkipSettingsProbe: true,
+				IsAppRunningFunc:  func() bool { return true },
+			}, skipped) {
+				t.Fatalf("expected false for flag-skipped args %v", skipped)
+			}
+		}
+	})
 }

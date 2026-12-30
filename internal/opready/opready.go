@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -60,13 +61,14 @@ func (s Status) FullMessage() string {
 
 // Options allows deterministic testing with injected paths, environment, and process probes.
 type Options struct {
-	HomeDir          string
-	Env              []string
-	AppPaths         []string
-	SettingsPath     string
-	OpConfigPath     string
-	FindOpFunc       func() (string, error)
-	IsAppRunningFunc func() bool
+	HomeDir           string
+	Env               []string
+	AppPaths          []string
+	SettingsPath      string
+	OpConfigPath      string
+	SkipSettingsProbe bool
+	FindOpFunc        func() (string, error)
+	IsAppRunningFunc  func() bool
 }
 
 // DefaultSettingsPath returns 1Password 8's macOS Group Container settings.json path.
@@ -98,11 +100,15 @@ func DefaultAppPaths(home string) []string {
 }
 
 // Check runs a fast (<5ms), strictly read-only readiness probe of the local 1Password environment.
+// On macOS, it skips reading 1Password's protected Group Container settings.json to avoid
+// triggering macOS TCC "Data Access Blocked" system notifications; desktop IPC is enforced via
+// OP_BIOMETRIC_UNLOCK_ENABLED=true instead.
 func Check() Status {
 	home, _ := config.UserHomeDir()
 	return CheckWithOptions(Options{
-		HomeDir: home,
-		Env:     os.Environ(),
+		HomeDir:           home,
+		Env:               os.Environ(),
+		SkipSettingsProbe: runtime.GOOS == "darwin",
 	})
 }
 
@@ -157,17 +163,20 @@ func CheckWithOptions(opts Options) Status {
 		}
 	}
 
-	settingsState := readDesktopSettings(settingsPath)
-	if settingsState.exists {
-		st.AppInitialized = true
-		// If settings.json exists in the 1Password 8 Group Container, the app was installed
-		// even if located in a non-standard folder.
-		st.AppInstalled = true
-		if settingsState.parsed {
-			st.CLIIntegrationEnabled = settingsState.cliEnabled
-		} else {
-			// Unreadable or malformed settings.json: do not falsely block; let Layer 2 guard handle stalls.
-			st.CLIIntegrationEnabled = true
+	var settingsState desktopSettingsState
+	if !opts.SkipSettingsProbe {
+		settingsState = readDesktopSettings(settingsPath)
+		if settingsState.exists {
+			st.AppInitialized = true
+			// If settings.json exists in the 1Password 8 Group Container, the app was installed
+			// even if located in a non-standard folder.
+			st.AppInstalled = true
+			if settingsState.parsed {
+				st.CLIIntegrationEnabled = settingsState.cliEnabled
+			} else {
+				// Unreadable or malformed settings.json: do not falsely block; let Layer 2 guard handle stalls.
+				st.CLIIntegrationEnabled = true
+			}
 		}
 	}
 
@@ -178,10 +187,19 @@ func CheckWithOptions(opts Options) Status {
 		st.AppInstalled = true
 	}
 
-	// If macOS TCC / directory permissions prevented reading settings.json (EPERM/EACCES),
-	// conservatively allow when 1Password Desktop is installed or running so we never falsely
-	// block legitimate users; Layer 2 PTY prompt guard still catches real stalls.
-	if settingsState.unreadable && st.AppInstalled {
+	if opts.SkipSettingsProbe {
+		// On macOS production runs we intentionally never open 1Password's Group Container
+		// settings.json (which triggers TCC "Data Access Blocked" notifications). When
+		// 1Password Desktop is installed, rely on OP_BIOMETRIC_UNLOCK_ENABLED=true + IPC
+		// error mapping & Layer 2 PTY guard to surface any unconfigured/disabled state.
+		if st.AppInstalled {
+			st.AppInitialized = true
+			st.CLIIntegrationEnabled = true
+		}
+	} else if settingsState.unreadable && st.AppInstalled {
+		// If macOS TCC / directory permissions prevented reading settings.json (EPERM/EACCES),
+		// conservatively allow when 1Password Desktop is installed or running so we never falsely
+		// block legitimate users; Layer 2 PTY prompt guard still catches real stalls.
 		st.SettingsUnreadable = true
 		if !settingsState.exists {
 			st.AppInitialized = true
@@ -317,9 +335,8 @@ func EnsureBiometricUnlockEnv(env []string) []string {
 }
 
 // NeedsBiometricEnvFallback reports whether a direct/passthrough `op` invocation should
-// inject OP_BIOMETRIC_UNLOCK_ENABLED=true to bypass a macOS TCC EPERM block on 1Password's
-// settings.json. On normal systems where settings.json is readable or absent, this returns
-// false in microseconds without spawning any subprocesses.
+// inject OP_BIOMETRIC_UNLOCK_ENABLED=true so official `op` connects to 1Password Desktop
+// over IPC without reading TCC-protected settings.json.
 func NeedsBiometricEnvFallback(env []string, args []string) bool {
 	home := ""
 	for _, kv := range env {
@@ -331,13 +348,17 @@ func NeedsBiometricEnvFallback(env []string, args []string) bool {
 		home, _ = config.UserHomeDir()
 	}
 	return NeedsBiometricEnvFallbackWithOptions(Options{
-		HomeDir: home,
-		Env:     env,
+		HomeDir:           home,
+		Env:               env,
+		SkipSettingsProbe: runtime.GOOS == "darwin",
 	}, args)
 }
 
 // NeedsBiometricEnvFallbackWithOptions is the testable core of NeedsBiometricEnvFallback.
 func NeedsBiometricEnvFallbackWithOptions(opts Options, args []string) bool {
+	if argsHasSkipBiometricFlag(args) {
+		return false
+	}
 	switch firstOpSubcommand(args) {
 	case "", "signin", "signout", "account", "help", "completion":
 		return false
@@ -363,12 +384,14 @@ func NeedsBiometricEnvFallbackWithOptions(opts Options, args []string) bool {
 	if home == "" {
 		home, _ = config.UserHomeDir()
 	}
-	settingsPath := strings.TrimSpace(opts.SettingsPath)
-	if settingsPath == "" {
-		settingsPath = DefaultSettingsPath(home)
-	}
-	if !readDesktopSettings(settingsPath).unreadable {
-		return false
+	if !opts.SkipSettingsProbe {
+		settingsPath := strings.TrimSpace(opts.SettingsPath)
+		if settingsPath == "" {
+			settingsPath = DefaultSettingsPath(home)
+		}
+		if !readDesktopSettings(settingsPath).unreadable {
+			return false
+		}
 	}
 
 	opConfigPath := strings.TrimSpace(opts.OpConfigPath)
@@ -384,6 +407,22 @@ func NeedsBiometricEnvFallbackWithOptions(opts Options, args []string) bool {
 		isRunning = is1PasswordDesktopRunning
 	}
 	return isRunning()
+}
+
+func argsHasSkipBiometricFlag(args []string) bool {
+	for _, raw := range args {
+		a := strings.TrimSpace(raw)
+		if a == "--" {
+			return false
+		}
+		switch {
+		case a == "-h" || a == "--help" || a == "-v" || a == "--version":
+			return true
+		case a == "--session" || strings.HasPrefix(a, "--session="):
+			return true
+		}
+	}
+	return false
 }
 
 func firstOpSubcommand(args []string) string {

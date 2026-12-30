@@ -5,8 +5,6 @@ import SwiftUI
 enum DashboardTab: String, CaseIterable, Identifiable {
     case overview = "概览"
     case activity = "调用记录"
-    case analytics = "统计分析"
-    case preauth = "提前授权"
     case cache = "已缓存"
     case settings = "设置"
 
@@ -16,8 +14,6 @@ enum DashboardTab: String, CaseIterable, Identifiable {
         switch self {
         case .overview: return L10n.t("概览", "Overview", en: isEnglish)
         case .activity: return L10n.t("调用记录", "Activity", en: isEnglish)
-        case .analytics: return L10n.t("统计分析", "Analytics", en: isEnglish)
-        case .preauth: return L10n.t("提前授权", "Pre-Auth", en: isEnglish)
         case .cache: return L10n.t("已缓存", "Cached", en: isEnglish)
         case .settings: return L10n.t("设置", "Settings", en: isEnglish)
         }
@@ -27,12 +23,15 @@ enum DashboardTab: String, CaseIterable, Identifiable {
         switch self {
         case .overview: return "chart.bar"
         case .activity: return "clock"
-        case .analytics: return "chart.xyaxis.line"
-        case .preauth: return "touchid"
         case .cache: return "memorychip"
         case .settings: return "gearshape"
         }
     }
+}
+
+private enum ActivitySubView: String, CaseIterable, Hashable {
+    case logs
+    case analytics
 }
 
 enum UnifiedLockSelection: Hashable {
@@ -68,6 +67,7 @@ struct DashboardView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var service: CacheService
     @State private var selectedTab: DashboardTab
+    @State private var activitySubView: ActivitySubView = .logs
     @State private var activityFilter: String = "all"
     @State private var activitySearch: String = ""
     @State private var activityHourFilter: String? = nil
@@ -137,11 +137,11 @@ struct DashboardView: View {
                         case .overview:
                             overviewPage
                         case .activity:
-                            activityPage
-                        case .analytics:
-                            analyticsPage
-                        case .preauth:
-                            preauthPage
+                            if activitySubView == .analytics {
+                                analyticsPage
+                            } else {
+                                activityPage
+                            }
                         case .cache:
                             cachePage
                         case .settings:
@@ -164,14 +164,12 @@ struct DashboardView: View {
         }
         .frame(minWidth: 840, minHeight: 580)
         .background {
-            // Native macOS Cmd+1..6 sidebar tab shortcuts
+            // Native macOS Cmd+1..4 sidebar tab shortcuts
             Group {
                 Button("") { selectedTab = .overview }.keyboardShortcut("1", modifiers: .command)
                 Button("") { selectedTab = .activity }.keyboardShortcut("2", modifiers: .command)
-                Button("") { selectedTab = .analytics }.keyboardShortcut("3", modifiers: .command)
-                Button("") { selectedTab = .preauth }.keyboardShortcut("4", modifiers: .command)
-                Button("") { selectedTab = .cache }.keyboardShortcut("5", modifiers: .command)
-                Button("") { selectedTab = .settings }.keyboardShortcut("6", modifiers: .command)
+                Button("") { selectedTab = .cache }.keyboardShortcut("3", modifiers: .command)
+                Button("") { selectedTab = .settings }.keyboardShortcut("4", modifiers: .command)
             }
             .opacity(0)
             .allowsHitTesting(false)
@@ -188,7 +186,7 @@ struct DashboardView: View {
         .onAppear {
             service.applyAppearance()
             onTitleChange?(selectedTab.title(en: service.isEnglish))
-            if selectedTab == .analytics {
+            if selectedTab == .activity && activitySubView == .analytics {
                 Task { await service.refreshAnalytics(days: analyticsWindow.rawValue, force: true) }
             } else if selectedTab == .overview && chartRange != .hours12 {
                 Task { await service.refreshAnalytics(days: chartRange.rawValue) }
@@ -211,19 +209,25 @@ struct DashboardView: View {
             selectedAnalyticsDay = nil
             Task { await service.refreshAnalytics(days: newWin.rawValue, force: true) }
         }
+        .onChange(of: activitySubView) { newSub in
+            if newSub == .analytics {
+                Task { await service.refreshAnalytics(days: analyticsWindow.rawValue, force: true) }
+            } else {
+                hoveredAnalyticsDay = nil
+                selectedAnalyticsDay = nil
+            }
+        }
         .onChange(of: selectedTab) { newTab in
             if newTab != .activity {
                 activityHourFilter = nil
+                hoveredAnalyticsDay = nil
+                selectedAnalyticsDay = nil
             }
             if newTab != .overview {
                 hoveredChartHour = nil
                 selectedChartHour = nil
                 hoveredChartDay = nil
                 selectedChartDay = nil
-            }
-            if newTab != .analytics {
-                hoveredAnalyticsDay = nil
-                selectedAnalyticsDay = nil
             }
             if newTab != .cache && cacheSearchFromJump {
                 cacheSearch = ""
@@ -233,7 +237,7 @@ struct DashboardView: View {
             Task {
                 await service.refresh()
                 switch newTab {
-                case .analytics:
+                case .activity where activitySubView == .analytics:
                     await service.refreshAnalytics(days: analyticsWindow.rawValue, force: true)
                 case .overview where chartRange != .hours12:
                     await service.refreshAnalytics(days: chartRange.rawValue)
@@ -245,7 +249,7 @@ struct DashboardView: View {
             }
         }
         .onChange(of: service.status?.hits) { _ in
-            if selectedTab == .analytics {
+            if selectedTab == .activity && activitySubView == .analytics {
                 Task { await service.refreshAnalytics(days: analyticsWindow.rawValue) }
             } else if selectedTab == .overview && chartRange != .hours12 {
                 Task { await service.refreshAnalytics(days: chartRange.rawValue) }
@@ -254,7 +258,7 @@ struct DashboardView: View {
             }
         }
         .onChange(of: service.status?.misses) { _ in
-            if selectedTab == .analytics {
+            if selectedTab == .activity && activitySubView == .analytics {
                 Task { await service.refreshAnalytics(days: analyticsWindow.rawValue) }
             } else if selectedTab == .overview && chartRange != .hours12 {
                 Task { await service.refreshAnalytics(days: chartRange.rawValue) }
@@ -376,8 +380,6 @@ struct DashboardView: View {
                         .font(.system(size: 11, weight: .medium))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
-                } else if tab == .preauth, service.status?.snapshot?.active == true {
-                    LiveStatusDot(color: .green, size: 6.5)
                 }
             }
             .padding(.horizontal, 11)
@@ -451,15 +453,15 @@ struct DashboardView: View {
                         }
                         .padding(3)
                         .glassEffect(.regular, in: .circle)
-                    } else if selectedTab == .analytics {
+                    } else if selectedTab == .activity {
                         TahoeSegmentedControl(
-                            selection: $analyticsWindow,
+                            selection: $activitySubView,
                             options: [
-                                (AnalyticsWindowRange.days7, service.t("近 7 天", "7 Days")),
-                                (AnalyticsWindowRange.days30, service.t("近 30 天", "30 Days")),
+                                (ActivitySubView.logs, service.t("明细", "Logs")),
+                                (ActivitySubView.analytics, service.t("统计", "Analytics")),
                             ]
                         )
-                        .frame(width: 156)
+                        .frame(width: 148)
                     } else if selectedTab == .cache {
                         Button {
                             Task { await service.clearCache() }
@@ -493,15 +495,15 @@ struct DashboardView: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
                 .disabled(service.isPreauthRunning || service.isBusy || !service.config.enabled)
-            } else if selectedTab == .analytics {
+            } else if selectedTab == .activity {
                 TahoeSegmentedControl(
-                    selection: $analyticsWindow,
+                    selection: $activitySubView,
                     options: [
-                        (AnalyticsWindowRange.days7, service.t("近 7 天", "7 Days")),
-                        (AnalyticsWindowRange.days30, service.t("近 30 天", "30 Days")),
+                        (ActivitySubView.logs, service.t("明细", "Logs")),
+                        (ActivitySubView.analytics, service.t("统计", "Analytics")),
                     ]
                 )
-                .frame(width: 156)
+                .frame(width: 148)
             }
             if selectedTab == .overview || selectedTab == .cache {
                 Button {
@@ -531,24 +533,19 @@ struct DashboardView: View {
                 ? service.t("待机中 · 调用 op 时自动启动", "Standby · starts automatically on op commands")
                 : service.t("缓存已暂停", "Cache paused")
         case .activity:
+            if activitySubView == .analytics {
+                if let rep = service.analytics, rep.lifetime.hits > 0 {
+                    return service.t(
+                        "历史累计免弹窗 \(rep.lifetime.hits) 次 · 活跃 \(rep.lifetime.activeDays) 天 · 仅本地汇总",
+                        "\(rep.lifetime.hits) lifetime cached · \(rep.lifetime.activeDays) active day(s) · local only"
+                    )
+                }
+                return service.t("多日调用趋势、高频调用方与弹指纹原因分析", "Multi-day trends, top callers, and Touch ID prompt breakdown")
+            }
             let count = service.status?.recentEvents.count ?? 0
             return count > 0
                 ? service.t("最近 \(count) 条 · 只记谁查了哪条，绝不记密码内容", "Latest \(count) events · tracks callers & targets only, never secret values")
                 : service.t("只记谁查了哪条，绝不记密码内容", "Tracks callers & targets only, never secret values")
-        case .analytics:
-            if let rep = service.analytics, rep.lifetime.hits > 0 {
-                return service.t(
-                    "历史累计免弹窗 \(rep.lifetime.hits) 次 · 活跃 \(rep.lifetime.activeDays) 天 · 仅本地汇总",
-                    "\(rep.lifetime.hits) lifetime cached · \(rep.lifetime.activeDays) active day(s) · local only"
-                )
-            }
-            return service.t("多日调用趋势、高频调用方与弹指纹原因分析", "Multi-day trends, top callers, and Touch ID prompt breakdown")
-        case .preauth:
-            if let snap = service.status?.snapshot, snap.active {
-                let rem = formatShortDuration(snap.remainingSeconds)
-                return service.t("生效中 · 已缓存 \(snap.itemCount) 条 · 剩余 \(rem)", "Active · \(snap.itemCount) items cached · \(rem) left")
-            }
-            return service.t("先按 1 次指纹，后续脚本或 AI 读取密码免弹窗", "Authorize once with Touch ID so scripts & AI tools read secrets without prompts")
         case .cache:
             let count = service.totalCachedCount
             if count > 0 {
@@ -640,6 +637,7 @@ struct DashboardView: View {
                         sectionHeader(service.t("最近调用", "Recent Activity"))
                         Spacer()
                         Button {
+                            activitySubView = .logs
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
                                 selectedTab = .activity
                             }
@@ -710,6 +708,7 @@ struct DashboardView: View {
                             .foregroundStyle(.secondary)
                         if selectedChartHour == b.hour {
                             Button {
+                                activitySubView = .logs
                                 activityHourFilter = b.hour
                                 activityFilter = "all"
                                 activitySearch = ""
@@ -1121,14 +1120,14 @@ struct DashboardView: View {
         }
     }
 
-    // MARK: - Dedicated Page: Usage Analytics
+    // MARK: - Activity Analytics Sub-View
 
     private var analyticsPage: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 let days = analyticsWindow.rawValue
                 let rep = service.analytics
-                let summary = (rep?.days == days ? rep?.summary : nil) ?? rep?.summary ?? .empty
+                let summary = rep?.summary ?? .empty
                 let lifetime = rep?.lifetime ?? .empty
                 let totalOps = summary.hits + summary.misses
                 let rateValue = totalOps > 0 ? String(format: "%.0f", summary.hitRate) : "--"
@@ -1195,6 +1194,7 @@ struct DashboardView: View {
                                             .foregroundStyle(.tertiary)
                                     }
                                     .buttonStyle(.plain)
+                                    .help(service.t("取消选中日期", "Clear selected day"))
                                 }
                             }
                             .padding(.horizontal, 9)
@@ -1205,11 +1205,21 @@ struct DashboardView: View {
                             )
                         }
                         Spacer(minLength: 6)
-                        if activeDayBucket == nil {
-                            HStack(spacing: 12) {
-                                chartLegendItem(color: Color.accentColor, label: service.t("免弹窗命中", "Cache Hit"))
-                                chartLegendItem(color: Color.primary.opacity(0.22), label: service.t("弹了指纹", "Touch ID"))
+                        HStack(spacing: 10) {
+                            if activeDayBucket == nil {
+                                HStack(spacing: 12) {
+                                    chartLegendItem(color: Color.accentColor, label: service.t("免弹窗命中", "Cache Hit"))
+                                    chartLegendItem(color: Color.primary.opacity(0.22), label: service.t("弹了指纹", "Touch ID"))
+                                }
                             }
+                            TahoeSegmentedControl(
+                                selection: $analyticsWindow,
+                                options: [
+                                    (AnalyticsWindowRange.days7, service.t("7天", "7d")),
+                                    (AnalyticsWindowRange.days30, service.t("30天", "30d")),
+                                ]
+                            )
+                            .frame(width: 104)
                         }
                     }
                     .frame(minHeight: 24)
@@ -1294,6 +1304,7 @@ struct DashboardView: View {
                                         activitySearch = item.name
                                         withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
                                             selectedTab = .activity
+                                            activitySubView = .logs
                                         }
                                     } label: {
                                         HStack(spacing: 8) {
@@ -1943,168 +1954,6 @@ struct DashboardView: View {
         .frame(width: 500)
     }
 
-    // MARK: - Page 3: Pre-Authorization
-
-    private var preauthPage: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                heroGlassCard {
-                    VStack(alignment: .leading, spacing: 14) {
-                        HStack(alignment: .center, spacing: 16) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 8) {
-                                    if service.status?.snapshot?.active == true {
-                                        LiveStatusDot(color: .green, size: 8)
-                                        Text(service.t("提前授权生效中", "Pre-Authorization Active"))
-                                            .font(.system(size: 15.5, weight: .semibold))
-                                    } else {
-                                        Text(service.t("先按 1 次指纹，后续免弹窗", "Authorize Once, Skip Repeated Prompts"))
-                                            .font(.system(size: 15.5, weight: .semibold))
-                                    }
-                                }
-                                Text(service.t(
-                                    "一次性将选定范围的密码加密缓存在内存中，有效期内脚本或 AI 读取时不再反复弹出指纹。",
-                                    "Batch-load selected secrets into encrypted RAM once so scripts and AI agents can read them without repeated Touch ID prompts."
-                                ))
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-
-                            HStack(spacing: 8) {
-                                if service.status?.snapshot?.active == true {
-                                    Button(service.t("立即清空", "Clear Now")) {
-                                        Task { await service.clearCache() }
-                                    }
-                                    .modifier(TahoeRegularButtonModifier())
-                                    .controlSize(.large)
-                                    .disabled(service.isBusy)
-                                }
-
-                                Button {
-                                    Task {
-                                        await service.runPreauthWithSavedDefaults(
-                                            vault: preauthVaultFilter,
-                                            tags: preauthTagsFilter
-                                        )
-                                    }
-                                } label: {
-                                    if service.isPreauthRunning {
-                                        HStack(spacing: 6) {
-                                            ProgressView().controlSize(.small)
-                                            Text(service.t("授权中…", "Authorizing…"))
-                                        }
-                                    } else {
-                                        Text(service.t("一键提前授权", "Pre-Authorize"))
-                                    }
-                                }
-                                .modifier(TahoeProminentButtonModifier())
-                                .controlSize(.large)
-                                .disabled(service.isPreauthRunning || service.isBusy || !service.config.enabled)
-                                .help(service.t(
-                                    "按 1 次指纹将选定范围载入加密内存；若已生效，内部自动仅同步新增/改动条目并重置有效期",
-                                    "Load selected scope into encrypted RAM with one Touch ID; if already active, incrementally syncs only added/updated items and renews TTL"
-                                ))
-                            }
-                            .fixedSize(horizontal: true, vertical: false)
-                        }
-
-                        if let snap = service.status?.snapshot, snap.active {
-                            Divider().opacity(0.3)
-
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack {
-                                    let localizedScope = service.localizeDaemonText(snap.scopeLabel)
-                                    Text(service.t("\(snap.itemCount) 条 · \(localizedScope)", "\(snap.itemCount) items · \(localizedScope)"))
-                                        .font(.system(size: 12, weight: .medium))
-                                        .monospacedDigit()
-                                    if service.snapshotSurvivesLock(snap) {
-                                        quietTag(service.t("锁屏后继续生效", "Kept on lock"))
-                                    }
-                                    Spacer()
-                                    let rem = formatShortDuration(snap.remainingSeconds)
-                                    Text(service.t("剩余 \(rem)", "\(rem) left"))
-                                        .font(.system(size: 12))
-                                        .monospacedDigit()
-                                        .foregroundStyle(.secondary)
-                                    Button(service.t("查看已缓存条目", "Inspect Cached Items")) {
-                                        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                                            selectedTab = .cache
-                                        }
-                                    }
-                                    .buttonStyle(.link)
-                                    .font(.system(size: 12))
-                                }
-                                let total = max(Double(snap.ttlSeconds), 1.0)
-                                let ratio = min(max(Double(snap.remainingSeconds) / total, 0.0), 1.0)
-                                luminousProgressBar(ratio: ratio, tint: snap.remainingSeconds <= 900 ? .orange : .accentColor)
-                            }
-                        }
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 7) {
-                    sectionHeader(service.t("授权选项", "Authorization Options"))
-
-                    translucentGlassList {
-                        VStack(spacing: 0) {
-                            settingsRow(
-                                title: service.t("授权范围", "Scope"),
-                                subtitle: preauthScopeDescription(service.config.preauthScope),
-                                hint: service.t(
-                                    "决定点「一键提前授权」时批量载入哪些类型的条目：\n• 常用工作：登录、API 密钥、数据库、服务器、SSH Key、密码等\n• 仅开发运维：只载入 API、数据库、服务器、SSH Key\n• 全部非金融：除银行卡、信用卡、证件外的全部条目\n\n银行卡、证件和动态验证码（OTP）永远不会进入缓存。",
-                                    "Chooses which item categories are loaded during Pre-Authorize:\n• Work & Dev: Logins, API credentials, databases, servers, SSH keys, passwords, notes, etc.\n• Dev & Ops: API credentials, databases, servers, SSH keys, passwords & logins.\n• All Safe: All non-financial items.\n\nCredit cards, bank accounts, IDs, and live OTP codes are NEVER cached."
-                                )
-                            ) {
-                                TahoeSegmentedControl(
-                                    selection: Binding(
-                                        get: { service.config.preauthScope },
-                                        set: { newScope in
-                                            Task { await service.updateConfig(preauthScope: newScope) }
-                                        }
-                                    ),
-                                    options: [
-                                        ("work", service.t("常用工作", "Work & Dev")),
-                                        ("dev", service.t("仅开发运维", "Dev & Ops")),
-                                        ("all", service.t("全部非金融", "All Safe")),
-                                    ]
-                                )
-                                .frame(width: 288)
-                            }
-
-                            insetDivider
-
-                            FullRowDisclosure(
-                                title: scopeFilterDisclosureTitle,
-                                titleFont: .system(size: 12.5, weight: .regular),
-                                titleColor: hasActiveScopeFilter ? .primary : .secondary,
-                                isExpanded: $showScopeFilters
-                            ) {
-                                preauthScopeFilterBody
-                                    .padding(.horizontal, 16)
-                                    .padding(.bottom, 14)
-                                    .padding(.top, 2)
-                            }
-                        }
-                    }
-
-                    Text(service.t(
-                        "所有密码均在内存中加密保存，绝不写入硬盘；银行卡、证件和动态验证码不会缓存，始终需要你亲自按指纹。",
-                        "All secrets stay AES-256-GCM encrypted in RAM only and never touch disk. Cards, IDs, and live OTP codes are never cached."
-                    ))
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.tertiary)
-                        .padding(.horizontal, 4)
-                        .padding(.top, 2)
-                }
-            }
-            .padding(.leading, 4)
-            .padding(.trailing, 18)
-            .padding(.bottom, 18)
-        }
-    }
-
     // MARK: - Pre-Auth Vault & Tag Linked Picker Helpers
 
     private var selectedTagList: [String] {
@@ -2331,6 +2180,43 @@ struct DashboardView: View {
                 .textFieldStyle(.roundedBorder)
                 .controlSize(.regular)
                 .font(.system(size: 12.5))
+            }
+
+            HStack {
+                Text(service.t(
+                    "银行卡、证件和动态验证码永远不会进入缓存。",
+                    "Cards, IDs, and live OTP codes are never cached."
+                ))
+                .font(.system(size: 11))
+                .foregroundStyle(.tertiary)
+                Spacer(minLength: 8)
+                Button {
+                    Task {
+                        await service.runPreauthWithSavedDefaults(
+                            vault: preauthVaultFilter,
+                            tags: preauthTagsFilter
+                        )
+                    }
+                } label: {
+                    if service.isPreauthRunning {
+                        HStack(spacing: 5) {
+                            ProgressView().controlSize(.small)
+                            Text(service.t("授权中…", "Authorizing…"))
+                        }
+                        .font(.system(size: 12, weight: .medium))
+                    } else {
+                        Label(
+                            hasActiveScopeFilter
+                                ? service.t("按当前筛选立即授权", "Pre-Authorize Filtered")
+                                : service.t("按当前范围立即授权", "Pre-Authorize Now"),
+                            systemImage: "touchid"
+                        )
+                        .font(.system(size: 12, weight: .medium))
+                    }
+                }
+                .modifier(TahoeProminentButtonModifier())
+                .controlSize(.small)
+                .disabled(service.isPreauthRunning || service.isBusy || !service.config.enabled)
             }
         }
     }
@@ -2982,6 +2868,46 @@ struct DashboardView: View {
 
                     translucentGlassList {
                         VStack(spacing: 0) {
+                            settingsRow(
+                                title: service.t("提前授权范围", "Pre-Auth Scope"),
+                                subtitle: preauthScopeDescription(service.config.preauthScope),
+                                hint: service.t(
+                                    "决定点「一键提前授权」时批量载入哪些类型的条目：\n• 常用工作：登录、API 密钥、数据库、服务器、SSH Key、密码等\n• 仅开发运维：只载入 API、数据库、服务器、SSH Key\n• 全部非金融：除银行卡、信用卡、证件外的全部条目\n\n银行卡、证件和动态验证码（OTP）永远不会进入缓存。",
+                                    "Chooses which item categories are loaded during Pre-Authorize:\n• Work & Dev: Logins, API credentials, databases, servers, SSH keys, passwords, notes, etc.\n• Dev & Ops: API credentials, databases, servers, SSH keys, passwords & logins.\n• All Safe: All non-financial items.\n\nCredit cards, bank accounts, IDs, and live OTP codes are NEVER cached."
+                                )
+                            ) {
+                                TahoeSegmentedControl(
+                                    selection: Binding(
+                                        get: { service.config.preauthScope },
+                                        set: { newScope in
+                                            Task { await service.updateConfig(preauthScope: newScope) }
+                                        }
+                                    ),
+                                    options: [
+                                        ("work", service.t("常用工作", "Work & Dev")),
+                                        ("dev", service.t("仅开发运维", "Dev & Ops")),
+                                        ("all", service.t("全部非金融", "All Safe")),
+                                    ]
+                                )
+                                .frame(width: 288)
+                            }
+
+                            insetDivider
+
+                            FullRowDisclosure(
+                                title: scopeFilterDisclosureTitle,
+                                titleFont: .system(size: 12.5, weight: .regular),
+                                titleColor: hasActiveScopeFilter ? .primary : .secondary,
+                                isExpanded: $showScopeFilters
+                            ) {
+                                preauthScopeFilterBody
+                                    .padding(.horizontal, 16)
+                                    .padding(.bottom, 14)
+                                    .padding(.top, 2)
+                            }
+
+                            insetDivider
+
                             settingsRow(
                                 title: service.t("缓存有效时长", "Cache Duration"),
                                 subtitle: settingsUnifiedDurationSubtitle,
