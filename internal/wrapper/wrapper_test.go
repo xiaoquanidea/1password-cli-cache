@@ -19,6 +19,7 @@ import (
 	"github.com/xiaoquanidea/1password-cli-cache/internal/cache"
 	"github.com/xiaoquanidea/1password-cli-cache/internal/classify"
 	"github.com/xiaoquanidea/1password-cli-cache/internal/config"
+	"github.com/xiaoquanidea/1password-cli-cache/internal/opready"
 	"github.com/xiaoquanidea/1password-cli-cache/internal/vaultindex"
 )
 
@@ -1221,5 +1222,58 @@ esac
 	}
 	if c, o := runOp([]string{"item", "get", "Shared Console", "--format=json"}); c != 0 || !strings.Contains(o, "new-tag") {
 		t.Fatalf("cold get after vault-ID plain edit must not return stale old-tag: code=%d out=%q", c, o)
+	}
+}
+
+func TestBuildChildOpEnv_BiometricFallbackOnTCCBlock(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses 0000 directory permissions")
+	}
+
+	dir := t.TempDir()
+	lockedDir := filepath.Join(dir, "locked")
+	if err := os.MkdirAll(lockedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lockedSettings := filepath.Join(lockedDir, "settings.json")
+	if err := os.WriteFile(lockedSettings, []byte(`{"developers.cliSharedLockState.enabled": true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(lockedDir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(lockedDir, 0o700) }()
+
+	hasKV := func(env []string, want string) bool {
+		for _, kv := range env {
+			if kv == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	// TCC-blocked settings.json + running 1Password Desktop -> injects OP_BIOMETRIC_UNLOCK_ENABLED=true.
+	got := buildChildOpEnvWithOptions(opready.Options{
+		HomeDir:          dir,
+		Env:              []string{"HOME=" + dir, "PATH=/usr/bin"},
+		SettingsPath:     lockedSettings,
+		OpConfigPath:     filepath.Join(dir, "missing-op-config"),
+		IsAppRunningFunc: func() bool { return true },
+	}, []string{"read", "op://Work/API/token"})
+	if !hasKV(got, "OP_CACHE_ACTIVE=1") || !hasKV(got, "OP_BIOMETRIC_UNLOCK_ENABLED=true") {
+		t.Fatalf("expected OP_CACHE_ACTIVE=1 and OP_BIOMETRIC_UNLOCK_ENABLED=true, got %v", got)
+	}
+
+	// Excluded command `signin` must NOT receive OP_BIOMETRIC_UNLOCK_ENABLED=true.
+	gotSignin := buildChildOpEnvWithOptions(opready.Options{
+		HomeDir:          dir,
+		Env:              []string{"HOME=" + dir, "PATH=/usr/bin"},
+		SettingsPath:     lockedSettings,
+		OpConfigPath:     filepath.Join(dir, "missing-op-config"),
+		IsAppRunningFunc: func() bool { return true },
+	}, []string{"signin"})
+	if !hasKV(gotSignin, "OP_CACHE_ACTIVE=1") || hasKV(gotSignin, "OP_BIOMETRIC_UNLOCK_ENABLED=true") {
+		t.Fatalf("signin must not receive OP_BIOMETRIC_UNLOCK_ENABLED=true, got %v", gotSignin)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xiaoquanidea/1password-cli-cache/internal/opready"
 	"github.com/xiaoquanidea/1password-cli-cache/internal/vaultindex"
 )
 
@@ -200,6 +201,10 @@ func TestFriendlyOpError(t *testing.T) {
 			want: "未连接到 1Password 桌面端，请确认 1Password 已打开并开启 CLI 集成",
 		},
 		{
+			in:   "[ERROR] 2026/12/10 20:26:04 Make sure CLI integration is enabled in 1Password",
+			want: "未连接到 1Password 桌面端，请确认 1Password 已打开并开启 CLI 集成",
+		},
+		{
 			in:   "[ERROR] 2026/12/10 20:26:04 account is not signed in",
 			want: "请先在 1Password 桌面端解锁登录",
 		},
@@ -216,5 +221,59 @@ func TestFriendlyOpError(t *testing.T) {
 		if got := friendlyOpError(tc.in); got != tc.want {
 			t.Errorf("friendlyOpError(%q) = %q, want %q", tc.in, got, tc.want)
 		}
+	}
+}
+
+func TestBuildPreauthAndCatalogOpEnv(t *testing.T) {
+	hasKV := func(env []string, want string) bool {
+		for _, kv := range env {
+			if kv == want {
+				return true
+			}
+		}
+		return false
+	}
+	hasPrefix := func(env []string, prefix string) bool {
+		for _, kv := range env {
+			if strings.HasPrefix(kv, prefix) {
+				return true
+			}
+		}
+		return false
+	}
+
+	desktopReady := opready.Status{Ready: true, Code: opready.CodeReady, AuthMode: "desktop_app"}
+	base := []string{"HOME=/tmp/u", "OP_VAULT=NarrowVault"}
+
+	// Desktop app mode without --vault strips OP_VAULT and injects OP_BIOMETRIC_UNLOCK_ENABLED=true.
+	got := buildPreauthOpEnv(base, "", desktopReady)
+	if hasPrefix(got, "OP_VAULT=") {
+		t.Fatalf("expected OP_VAULT stripped when vaultFilter empty, got %v", got)
+	}
+	if !hasKV(got, "OP_CACHE_ACTIVE=1") || !hasKV(got, "OP_BIOMETRIC_UNLOCK_ENABLED=true") {
+		t.Fatalf("expected OP_CACHE_ACTIVE=1 and OP_BIOMETRIC_UNLOCK_ENABLED=true, got %v", got)
+	}
+
+	// Explicit --vault preserves OP_VAULT and still injects OP_BIOMETRIC_UNLOCK_ENABLED=true.
+	gotVault := buildPreauthOpEnv(base, "Work", desktopReady)
+	if !hasKV(gotVault, "OP_VAULT=NarrowVault") || !hasKV(gotVault, "OP_BIOMETRIC_UNLOCK_ENABLED=true") {
+		t.Fatalf("expected OP_VAULT preserved and biometric env set, got %v", gotVault)
+	}
+
+	// Catalog always strips OP_VAULT and injects OP_BIOMETRIC_UNLOCK_ENABLED=true in desktop_app mode.
+	gotCat := buildCatalogOpEnv(base, desktopReady)
+	if hasPrefix(gotCat, "OP_VAULT=") || !hasKV(gotCat, "OP_BIOMETRIC_UNLOCK_ENABLED=true") {
+		t.Fatalf("unexpected catalog env: %v", gotCat)
+	}
+
+	// Explicit OP_BIOMETRIC_UNLOCK_ENABLED=false or non-desktop auth modes must NOT be overwritten.
+	gotExplicitFalse := buildPreauthOpEnv([]string{"OP_BIOMETRIC_UNLOCK_ENABLED=false"}, "", desktopReady)
+	if !hasKV(gotExplicitFalse, "OP_BIOMETRIC_UNLOCK_ENABLED=false") || hasKV(gotExplicitFalse, "OP_BIOMETRIC_UNLOCK_ENABLED=true") {
+		t.Fatalf("must preserve explicit OP_BIOMETRIC_UNLOCK_ENABLED=false, got %v", gotExplicitFalse)
+	}
+	saReady := opready.Status{Ready: true, Code: opready.CodeReady, AuthMode: "service_account"}
+	gotSA := buildPreauthOpEnv([]string{"OP_SERVICE_ACCOUNT_TOKEN=ops_dummy"}, "", saReady)
+	if hasPrefix(gotSA, "OP_BIOMETRIC_UNLOCK_ENABLED=") {
+		t.Fatalf("service_account mode must not inject OP_BIOMETRIC_UNLOCK_ENABLED, got %v", gotSA)
 	}
 }

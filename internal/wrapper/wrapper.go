@@ -16,6 +16,7 @@ import (
 	"github.com/xiaoquanidea/1password-cli-cache/internal/cache"
 	"github.com/xiaoquanidea/1password-cli-cache/internal/classify"
 	"github.com/xiaoquanidea/1password-cli-cache/internal/config"
+	"github.com/xiaoquanidea/1password-cli-cache/internal/opready"
 	"github.com/xiaoquanidea/1password-cli-cache/internal/realop"
 	"github.com/xiaoquanidea/1password-cli-cache/internal/vaultindex"
 )
@@ -578,22 +579,41 @@ func effectiveTTL(opts Options, cfg config.Config, decision classify.Decision) t
 	return 0
 }
 
-func runPassthrough(opts Options) int {
+func buildChildOpEnv(env []string, args []string) []string {
+	childEnv := append(append([]string(nil), env...), "OP_CACHE_ACTIVE=1")
+	if opready.NeedsBiometricEnvFallback(env, args) {
+		childEnv = opready.EnsureBiometricUnlockEnv(childEnv)
+	}
+	return childEnv
+}
+
+func buildChildOpEnvWithOptions(opts opready.Options, args []string) []string {
 	childEnv := append(append([]string(nil), opts.Env...), "OP_CACHE_ACTIVE=1")
+	if opready.NeedsBiometricEnvFallbackWithOptions(opts, args) {
+		childEnv = opready.EnsureBiometricUnlockEnv(childEnv)
+	}
+	return childEnv
+}
+
+func runPassthrough(opts Options) int {
+	childEnv := buildChildOpEnv(opts.Env, opts.Args)
 	if opts.UseExec {
 		argv := append([]string{opts.RealBin}, opts.Args...)
 		err := syscall.Exec(opts.RealBin, argv, childEnv)
 		fmt.Fprintf(opts.Stderr, "1password-cli-cache: failed to exec %s: %v\n", opts.RealBin, err)
 		return 127
 	}
-	optsCopy := opts
-	optsCopy.Env = childEnv
-	return runSubprocess(optsCopy, opts.Stdout)
+	return runSubprocessWithEnv(opts, childEnv, opts.Stdout)
 }
 
 func runSubprocess(opts Options, stdout io.Writer) int {
+	childEnv := buildChildOpEnv(opts.Env, opts.Args)
+	return runSubprocessWithEnv(opts, childEnv, stdout)
+}
+
+func runSubprocessWithEnv(opts Options, childEnv []string, stdout io.Writer) int {
 	cmd := exec.Command(opts.RealBin, opts.Args...)
-	cmd.Env = append(append([]string(nil), opts.Env...), "OP_CACHE_ACTIVE=1")
+	cmd.Env = childEnv
 	cmd.Stdin = opts.Stdin
 	cmd.Stdout = stdout
 	cmd.Stderr = opts.Stderr
