@@ -114,7 +114,19 @@ func TestStatsCLIRunningAndStopped(t *testing.T) {
 		t.Fatalf("expected persisted lifetime hits=1 misses=1 after daemon stop, got %+v", repStopped.Lifetime)
 	}
 
-	// 6. `stats reset --events-only` when stopped preserves daily_stats, full reset clears all.
+	// 6. `stats reset events-only` (missing --) MUST fail with exit code 2 and NOT wipe data!
+	code, _ = captureStdout(t, func() int { return runCLI([]string{"stats", "reset", "events-only"}) })
+	if code != 2 {
+		t.Fatalf("expected stats reset with unexpected positional arg to return 2, got %d", code)
+	}
+	code, out = captureStdout(t, func() int { return runCLI([]string{"stats", "--json"}) })
+	var repStillIntact analytics.Report
+	_ = json.Unmarshal([]byte(out), &repStillIntact)
+	if repStillIntact.Lifetime.Hits != 1 || repStillIntact.EventCount != 2 {
+		t.Fatalf("expected bad stats reset arg to preserve data, got hits=%d events=%d", repStillIntact.Lifetime.Hits, repStillIntact.EventCount)
+	}
+
+	// 7. `stats reset --events-only` when stopped preserves daily_stats, full reset clears all.
 	code, _ = captureStdout(t, func() int { return runCLI([]string{"stats", "reset", "--events-only"}) })
 	if code != 0 {
 		t.Fatalf("stats reset --events-only failed: code=%d", code)
@@ -139,5 +151,17 @@ func TestStatsCLIRunningAndStopped(t *testing.T) {
 	_ = json.Unmarshal([]byte(out), &repCleared)
 	if repCleared.Lifetime.Hits != 0 || repCleared.Lifetime.Misses != 0 || len(repCleared.Daily) != 0 {
 		t.Fatalf("expected everything cleared after full reset, got %+v", repCleared)
+	}
+
+	// 7. Unknown stats subcommand must return exit code 2 (not silently print default report).
+	code, _ = captureStdout(t, func() int { return runCLI([]string{"stats", "exprt"}) })
+	if code != 2 {
+		t.Fatalf("expected unknown stats subcommand to return 2, got %d", code)
+	}
+
+	// 8. Negative --analytics-retention-days must fail validation instead of being silently ignored.
+	code, _ = captureStdout(t, func() int { return runCLI([]string{"config", "set", "--analytics-retention-days=-5"}) })
+	if code == 0 {
+		t.Fatalf("expected negative --analytics-retention-days to fail validation, got code 0")
 	}
 }

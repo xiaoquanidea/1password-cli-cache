@@ -34,6 +34,11 @@ func runStats(client *cache.Client, sock string, args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "unknown stats subcommand: %s\n\n", fs.Arg(0))
+		printStatsUsage()
+		return 2
+	}
 	if *days < 0 {
 		fmt.Fprintln(os.Stderr, "--days must be >= 0")
 		return 2
@@ -100,6 +105,11 @@ func runStatsExport(client *cache.Client, sock string, args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "unexpected argument for stats export: %s\n\n", fs.Arg(0))
+		printStatsUsage()
+		return 2
+	}
 	if *days < 0 {
 		fmt.Fprintln(os.Stderr, "--days must be >= 0")
 		return 2
@@ -147,9 +157,18 @@ func runStatsReset(client *cache.Client, sock string, args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "unexpected argument for stats reset: %s (did you mean --events-only?)\n\n", fs.Arg(0))
+		printStatsUsage()
+		return 2
+	}
 
 	if client != nil {
-		if err := client.ResetAnalytics(*eventsOnly); err == nil {
+		if _, statusErr := client.Status(); statusErr == nil {
+			if err := client.ResetAnalytics(*eventsOnly); err != nil {
+				fmt.Fprintf(os.Stderr, "reset analytics failed: %v\n", err)
+				return 1
+			}
 			if *eventsOnly {
 				fmt.Println("Cleared detailed analytics events (daily summaries preserved).")
 			} else {

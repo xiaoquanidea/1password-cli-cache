@@ -662,12 +662,19 @@ func (s *Store) pruneLocked(now time.Time, retentionDays int) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	_ = cntStmt.bindInt64(1, cutoff)
+	if err := cntStmt.bindInt64(1, cutoff); err != nil {
+		cntStmt.finalize()
+		return 0, err
+	}
 	var toDelete int64
-	if ok, err := cntStmt.step(); err == nil && ok {
+	ok, stepErr := cntStmt.step()
+	if ok {
 		toDelete = cntStmt.columnInt64(0)
 	}
 	cntStmt.finalize()
+	if stepErr != nil {
+		return 0, stepErr
+	}
 	if toDelete == 0 {
 		return 0, nil
 	}
@@ -677,7 +684,9 @@ func (s *Store) pruneLocked(now time.Time, retentionDays int) (int64, error) {
 		return 0, err
 	}
 	defer delStmt.finalize()
-	_ = delStmt.bindInt64(1, cutoff)
+	if err := delStmt.bindInt64(1, cutoff); err != nil {
+		return 0, err
+	}
 	if _, err := delStmt.step(); err != nil {
 		return 0, err
 	}
@@ -710,23 +719,34 @@ func (s *Store) Hydrate(now time.Time, maxEvents int) (*HydratedState, error) {
 	if err != nil {
 		return nil, err
 	}
-	if ok, err := lifeStmt.step(); err == nil && ok {
+	ok, stepErr := lifeStmt.step()
+	if ok {
 		st.Hits = nonNegUint64(lifeStmt.columnInt64(0))
 		st.Misses = nonNegUint64(lifeStmt.columnInt64(1))
 	}
 	lifeStmt.finalize()
+	if stepErr != nil {
+		return nil, stepErr
+	}
 
 	// 2. Today's totals from daily_stats.
 	todayStmt, err := s.db.prepare(`SELECT hits, misses FROM daily_stats WHERE day = ?;`)
 	if err != nil {
 		return nil, err
 	}
-	_ = todayStmt.bindText(1, today)
-	if ok, err := todayStmt.step(); err == nil && ok {
+	if err := todayStmt.bindText(1, today); err != nil {
+		todayStmt.finalize()
+		return nil, err
+	}
+	ok, stepErr = todayStmt.step()
+	if ok {
 		st.TodayHits = nonNegUint64(todayStmt.columnInt64(0))
 		st.TodayMisses = nonNegUint64(todayStmt.columnInt64(1))
 	}
 	todayStmt.finalize()
+	if stepErr != nil {
+		return nil, stepErr
+	}
 
 	// 3. Recent 36 hours buckets from events.
 	cutoffHour := now.Add(-defaultHourlyWindowHr * time.Hour).Format("2006-01-02T15")
@@ -927,10 +947,14 @@ FROM daily_stats`
 	if err != nil {
 		return nil, err
 	}
-	if ok, err := cntStmt.step(); err == nil && ok {
+	ok, stepErr := cntStmt.step()
+	if ok {
 		rep.EventCount = cntStmt.columnInt64(0)
 	}
 	cntStmt.finalize()
+	if stepErr != nil {
+		return nil, stepErr
+	}
 
 	return rep, nil
 }

@@ -2084,7 +2084,13 @@ func runConfig(client *cache.Client, args []string) int {
 			}
 			cfg.AnalyticsEnabled = v
 		}
-		if *analyticsRetentionDays >= 0 {
+		analyticsRetentionSet := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "analytics-retention-days" {
+				analyticsRetentionSet = true
+			}
+		})
+		if analyticsRetentionSet {
 			cfg.AnalyticsRetentionDays = *analyticsRetentionDays
 		}
 		if *analyticsHintsStr != "" {
