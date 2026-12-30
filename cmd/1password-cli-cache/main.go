@@ -540,7 +540,8 @@ func runCatalog(client *cache.Client, args []string) int {
 }
 
 func runCatalogWorker() int {
-	if readiness := opready.Check(); !readiness.Ready {
+	readiness := opready.Check()
+	if !readiness.Ready {
 		fmt.Fprintln(os.Stderr, readiness.FullMessage())
 		return 1
 	}
@@ -550,16 +551,10 @@ func runCatalogWorker() int {
 		return 1
 	}
 
-	// Strip OP_VAULT so catalog always returns the full account's vaults and tags.
-	baseEnv := os.Environ()
-	opEnv := make([]string, 0, len(baseEnv)+1)
-	for _, kv := range baseEnv {
-		if strings.HasPrefix(kv, "OP_VAULT=") {
-			continue
-		}
-		opEnv = append(opEnv, kv)
-	}
-	opEnv = append(opEnv, "OP_CACHE_ACTIVE=1")
+	// Strip OP_VAULT so catalog always returns the full account's vaults and tags,
+	// and pass OP_BIOMETRIC_UNLOCK_ENABLED=true in desktop_app mode so macOS TCC
+	// blocks on 1Password's settings.json never break Desktop App IPC.
+	opEnv := buildCatalogOpEnv(os.Environ(), readiness)
 
 	runRealOp := func(timeout time.Duration, opArgs ...string) ([]byte, string, error) {
 		return runRealOpWithPromptGuard(realBin, opEnv, timeout, opArgs...)
@@ -777,7 +772,8 @@ func runPreauthWorker(client *cache.Client, args []string) int {
 		workers = 12
 	}
 
-	if readiness := opready.Check(); !readiness.Ready {
+	readiness := opready.Check()
+	if !readiness.Ready {
 		fmt.Fprintln(os.Stderr, readiness.FullMessage())
 		return 1
 	}
@@ -816,16 +812,10 @@ func runPreauthWorker(client *cache.Client, args []string) int {
 	})
 
 	// Strip OP_VAULT from child op env when --vault was not explicitly passed so a stray
-	// shell OP_VAULT never silently narrows a full-account preauth snapshot.
-	baseEnv := os.Environ()
-	opEnv := make([]string, 0, len(baseEnv)+1)
-	for _, kv := range baseEnv {
-		if strings.TrimSpace(*vaultFilter) == "" && strings.HasPrefix(kv, "OP_VAULT=") {
-			continue
-		}
-		opEnv = append(opEnv, kv)
-	}
-	opEnv = append(opEnv, "OP_CACHE_ACTIVE=1")
+	// shell OP_VAULT never silently narrows a full-account preauth snapshot, and inject
+	// OP_BIOMETRIC_UNLOCK_ENABLED=true in desktop_app mode to bypass macOS TCC blocks on
+	// 1Password's settings.json.
+	opEnv := buildPreauthOpEnv(os.Environ(), *vaultFilter, readiness)
 
 	// Helper: run official `op` with bounded timeout inheriting our controlling PTY
 	// while capturing clean stdout directly into an isolated RAM buffer and aborting
@@ -1413,7 +1403,8 @@ func friendlyOpError(raw string) string {
 		return "已取消指纹授权"
 	case strings.Contains(lower, "cannot connect to 1password") ||
 		strings.Contains(lower, "1password desktop app") ||
-		strings.Contains(lower, "app integration"):
+		strings.Contains(lower, "app integration") ||
+		strings.Contains(lower, "cli integration"):
 		return "未连接到 1Password 桌面端，请确认 1Password 已打开并开启 CLI 集成"
 	case strings.Contains(lower, "not signed in") ||
 		strings.Contains(lower, "no accounts"):
@@ -1424,6 +1415,23 @@ func friendlyOpError(raw string) string {
 		return "等待指纹授权超时，请重试"
 	}
 	return s
+}
+
+func buildPreauthOpEnv(baseEnv []string, vaultFilter string, readiness opready.Status) []string {
+	opEnv := make([]string, 0, len(baseEnv)+2)
+	stripVault := strings.TrimSpace(vaultFilter) == ""
+	for _, kv := range baseEnv {
+		if stripVault && strings.HasPrefix(kv, "OP_VAULT=") {
+			continue
+		}
+		opEnv = append(opEnv, kv)
+	}
+	opEnv = append(opEnv, "OP_CACHE_ACTIVE=1")
+	return readiness.ApplyBiometricUnlockEnv(opEnv)
+}
+
+func buildCatalogOpEnv(baseEnv []string, readiness opready.Status) []string {
+	return buildPreauthOpEnv(baseEnv, "", readiness)
 }
 
 // diffIncrementalPreauth compares the fresh `op item list` summaries against the daemon's
@@ -2163,7 +2171,11 @@ func runDoctor(client *cache.Client, sock string) int {
 	case opready.CodeReady:
 		switch readiness.AuthMode {
 		case "desktop_app":
-			fmt.Printf("[OK]   1Password Desktop App running & CLI integration enabled\n")
+			if readiness.SettingsUnreadable {
+				fmt.Printf("[OK]   1Password Desktop App running (settings.json blocked by macOS TCC; auto-setting OP_BIOMETRIC_UNLOCK_ENABLED=true)\n")
+			} else {
+				fmt.Printf("[OK]   1Password Desktop App running & CLI integration enabled\n")
+			}
 		default:
 			fmt.Printf("[OK]   1Password auth ready (mode=%s)\n", readiness.AuthMode)
 		}

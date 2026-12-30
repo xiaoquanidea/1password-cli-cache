@@ -39,6 +39,7 @@ type Status struct {
 	AppRunning            bool   `json:"app_running"`
 	AppInitialized        bool   `json:"app_initialized"`
 	CLIIntegrationEnabled bool   `json:"cli_integration_enabled"`
+	SettingsUnreadable    bool   `json:"settings_unreadable,omitempty"`
 	Message               string `json:"message,omitempty"`
 	ActionHint            string `json:"action_hint,omitempty"`
 }
@@ -180,9 +181,12 @@ func CheckWithOptions(opts Options) Status {
 	// If macOS TCC / directory permissions prevented reading settings.json (EPERM/EACCES),
 	// conservatively allow when 1Password Desktop is installed or running so we never falsely
 	// block legitimate users; Layer 2 PTY prompt guard still catches real stalls.
-	if settingsState.unreadable && !settingsState.exists && st.AppInstalled {
-		st.AppInitialized = true
-		st.CLIIntegrationEnabled = true
+	if settingsState.unreadable && st.AppInstalled {
+		st.SettingsUnreadable = true
+		if !settingsState.exists {
+			st.AppInitialized = true
+			st.CLIIntegrationEnabled = true
+		}
 	}
 
 	// 3. Evaluate final readiness code.
@@ -265,6 +269,144 @@ func CheckWithOptions(opts Options) Status {
 	st.Ready = true
 	st.Code = CodeReady
 	return st
+}
+
+// ApplyBiometricUnlockEnv returns an environment slice with OP_BIOMETRIC_UNLOCK_ENABLED=true
+// added when readiness resolved to desktop_app mode and no explicit non-empty
+// OP_BIOMETRIC_UNLOCK_ENABLED value is already present.
+//
+// On macOS Sonoma/Sequoia/Tahoe, background daemons and GUI-launched helpers can be
+// blocked by TCC App Data Protection (EPERM) from reading 1Password's Group Container
+// settings.json. Without OP_BIOMETRIC_UNLOCK_ENABLED=true, official `op` treats that
+// EPERM as "CLI integration disabled / no accounts configured" even when 1Password
+// Desktop is running with CLI integration enabled. Setting the env var skips the
+// settings.json disk read and connects directly to 1Password Desktop over IPC.
+func (s Status) ApplyBiometricUnlockEnv(env []string) []string {
+	if !s.Ready || s.AuthMode != "desktop_app" {
+		return env
+	}
+	return EnsureBiometricUnlockEnv(env)
+}
+
+// EnsureBiometricUnlockEnv returns an environment slice guaranteed to contain a non-empty
+// OP_BIOMETRIC_UNLOCK_ENABLED value. If the caller already set an explicit non-empty value
+// (including "false" or "0"), env is returned unchanged.
+func EnsureBiometricUnlockEnv(env []string) []string {
+	lastVal := ""
+	hasEmpty := false
+	for _, kv := range env {
+		if val, ok := strings.CutPrefix(kv, "OP_BIOMETRIC_UNLOCK_ENABLED="); ok {
+			trimmed := strings.TrimSpace(val)
+			lastVal = trimmed
+			if trimmed == "" {
+				hasEmpty = true
+			}
+		}
+	}
+	if lastVal != "" {
+		return env
+	}
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if hasEmpty && strings.HasPrefix(kv, "OP_BIOMETRIC_UNLOCK_ENABLED=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, "OP_BIOMETRIC_UNLOCK_ENABLED=true")
+}
+
+// NeedsBiometricEnvFallback reports whether a direct/passthrough `op` invocation should
+// inject OP_BIOMETRIC_UNLOCK_ENABLED=true to bypass a macOS TCC EPERM block on 1Password's
+// settings.json. On normal systems where settings.json is readable or absent, this returns
+// false in microseconds without spawning any subprocesses.
+func NeedsBiometricEnvFallback(env []string, args []string) bool {
+	home := ""
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, "HOME="); ok && strings.TrimSpace(v) != "" {
+			home = strings.TrimSpace(v)
+		}
+	}
+	if home == "" {
+		home, _ = config.UserHomeDir()
+	}
+	return NeedsBiometricEnvFallbackWithOptions(Options{
+		HomeDir: home,
+		Env:     env,
+	}, args)
+}
+
+// NeedsBiometricEnvFallbackWithOptions is the testable core of NeedsBiometricEnvFallback.
+func NeedsBiometricEnvFallbackWithOptions(opts Options, args []string) bool {
+	switch firstOpSubcommand(args) {
+	case "", "signin", "signout", "account", "help", "completion":
+		return false
+	}
+
+	envMap := envSliceToMap(opts.Env)
+	if strings.TrimSpace(envMap["OP_BIOMETRIC_UNLOCK_ENABLED"]) != "" {
+		return false
+	}
+	if strings.TrimSpace(envMap["OP_REAL_BIN"]) != "" {
+		return false
+	}
+	if strings.TrimSpace(envMap["OP_SERVICE_ACCOUNT_TOKEN"]) != "" {
+		return false
+	}
+	for k, v := range envMap {
+		if strings.HasPrefix(k, "OP_SESSION_") && strings.TrimSpace(v) != "" {
+			return false
+		}
+	}
+
+	home := strings.TrimSpace(opts.HomeDir)
+	if home == "" {
+		home, _ = config.UserHomeDir()
+	}
+	settingsPath := strings.TrimSpace(opts.SettingsPath)
+	if settingsPath == "" {
+		settingsPath = DefaultSettingsPath(home)
+	}
+	if !readDesktopSettings(settingsPath).unreadable {
+		return false
+	}
+
+	opConfigPath := strings.TrimSpace(opts.OpConfigPath)
+	if opConfigPath == "" {
+		opConfigPath = resolveOpConfigPath(home, envMap)
+	}
+	if hasStandaloneOpAccounts(opConfigPath) {
+		return false
+	}
+
+	isRunning := opts.IsAppRunningFunc
+	if isRunning == nil {
+		isRunning = is1PasswordDesktopRunning
+	}
+	return isRunning()
+}
+
+func firstOpSubcommand(args []string) string {
+	for i := 0; i < len(args); i++ {
+		a := strings.TrimSpace(args[i])
+		if a == "" {
+			continue
+		}
+		if a == "--" {
+			return ""
+		}
+		if strings.HasPrefix(a, "-") {
+			if !strings.Contains(a, "=") {
+				switch a {
+				case "--account", "--session", "--config", "--encoding", "--format", "--vault":
+					i++
+				}
+			}
+			continue
+		}
+		return strings.ToLower(a)
+	}
+	return ""
 }
 
 type desktopSettingsState struct {

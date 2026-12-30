@@ -247,8 +247,8 @@ func TestCheckWithOptions_AllStates(t *testing.T) {
 			FindOpFunc:       func() (string, error) { return "/opt/homebrew/bin/op", nil },
 			IsAppRunningFunc: func() bool { return true },
 		})
-		if !st.Ready || st.Code != CodeReady {
-			t.Fatalf("expected conservative allow on directory EACCES/EPERM when app installed, got %+v", st)
+		if !st.Ready || st.Code != CodeReady || !st.SettingsUnreadable {
+			t.Fatalf("expected conservative allow with SettingsUnreadable=true on directory EACCES/EPERM when app installed, got %+v", st)
 		}
 
 		// When app is NOT installed and NOT running, directory permission error must NOT falsely mark AppInstalled.
@@ -359,4 +359,193 @@ func TestDetectInteractivePrompt(t *testing.T) {
 			t.Errorf("unexpected prompt match for %q -> %q", s, msg)
 		}
 	}
+}
+
+func envLookup(env []string, key string) (string, bool) {
+	prefix := key + "="
+	found := false
+	val := ""
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, prefix); ok {
+			found = true
+			val = v
+		}
+	}
+	return val, found
+}
+
+func TestApplyBiometricUnlockEnv(t *testing.T) {
+	readyDesktop := Status{Ready: true, Code: CodeReady, AuthMode: "desktop_app"}
+
+	t.Run("desktop_app_injects_true_when_unset", func(t *testing.T) {
+		orig := []string{"HOME=/tmp/u", "PATH=/usr/bin"}
+		got := readyDesktop.ApplyBiometricUnlockEnv(orig)
+		if v, ok := envLookup(got, "OP_BIOMETRIC_UNLOCK_ENABLED"); !ok || v != "true" {
+			t.Fatalf("expected OP_BIOMETRIC_UNLOCK_ENABLED=true, got %v", got)
+		}
+		if _, ok := envLookup(orig, "OP_BIOMETRIC_UNLOCK_ENABLED"); ok {
+			t.Fatalf("must not mutate caller slice")
+		}
+	})
+
+	t.Run("desktop_app_replaces_empty_value", func(t *testing.T) {
+		got := readyDesktop.ApplyBiometricUnlockEnv([]string{"HOME=/tmp/u", "OP_BIOMETRIC_UNLOCK_ENABLED="})
+		if v, ok := envLookup(got, "OP_BIOMETRIC_UNLOCK_ENABLED"); !ok || v != "true" {
+			t.Fatalf("expected empty OP_BIOMETRIC_UNLOCK_ENABLED replaced with true, got %v", got)
+		}
+		count := 0
+		for _, kv := range got {
+			if strings.HasPrefix(kv, "OP_BIOMETRIC_UNLOCK_ENABLED=") {
+				count++
+			}
+		}
+		if count != 1 {
+			t.Fatalf("expected single OP_BIOMETRIC_UNLOCK_ENABLED entry, got %v", got)
+		}
+	})
+
+	t.Run("desktop_app_respects_explicit_false_and_true", func(t *testing.T) {
+		for _, explicit := range []string{"false", "0", "true", "1"} {
+			got := readyDesktop.ApplyBiometricUnlockEnv([]string{"OP_BIOMETRIC_UNLOCK_ENABLED=" + explicit})
+			if v, ok := envLookup(got, "OP_BIOMETRIC_UNLOCK_ENABLED"); !ok || v != explicit {
+				t.Fatalf("expected explicit %q preserved, got %v", explicit, got)
+			}
+		}
+	})
+
+	t.Run("non_desktop_and_unready_modes_never_inject", func(t *testing.T) {
+		cases := []Status{
+			{Ready: true, Code: CodeReady, AuthMode: "service_account"},
+			{Ready: true, Code: CodeReady, AuthMode: "session"},
+			{Ready: true, Code: CodeReady, AuthMode: "standalone_cli"},
+			{Ready: true, Code: CodeReady, AuthMode: "custom_bin"},
+			{Ready: false, Code: CodeCLIIntegrationDisabled, AuthMode: "desktop_app"},
+			{Ready: false, Code: CodeAppNotRunning, AuthMode: "desktop_app"},
+		}
+		for _, st := range cases {
+			got := st.ApplyBiometricUnlockEnv([]string{"HOME=/tmp/u"})
+			if _, ok := envLookup(got, "OP_BIOMETRIC_UNLOCK_ENABLED"); ok {
+				t.Fatalf("mode=%q ready=%v must not inject OP_BIOMETRIC_UNLOCK_ENABLED, got %v", st.AuthMode, st.Ready, got)
+			}
+		}
+	})
+}
+
+func TestNeedsBiometricEnvFallbackWithOptions(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses 0000 directory permissions")
+	}
+
+	dir := t.TempDir()
+	readableSettings := filepath.Join(dir, "readable-settings.json")
+	if err := os.WriteFile(readableSettings, []byte(`{"developers.cliSharedLockState.enabled": true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	lockedDir := filepath.Join(dir, "locked")
+	if err := os.MkdirAll(lockedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lockedSettings := filepath.Join(lockedDir, "settings.json")
+	if err := os.WriteFile(lockedSettings, []byte(`{"developers.cliSharedLockState.enabled": true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(lockedDir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(lockedDir, 0o700) }()
+
+	standaloneCfg := filepath.Join(dir, "standalone-op-config.json")
+	if err := os.WriteFile(standaloneCfg, []byte(`{"accounts":[{"shorthand":"my"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	missingCfg := filepath.Join(dir, "missing-op-config.json")
+
+	t.Run("readable_settings_skips_without_running_probe", func(t *testing.T) {
+		probed := false
+		got := NeedsBiometricEnvFallbackWithOptions(Options{
+			HomeDir:      dir,
+			SettingsPath: readableSettings,
+			OpConfigPath: missingCfg,
+			IsAppRunningFunc: func() bool {
+				probed = true
+				return true
+			},
+		}, []string{"read", "op://Work/DB/password"})
+		if got || probed {
+			t.Fatalf("readable settings.json must return false immediately without spawning pgrep: got=%v probed=%v", got, probed)
+		}
+	})
+
+	t.Run("tcc_eperm_and_running_desktop_returns_true", func(t *testing.T) {
+		got := NeedsBiometricEnvFallbackWithOptions(Options{
+			HomeDir:          dir,
+			SettingsPath:     lockedSettings,
+			OpConfigPath:     missingCfg,
+			IsAppRunningFunc: func() bool { return true },
+		}, []string{"item", "get", "Prod DB", "--format=json"})
+		if !got {
+			t.Fatalf("expected true when settings.json is EACCES/EPERM and 1Password Desktop is running")
+		}
+	})
+
+	t.Run("tcc_eperm_with_global_flags_before_subcommand", func(t *testing.T) {
+		got := NeedsBiometricEnvFallbackWithOptions(Options{
+			HomeDir:          dir,
+			SettingsPath:     lockedSettings,
+			OpConfigPath:     missingCfg,
+			IsAppRunningFunc: func() bool { return true },
+		}, []string{"--account", "my", "read", "op://Work/DB/password"})
+		if !got {
+			t.Fatalf("expected true for --account my read ...")
+		}
+
+		// Account management commands must never be forced into biometric desktop mode.
+		for _, blocked := range [][]string{
+			{"signin"},
+			{"--account", "my", "signin"},
+			{"signout"},
+			{"account", "add"},
+			{"--version"},
+			{"help"},
+		} {
+			if NeedsBiometricEnvFallbackWithOptions(Options{
+				HomeDir:          dir,
+				SettingsPath:     lockedSettings,
+				OpConfigPath:     missingCfg,
+				IsAppRunningFunc: func() bool { return true },
+			}, blocked) {
+				t.Fatalf("expected false for excluded command %v", blocked)
+			}
+		}
+	})
+
+	t.Run("guards_respect_explicit_env_headless_and_standalone", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			env     []string
+			opCfg   string
+			running bool
+		}{
+			{"explicit_false", []string{"OP_BIOMETRIC_UNLOCK_ENABLED=false"}, missingCfg, true},
+			{"explicit_true", []string{"OP_BIOMETRIC_UNLOCK_ENABLED=true"}, missingCfg, true},
+			{"service_account", []string{"OP_SERVICE_ACCOUNT_TOKEN=ops_test"}, missingCfg, true},
+			{"session_env", []string{"OP_SESSION_my=sess_test"}, missingCfg, true},
+			{"custom_real_bin", []string{"OP_REAL_BIN=/tmp/fake-op"}, missingCfg, true},
+			{"standalone_accounts", nil, standaloneCfg, true},
+			{"desktop_not_running", nil, missingCfg, false},
+		}
+		for _, tc := range cases {
+			got := NeedsBiometricEnvFallbackWithOptions(Options{
+				HomeDir:          dir,
+				Env:              tc.env,
+				SettingsPath:     lockedSettings,
+				OpConfigPath:     tc.opCfg,
+				IsAppRunningFunc: func() bool { return tc.running },
+			}, []string{"read", "op://Work/DB/password"})
+			if got {
+				t.Fatalf("case %q expected false, got true", tc.name)
+			}
+		}
+	})
 }
