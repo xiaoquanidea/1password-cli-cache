@@ -22,7 +22,7 @@ concurrency:
 jobs:
   release:
     name: Test, Build Universal macOS, Publish Release & Update Tap
-    runs-on: macos-15-intel
+    runs-on: macos-26-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -131,6 +131,8 @@ jobs:
           )
 
           swift --version
+          SWIFT_VER=$(swift --version | sed -nE 's/.*Apple Swift version ([0-9]+\.[0-9]+).*/\1/p' | head -n1)
+          python3 -c 'import sys; v=tuple(int(x) for x in sys.argv[1].split(".")); assert v >= (6, 2), f"Swift {sys.argv[1]} < 6.2 would strip macOS 26/27 Liquid Glass UI"' "$SWIFT_VER"
           swiftc -target arm64-apple-macosx13.0 "${SWIFT_FLAGS[@]}" -o dist/app-slices/1PasswordCLICache-arm64
           swiftc -target x86_64-apple-macosx13.0 "${SWIFT_FLAGS[@]}" -o dist/app-slices/1PasswordCLICache-x86_64
           lipo -create \

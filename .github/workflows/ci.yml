@@ -233,7 +233,7 @@ jobs:
   test-and-contract:
     name: Test & Contract Verification
     needs: pr-hygiene
-    runs-on: ${{ needs.pr-hygiene.outputs.needs_macos == 'false' && 'ubuntu-latest' || 'macos-15-intel' }}
+    runs-on: ${{ needs.pr-hygiene.outputs.needs_macos == 'false' && 'ubuntu-latest' || 'macos-26-intel' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
