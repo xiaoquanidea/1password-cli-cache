@@ -210,6 +210,7 @@ struct CacheConfig: Codable, Equatable {
     var analyticsEnabled: Bool
     var analyticsRetentionDays: Int
     var analyticsRecordTargetHint: Bool
+    var snapshotMissPolicy: String
     var knownOpVersion: String
 
     enum CodingKeys: String, CodingKey {
@@ -229,6 +230,7 @@ struct CacheConfig: Codable, Equatable {
         case analyticsEnabled = "analytics_enabled"
         case analyticsRetentionDays = "analytics_retention_days"
         case analyticsRecordTargetHint = "analytics_record_target_hint"
+        case snapshotMissPolicy = "snapshot_miss_policy"
         case knownOpVersion = "known_op_version"
     }
 
@@ -249,6 +251,7 @@ struct CacheConfig: Codable, Equatable {
         analyticsEnabled: true,
         analyticsRetentionDays: 90,
         analyticsRecordTargetHint: true,
+        snapshotMissPolicy: "agents",
         knownOpVersion: ""
     )
 
@@ -269,6 +272,7 @@ struct CacheConfig: Codable, Equatable {
         analyticsEnabled: Bool = true,
         analyticsRetentionDays: Int = 90,
         analyticsRecordTargetHint: Bool = true,
+        snapshotMissPolicy: String = "agents",
         knownOpVersion: String
     ) {
         self.enabled = enabled
@@ -287,6 +291,7 @@ struct CacheConfig: Codable, Equatable {
         self.analyticsEnabled = analyticsEnabled
         self.analyticsRetentionDays = analyticsRetentionDays
         self.analyticsRecordTargetHint = analyticsRecordTargetHint
+        self.snapshotMissPolicy = snapshotMissPolicy
         self.knownOpVersion = knownOpVersion
     }
 
@@ -310,6 +315,15 @@ struct CacheConfig: Codable, Equatable {
         self.analyticsEnabled = try c.decodeIfPresent(Bool.self, forKey: .analyticsEnabled) ?? d.analyticsEnabled
         self.analyticsRetentionDays = try c.decodeIfPresent(Int.self, forKey: .analyticsRetentionDays) ?? d.analyticsRetentionDays
         self.analyticsRecordTargetHint = try c.decodeIfPresent(Bool.self, forKey: .analyticsRecordTargetHint) ?? d.analyticsRecordTargetHint
+        let rawMissPolicy = (try c.decodeIfPresent(String.self, forKey: .snapshotMissPolicy) ?? d.snapshotMissPolicy)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        switch rawMissPolicy {
+        case "strict", "passthrough", "agents":
+            self.snapshotMissPolicy = rawMissPolicy
+        default:
+            self.snapshotMissPolicy = d.snapshotMissPolicy
+        }
         self.knownOpVersion = try c.decodeIfPresent(String.self, forKey: .knownOpVersion) ?? d.knownOpVersion
     }
 }
@@ -1396,6 +1410,7 @@ final class CacheService: ObservableObject {
         analyticsEnabled: Bool? = nil,
         analyticsRetentionDays: Int? = nil,
         analyticsRecordTargetHint: Bool? = nil,
+        snapshotMissPolicy: String? = nil,
         notice: String? = nil
     ) async -> Bool {
         // Optimistically update local config immediately so switches/pickers never bounce or flash.
@@ -1414,6 +1429,7 @@ final class CacheService: ObservableObject {
         if let analyticsEnabled { nextConfig.analyticsEnabled = analyticsEnabled }
         if let analyticsRetentionDays { nextConfig.analyticsRetentionDays = analyticsRetentionDays }
         if let analyticsRecordTargetHint { nextConfig.analyticsRecordTargetHint = analyticsRecordTargetHint }
+        if let snapshotMissPolicy { nextConfig.snapshotMissPolicy = snapshotMissPolicy }
         self.config = nextConfig
 
         // Invalidate any in-flight background status poll so stale state cannot overwrite optimistic UI.
@@ -1436,6 +1452,7 @@ final class CacheService: ObservableObject {
         if let analyticsEnabled { args.append("--analytics=\(analyticsEnabled ? "true" : "false")") }
         if let analyticsRetentionDays { args.append("--analytics-retention-days=\(analyticsRetentionDays)") }
         if let analyticsRecordTargetHint { args.append("--analytics-record-target-hint=\(analyticsRecordTargetHint ? "true" : "false")") }
+        if let snapshotMissPolicy { args.append("--snapshot-miss-policy=\(snapshotMissPolicy)") }
 
         let previousTask = lastConfigTask
         let resultBox = LockedCommandResultBox()

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"text/tabwriter"
+	"unicode"
 )
 
 // Preset scopes for one-click pre-authorization.
@@ -601,11 +602,13 @@ type DecryptItemFunc func(itemID string) ([]byte, error)
 
 // ResolveResult represents the outcome of attempting to satisfy an `op` read query from the snapshot.
 type ResolveResult struct {
-	Matched    bool
-	Output     []byte
-	Summary    string
-	TargetHint string
-	MissReason string // non-sensitive reason code when Matched == false
+	Matched           bool
+	Output            []byte
+	Summary           string
+	TargetHint        string
+	MissReason        string // non-sensitive reason code when Matched == false
+	AuthoritativeMiss bool   // true when snapshot covers this scope completely and proves the requested vault/item/field is absent
+	DenyMessage       string // non-sensitive diagnostic message returned to stderr when fast-failing
 }
 
 // QueryInput captures everything needed to try resolving an `op` command from a Snapshot.
@@ -1171,9 +1174,24 @@ func (idx *IndexState) resolveItemList(p parsedCmd) ResolveResult {
 			return ResolveResult{MissReason: "excluded_or_uncovered_category"}
 		}
 	}
-	// If user filters by a vault unknown (or ambiguous) in our Vaults metadata, fall back to real op.
-	if p.vault != "" && len(idx.Vaults) > 0 && idx.MatchingVaultCount(p.vault) != 1 {
-		return ResolveResult{MissReason: "unknown_vault"}
+	// If user filters by a vault unknown (or ambiguous) in our Vaults metadata, fall back or fast-fail.
+	if p.vault != "" && len(idx.Vaults) > 0 {
+		cnt := idx.MatchingVaultCount(p.vault)
+		if cnt == 0 {
+			res := ResolveResult{
+				MissReason: "unknown_vault",
+				Summary:    "op item list",
+				TargetHint: "vault: " + p.vault,
+			}
+			if idx.VaultFilter == "" && !idx.Incomplete {
+				res.AuthoritativeMiss = true
+				res.DenyMessage = buildUnknownVaultDenyMessage(p.vault, idx.Vaults)
+			}
+			return res
+		}
+		if cnt > 1 {
+			return ResolveResult{MissReason: "ambiguous_vault"}
+		}
 	}
 	// Check granular missing scopes (Step-2 vault failures or surgically evicted items via delete-index).
 	for _, ms := range idx.MissingScopes {
@@ -1245,6 +1263,25 @@ func (idx *IndexState) resolveItemGet(p parsedCmd, decrypt DecryptItemFunc) Reso
 		return ResolveResult{}
 	}
 
+	if p.vault != "" && idx.VaultFilter == "" && len(idx.Vaults) > 0 {
+		cnt := idx.MatchingVaultCount(p.vault)
+		if cnt == 0 {
+			res := ResolveResult{
+				MissReason: "unknown_vault",
+				Summary:    "op item get",
+				TargetHint: fmt.Sprintf("%s (%s)", target, p.vault),
+			}
+			if !idx.Incomplete {
+				res.AuthoritativeMiss = true
+				res.DenyMessage = buildUnknownVaultDenyMessage(p.vault, idx.Vaults)
+			}
+			return res
+		}
+		if cnt > 1 {
+			return ResolveResult{MissReason: "ambiguous_vault"}
+		}
+	}
+
 	// Resolve title/ID against complete Step-2 listSource first so a duplicate item that
 	// failed Step-3 cannot silently disappear and cause us to return the wrong item.
 	var matches []ItemMeta
@@ -1257,7 +1294,21 @@ func (idx *IndexState) resolveItemGet(p parsedCmd, decrypt DecryptItemFunc) Reso
 		}
 	}
 	if len(matches) == 0 {
-		return ResolveResult{MissReason: "item_not_found"}
+		hint := target
+		if p.vault != "" {
+			hint = fmt.Sprintf("%s (%s)", target, p.vault)
+		}
+		res := ResolveResult{
+			MissReason: "item_not_found",
+			Summary:    "op item get",
+			TargetHint: hint,
+		}
+		if idx.isScopeAuthoritativeForLookup(p.vault) {
+			res.AuthoritativeMiss = true
+			suggestions := suggestSimilarItems(idx.listSource(), target, p.vault, 3)
+			res.DenyMessage = buildItemNotFoundDenyMessage(target, p.vault, suggestions)
+		}
+		return res
 	}
 	if len(matches) > 1 {
 		return ResolveResult{MissReason: "ambiguous_item"}
@@ -1327,9 +1378,21 @@ func (idx *IndexState) resolveItemGet(p parsedCmd, decrypt DecryptItemFunc) Reso
 	if len(specs) == 0 {
 		return ResolveResult{}
 	}
-	matchedFields, ok := selectFields(&full, specs)
-	if !ok || len(matchedFields) == 0 {
+	matchedFields, supported, found := selectFields(&full, specs)
+	if !supported {
 		return ResolveResult{}
+	}
+	if !found || len(matchedFields) == 0 {
+		if hasOTPFieldSpec(specs) {
+			return ResolveResult{}
+		}
+		return ResolveResult{
+			MissReason:        "field_not_found",
+			AuthoritativeMiss: true,
+			Summary:           "op item get",
+			TargetHint:        formatItemHint(matches[0]),
+			DenyMessage:       buildFieldNotFoundDenyMessage(strings.Join(specs, ","), matches[0]),
+		}
 	}
 	for _, mf := range matchedFields {
 		if strings.EqualFold(mf.Type, "OTP") {
@@ -1426,6 +1489,25 @@ func (idx *IndexState) resolveRead(p parsedCmd, decrypt DecryptItemFunc) Resolve
 		return ResolveResult{}
 	}
 
+	if idx.VaultFilter == "" && len(idx.Vaults) > 0 {
+		cnt := idx.MatchingVaultCount(vaultRef)
+		if cnt == 0 {
+			res := ResolveResult{
+				MissReason: "unknown_vault",
+				Summary:    "op read",
+				TargetHint: ref,
+			}
+			if !idx.Incomplete {
+				res.AuthoritativeMiss = true
+				res.DenyMessage = buildUnknownVaultDenyMessage(vaultRef, idx.Vaults)
+			}
+			return res
+		}
+		if cnt > 1 {
+			return ResolveResult{MissReason: "ambiguous_vault"}
+		}
+	}
+
 	var matches []ItemMeta
 	for _, it := range idx.listSource() {
 		if !MatchesVault(it, vaultRef) {
@@ -1436,7 +1518,17 @@ func (idx *IndexState) resolveRead(p parsedCmd, decrypt DecryptItemFunc) Resolve
 		}
 	}
 	if len(matches) == 0 {
-		return ResolveResult{MissReason: "item_not_found"}
+		res := ResolveResult{
+			MissReason: "item_not_found",
+			Summary:    "op read",
+			TargetHint: ref,
+		}
+		if idx.isScopeAuthoritativeForLookup(vaultRef) {
+			res.AuthoritativeMiss = true
+			suggestions := suggestSimilarItems(idx.listSource(), itemRef, vaultRef, 3)
+			res.DenyMessage = buildItemNotFoundDenyMessage(itemRef, vaultRef, suggestions)
+		}
+		return res
 	}
 	if len(matches) > 1 {
 		return ResolveResult{MissReason: "ambiguous_item"}
@@ -1486,8 +1578,24 @@ func (idx *IndexState) resolveRead(p parsedCmd, decrypt DecryptItemFunc) Resolve
 			}
 		}
 	}
-	if len(matched) != 1 {
-		return ResolveResult{}
+	if len(matched) == 0 {
+		if isOTPFieldRef(fieldRef) {
+			return ResolveResult{}
+		}
+		fieldLabel := fieldRef
+		if sectionRef != "" {
+			fieldLabel = sectionRef + "/" + fieldRef
+		}
+		return ResolveResult{
+			MissReason:        "field_not_found",
+			AuthoritativeMiss: true,
+			Summary:           "op read",
+			TargetHint:        fmt.Sprintf("%s / %s", formatItemHint(matches[0]), fieldLabel),
+			DenyMessage:       buildFieldNotFoundDenyMessage(fieldLabel, matches[0]),
+		}
+	}
+	if len(matched) > 1 {
+		return ResolveResult{MissReason: "ambiguous_field"}
 	}
 	if strings.EqualFold(matched[0].Type, "OTP") {
 		return ResolveResult{}
@@ -1605,7 +1713,7 @@ func splitFieldSpecs(raw string) []string {
 	return out
 }
 
-func selectFields(item *opFullItem, specs []string) ([]opField, bool) {
+func selectFields(item *opFullItem, specs []string) ([]opField, bool, bool) {
 	var out []opField
 	for _, spec := range specs {
 		var matched []opField
@@ -1632,7 +1740,7 @@ func selectFields(item *opFullItem, specs []string) ([]opField, bool) {
 					}
 				}
 			default:
-				return nil, false
+				return nil, false, false
 			}
 		} else {
 			// Supports `section.field` or bare `label`/`id` (including dotted top-level field names like `api.key`).
@@ -1660,11 +1768,270 @@ func selectFields(item *opFullItem, specs []string) ([]opField, bool) {
 			}
 		}
 		if len(matched) == 0 {
-			return nil, false
+			return nil, true, false
 		}
 		out = append(out, matched...)
 	}
-	return out, true
+	return out, true, true
+}
+
+func (idx *IndexState) isScopeAuthoritativeForLookup(vaultRef string) bool {
+	if idx == nil || idx.Incomplete || len(idx.TagsFilter) > 0 {
+		return false
+	}
+	if idx.VaultFilter != "" {
+		if vaultRef == "" || !idx.SameVaultRef(vaultRef, idx.VaultFilter) {
+			return false
+		}
+	}
+	for _, ms := range idx.MissingScopes {
+		vaultIntersects := (ms.VaultID == "" && ms.VaultName == "") || vaultRef == "" ||
+			(ms.VaultID != "" && (ms.VaultID == vaultRef || idx.SameVaultRef(ms.VaultID, vaultRef))) ||
+			(ms.VaultName != "" && (strings.EqualFold(ms.VaultName, vaultRef) || idx.SameVaultRef(ms.VaultName, vaultRef)))
+		if vaultIntersects {
+			return false
+		}
+	}
+	return true
+}
+
+func isOTPFieldRef(name string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	return n == "otp" || n == "totp" || n == "one-time password" || n == "onetimepassword" || strings.Contains(n, "one-time")
+}
+
+func hasOTPFieldSpec(specs []string) bool {
+	for _, spec := range specs {
+		s := strings.TrimSpace(spec)
+		if _, v, hasEq := strings.Cut(s, "="); hasEq {
+			s = strings.TrimSpace(v)
+		}
+		if isOTPFieldRef(s) {
+			return true
+		}
+	}
+	return false
+}
+
+func formatAvailableVaults(vaults []Vault) string {
+	seen := make(map[string]struct{}, len(vaults))
+	names := make([]string, 0, len(vaults))
+	for _, v := range vaults {
+		name := strings.TrimSpace(v.Name)
+		if name == "" {
+			name = v.ID
+		}
+		if name == "" {
+			continue
+		}
+		key := strings.ToLower(name)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	const maxDisplay = 10
+	if len(names) > maxDisplay {
+		return fmt.Sprintf("%s (+%d more)", strings.Join(names[:maxDisplay], ", "), len(names)-maxDisplay)
+	}
+	return strings.Join(names, ", ")
+}
+
+func buildUnknownVaultDenyMessage(vaultRef string, vaults []Vault) string {
+	avail := formatAvailableVaults(vaults)
+	if avail != "" {
+		return fmt.Sprintf("[ERROR] 1password-cli-cache: vault %q not found in active pre-auth snapshot (available vaults: %s). Use an existing vault, run 'op vault list', or pass OP_NO_CACHE=1 to query 1Password directly.", vaultRef, avail)
+	}
+	return fmt.Sprintf("[ERROR] 1password-cli-cache: vault %q not found in active pre-auth snapshot. Run 'op vault list', or pass OP_NO_CACHE=1 to query 1Password directly.", vaultRef)
+}
+
+func buildItemNotFoundDenyMessage(target, vaultRef string, suggestions []ItemMeta) string {
+	scopeDesc := ""
+	if strings.TrimSpace(vaultRef) != "" {
+		scopeDesc = fmt.Sprintf(" in vault %q", vaultRef)
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "[ERROR] 1password-cli-cache: item %q not found%s in active pre-auth snapshot.", target, scopeDesc)
+	if len(suggestions) > 0 {
+		quoted := make([]string, 0, len(suggestions))
+		for _, s := range suggestions {
+			if vaultRef == "" && s.VaultName != "" {
+				quoted = append(quoted, fmt.Sprintf("%q (%s)", s.Title, s.VaultName))
+			} else {
+				quoted = append(quoted, fmt.Sprintf("%q", s.Title))
+			}
+		}
+		fmt.Fprintf(&sb, " Did you mean: %s?", strings.Join(quoted, ", "))
+	}
+	sb.WriteString(" Run 'op item list' to find the exact title/ID, or pass OP_NO_CACHE=1 to query 1Password directly (for newly added items or excluded sensitive categories).")
+	return sb.String()
+}
+
+func buildFieldNotFoundDenyMessage(fieldRef string, item ItemMeta) string {
+	return fmt.Sprintf("[ERROR] 1password-cli-cache: field %q not found on cached item %q (%s). Run 'op item get %s' to inspect its fields, or pass OP_NO_CACHE=1 to query 1Password directly.", fieldRef, item.Title, item.ID, item.ID)
+}
+
+func normalizeForFuzzy(s string) string {
+	var b strings.Builder
+	lastSpace := true
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+			lastSpace = false
+		} else if !lastSpace {
+			b.WriteByte(' ')
+			lastSpace = true
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func levenshteinRunes(a, b []rune) int {
+	if len(a) == 0 {
+		return len(b)
+	}
+	if len(b) == 0 {
+		return len(a)
+	}
+	if len(a) > len(b) {
+		a, b = b, a
+	}
+	prev := make([]int, len(a)+1)
+	curr := make([]int, len(a)+1)
+	for i := range prev {
+		prev[i] = i
+	}
+	for j := 1; j <= len(b); j++ {
+		curr[0] = j
+		for i := 1; i <= len(a); i++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			del := prev[i] + 1
+			ins := curr[i-1] + 1
+			sub := prev[i-1] + cost
+			m := del
+			if ins < m {
+				m = ins
+			}
+			if sub < m {
+				m = sub
+			}
+			curr[i] = m
+		}
+		prev, curr = curr, prev
+	}
+	return prev[len(a)]
+}
+
+func fuzzyTitleScore(normTarget string, targetTokens []string, normTitle string) float64 {
+	if normTarget == "" || normTitle == "" {
+		return 0
+	}
+	if normTarget == normTitle {
+		return 1.0
+	}
+	score := 0.0
+	if strings.Contains(normTitle, normTarget) || strings.Contains(normTarget, normTitle) {
+		minLen := len([]rune(normTarget))
+		maxLen := len([]rune(normTitle))
+		if minLen > maxLen {
+			minLen, maxLen = maxLen, minLen
+		}
+		if maxLen > 0 {
+			score = 0.72 + 0.25*(float64(minLen)/float64(maxLen))
+		}
+	}
+	titleTokens := strings.Fields(normTitle)
+	if len(targetTokens) > 0 && len(titleTokens) > 0 {
+		tSet := make(map[string]struct{}, len(titleTokens))
+		for _, tok := range titleTokens {
+			tSet[tok] = struct{}{}
+		}
+		overlap := 0
+		for _, tok := range targetTokens {
+			if _, ok := tSet[tok]; ok {
+				overlap++
+			}
+		}
+		union := len(targetTokens) + len(tSet) - overlap
+		if union > 0 {
+			jaccard := float64(overlap) / float64(union)
+			if jaccard > score {
+				score = jaccard
+			}
+		}
+	}
+	tr := []rune(normTarget)
+	cr := []rune(normTitle)
+	maxLen := len(tr)
+	if len(cr) > maxLen {
+		maxLen = len(cr)
+	}
+	if maxLen > 0 && maxLen <= 128 {
+		dist := levenshteinRunes(tr, cr)
+		sim := 1.0 - float64(dist)/float64(maxLen)
+		if sim > score {
+			score = sim
+		}
+	}
+	return score
+}
+
+// suggestSimilarItems returns up to max non-sensitive item metadata candidates whose titles
+// closely match target (e.g. missing punctuation like "HGJ LDAP blue.bot" -> "HGJ LDAP · blue.bot").
+func suggestSimilarItems(items []ItemMeta, target, vaultRef string, max int) []ItemMeta {
+	if max <= 0 || len(items) == 0 {
+		return nil
+	}
+	normTarget := normalizeForFuzzy(target)
+	if len([]rune(normTarget)) < 2 {
+		return nil
+	}
+	targetTokens := strings.Fields(normTarget)
+
+	type scored struct {
+		item  ItemMeta
+		score float64
+	}
+	seen := make(map[string]struct{}, len(items))
+	cands := make([]scored, 0, 8)
+	for _, it := range items {
+		if vaultRef != "" && !MatchesVault(it, vaultRef) {
+			continue
+		}
+		if strings.TrimSpace(it.Title) == "" {
+			continue
+		}
+		normTitle := normalizeForFuzzy(it.Title)
+		sc := fuzzyTitleScore(normTarget, targetTokens, normTitle)
+		if sc < 0.55 {
+			continue
+		}
+		dedupKey := strings.ToLower(it.VaultID + "\x00" + it.Title)
+		if _, ok := seen[dedupKey]; ok {
+			continue
+		}
+		seen[dedupKey] = struct{}{}
+		cands = append(cands, scored{item: it, score: sc})
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].score != cands[j].score {
+			return cands[i].score > cands[j].score
+		}
+		return strings.ToLower(cands[i].item.Title) < strings.ToLower(cands[j].item.Title)
+	})
+	if len(cands) > max {
+		cands = cands[:max]
+	}
+	out := make([]ItemMeta, 0, len(cands))
+	for _, c := range cands {
+		out = append(out, c.item)
+	}
+	return out
 }
 
 func (idx *IndexState) hasCategory(cat string) bool {

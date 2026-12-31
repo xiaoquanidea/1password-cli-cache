@@ -26,7 +26,30 @@ const (
 	AcquireMiss AcquireResult = iota
 	AcquireHit
 	AcquireTimeout
+	AcquireDenied
 )
+
+// AcquireOptions configures an acquire RPC request to the daemon.
+type AcquireOptions struct {
+	Key               string
+	Args              []string
+	AccountScope      string
+	DefaultFormat     string
+	DefaultVault      string
+	NonInteractive    bool
+	AllowMissFallback bool
+	Timeout           time.Duration
+}
+
+// AcquireOutcome captures the full daemon response for an acquire request.
+type AcquireOutcome struct {
+	Result      AcquireResult
+	Data        []byte
+	Token       string
+	HitSource   string
+	MissReason  string
+	DenyMessage string
+}
 
 type Client struct {
 	sockPath string
@@ -277,29 +300,46 @@ func (c *Client) AcquireWithQuery(key string, args []string, accountScope, defau
 }
 
 func (c *Client) AcquireWithQueryEx(key string, args []string, accountScope, defaultFormat, defaultVault string, timeout time.Duration) (AcquireResult, []byte, string, string, string, error) {
-	if timeout < 15*time.Second {
-		timeout = 15 * time.Second
-	}
-	resp, err := c.do(Request{
-		Op:            "acquire",
+	out, err := c.AcquireWithOptions(AcquireOptions{
 		Key:           key,
 		Args:          args,
 		AccountScope:  accountScope,
 		DefaultFormat: defaultFormat,
 		DefaultVault:  defaultVault,
+		Timeout:       timeout,
+	})
+	return out.Result, out.Data, out.Token, out.HitSource, out.MissReason, err
+}
+
+func (c *Client) AcquireWithOptions(opts AcquireOptions) (AcquireOutcome, error) {
+	timeout := opts.Timeout
+	if timeout < 15*time.Second {
+		timeout = 15 * time.Second
+	}
+	resp, err := c.do(Request{
+		Op:                "acquire",
+		Key:               opts.Key,
+		Args:              opts.Args,
+		AccountScope:      opts.AccountScope,
+		DefaultFormat:     opts.DefaultFormat,
+		DefaultVault:      opts.DefaultVault,
+		NonInteractive:    opts.NonInteractive,
+		AllowMissFallback: opts.AllowMissFallback,
 	}, timeout)
 	if err != nil {
-		return AcquireMiss, nil, "", "", "", err
+		return AcquireOutcome{Result: AcquireMiss}, err
 	}
 	switch resp.Status {
 	case "hit":
-		return AcquireHit, resp.Data, "", resp.HitSource, "", nil
+		return AcquireOutcome{Result: AcquireHit, Data: resp.Data, HitSource: resp.HitSource}, nil
 	case "miss":
-		return AcquireMiss, nil, resp.Token, "", resp.MissReason, nil
+		return AcquireOutcome{Result: AcquireMiss, Token: resp.Token, MissReason: resp.MissReason}, nil
+	case "deny":
+		return AcquireOutcome{Result: AcquireDenied, MissReason: resp.MissReason, DenyMessage: resp.DenyMessage}, nil
 	case "timeout":
-		return AcquireTimeout, nil, "", "", "", nil
+		return AcquireOutcome{Result: AcquireTimeout}, nil
 	default:
-		return AcquireMiss, nil, "", "", "", errors.New(resp.Error)
+		return AcquireOutcome{Result: AcquireMiss}, errors.New(resp.Error)
 	}
 }
 

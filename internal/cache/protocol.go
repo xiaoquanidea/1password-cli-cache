@@ -128,11 +128,13 @@ type Request struct {
 	ReconcileItems []vaultindex.ItemMeta       `json:"reconcile_items,omitempty"`
 	ReconcileVault string                      `json:"reconcile_vault,omitempty"`
 	ReconcileFull  bool                        `json:"reconcile_full,omitempty"`
-	Args           []string                    `json:"args,omitempty"`
-	AccountScope  string                      `json:"account_scope,omitempty"`
-	DefaultFormat string                      `json:"default_format,omitempty"`
-	DefaultVault  string                      `json:"default_vault,omitempty"`
-	Snapshot      *vaultindex.SnapshotPayload `json:"snapshot,omitempty"`
+	Args              []string                    `json:"args,omitempty"`
+	AccountScope      string                      `json:"account_scope,omitempty"`
+	DefaultFormat     string                      `json:"default_format,omitempty"`
+	DefaultVault      string                      `json:"default_vault,omitempty"`
+	NonInteractive    bool                        `json:"non_interactive,omitempty"`
+	AllowMissFallback bool                        `json:"allow_miss_fallback,omitempty"`
+	Snapshot          *vaultindex.SnapshotPayload `json:"snapshot,omitempty"`
 	Progress      *PreauthProgress            `json:"progress,omitempty"`
 	Preauth       *PreauthRequest             `json:"preauth,omitempty"`
 	AnalyticsDays int                         `json:"analytics_days,omitempty"`
@@ -144,8 +146,9 @@ type Response struct {
 	Error        string                      `json:"error,omitempty"`
 	Token        string                      `json:"token,omitempty"`
 	Data         []byte                      `json:"data,omitempty"`
-	HitSource    string                      `json:"hit_source,omitempty"`  // "snapshot" or "ondemand"
-	MissReason   string                      `json:"miss_reason,omitempty"` // non-sensitive reason snapshot did not match
+	HitSource    string                      `json:"hit_source,omitempty"`   // "snapshot" or "ondemand"
+	MissReason   string                      `json:"miss_reason,omitempty"`  // non-sensitive reason snapshot did not match
+	DenyMessage  string                      `json:"deny_message,omitempty"` // non-sensitive diagnostic error when Status == "deny"
 	Cleared      int                         `json:"cleared,omitempty"`
 	Deleted      bool                        `json:"deleted,omitempty"`
 	Stats        *DaemonStats                `json:"stats,omitempty"`
@@ -174,7 +177,7 @@ type ActivityEvent struct {
 	Caller     string `json:"caller"`
 	Command    string `json:"command"`
 	TargetHint string `json:"target_hint,omitempty"`
-	Outcome    string `json:"outcome"` // "hit", "miss", "clear", "delete"
+	Outcome    string `json:"outcome"` // "hit", "miss", "blocked", "preauth", "clear", "delete"
 	SizeBytes  int    `json:"size_bytes,omitempty"`
 	MissReason string `json:"miss_reason,omitempty"`
 }

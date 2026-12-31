@@ -139,6 +139,14 @@ func TestTieredListClassification(t *testing.T) {
 	if Analyze([]string{"read", "op://Personal/App/pass"}, nil).IsList {
 		t.Fatal("op read should be IsList=false")
 	}
+	dVault := Analyze([]string{"item", "list", "--vault", "BlueIce-Dev"}, nil)
+	if dVault.Action != ActionCacheable || dVault.TargetHint != "vault: BlueIce-Dev" {
+		t.Fatalf("expected item list --vault target hint, got action=%v hint=%q", dVault.Action, dVault.TargetHint)
+	}
+	dVaultEq := Analyze([]string{"item", "list", "--vault=Personal"}, nil)
+	if dVaultEq.TargetHint != "vault: Personal" {
+		t.Fatalf("expected item list --vault= target hint, got %q", dVaultEq.TargetHint)
+	}
 }
 
 func TestContainsOTPOutput(t *testing.T) {

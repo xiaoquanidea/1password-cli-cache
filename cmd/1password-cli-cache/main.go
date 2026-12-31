@@ -1897,6 +1897,7 @@ func runConfig(client *cache.Client, args []string) int {
 		fmt.Printf("analytics_enabled:%v\n", cfg.AnalyticsEnabled)
 		fmt.Printf("analytics_days:   %d\n", cfg.AnalyticsRetentionDays)
 		fmt.Printf("analytics_hints:  %v\n", cfg.AnalyticsRecordTargetHint)
+		fmt.Printf("miss_policy:      %s\n", cfg.SnapshotMissPolicy)
 		fmt.Printf("known_op_version: %s\n", cfg.KnownOpVersion)
 		fmt.Printf("warmup_items:     %d\n", len(cfg.WarmupItems))
 		return 0
@@ -1965,6 +1966,7 @@ func runConfig(client *cache.Client, args []string) int {
 		analyticsStr := fs.String("analytics", "", "enable or disable local SQLite usage analytics (true/false)")
 		analyticsRetentionDays := fs.Int("analytics-retention-days", -1, "detailed event retention in days (0 = forever, or 7..3650)")
 		analyticsHintsStr := fs.String("analytics-record-target-hint", "", "record non-sensitive item title / SSH host hint in analytics events (true/false)")
+		snapshotMissPolicyStr := fs.String("snapshot-miss-policy", "", "snapshot miss shield policy: agents (default), strict, or passthrough")
 
 		if err := fs.Parse(args[1:]); err != nil {
 			return 2
@@ -2108,6 +2110,14 @@ func runConfig(client *cache.Client, args []string) int {
 				return 2
 			}
 			cfg.AnalyticsRecordTargetHint = v
+		}
+		if *snapshotMissPolicyStr != "" {
+			p := strings.ToLower(strings.TrimSpace(*snapshotMissPolicyStr))
+			if p != config.SnapshotMissPolicyAgents && p != config.SnapshotMissPolicyStrict && p != config.SnapshotMissPolicyPassthrough {
+				fmt.Fprintf(os.Stderr, "invalid --snapshot-miss-policy %q (use agents, strict, or passthrough)\n", *snapshotMissPolicyStr)
+				return 2
+			}
+			cfg.SnapshotMissPolicy = p
 		}
 
 		if err := config.Save(cfg); err != nil {

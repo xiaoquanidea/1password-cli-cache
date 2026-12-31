@@ -37,10 +37,16 @@ type procSnapshot struct {
 	exactArgv bool
 }
 
+type cachedAgentFlag struct {
+	isAgent   bool
+	expiresAt time.Time
+}
+
 var (
 	callerCacheMu    sync.Mutex
 	callerCache      = make(map[int]cachedCaller)
 	sshCallerCache   = make(map[int]cachedSSHCaller)
+	agentCallerCache = make(map[int]cachedAgentFlag)
 )
 
 const (
@@ -543,6 +549,104 @@ func isShellName(lower string) bool {
 		return true
 	}
 	return false
+}
+
+// isAIAgentComm reports whether a process basename belongs to an AI coding agent or
+// automated agent runner (as opposed to interactive human terminal emulators like Terminal/iTerm2/Ghostty).
+func isAIAgentComm(lower string) bool {
+	switch {
+	case lower == "agy",
+		strings.Contains(lower, "antigravity"),
+		strings.Contains(lower, "claude"),
+		strings.Contains(lower, "codex"),
+		strings.Contains(lower, "grok"),
+		lower == "orca-provider-exec",
+		lower == "orca",
+		strings.Contains(lower, "orca-agent"),
+		strings.Contains(lower, "cursor"),
+		strings.Contains(lower, "windsurf"),
+		lower == "opencode",
+		lower == "aider",
+		strings.Contains(lower, "cline"),
+		strings.Contains(lower, "copilot"),
+		strings.HasSuffix(lower, "-mcp"),
+		strings.HasSuffix(lower, "_mcp"):
+		return true
+	}
+	return false
+}
+
+// isAgentProcessChainSnapshots inspects an ordered child->ancestor process chain and
+// reports whether the caller was spawned by an AI agent or automated runner.
+// Encountering a Go test binary (*.test) stops traversal so unit tests executed inside
+// an AI coding environment remain deterministic.
+func isAgentProcessChainSnapshots(chain []procSnapshot) bool {
+	for _, p := range chain {
+		comm := filepath.Base(strings.TrimPrefix(strings.TrimSpace(p.comm), "-"))
+		lower := strings.ToLower(comm)
+		if lower == "" {
+			continue
+		}
+		if strings.HasSuffix(lower, ".test") {
+			return false
+		}
+		if isAIAgentComm(lower) {
+			return true
+		}
+	}
+	return false
+}
+
+// isAgentProcessChain walks up the ancestor chain of pid (up to 16 levels) to determine
+// whether the request originated from an AI agent (even when wrapped in a PTY or nested scripts).
+func isAgentProcessChain(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	now := time.Now()
+	callerCacheMu.Lock()
+	if cc, ok := agentCallerCache[pid]; ok && now.Before(cc.expiresAt) {
+		callerCacheMu.Unlock()
+		return cc.isAgent
+	}
+	callerCacheMu.Unlock()
+
+	cur := pid
+	chain := make([]procSnapshot, 0, 16)
+	for depth := 0; depth < 16 && cur > 1; depth++ {
+		out, err := exec.Command("/bin/ps", "-ww", "-o", "ppid=,comm=", "-p", strconv.Itoa(cur)).Output()
+		if err != nil {
+			break
+		}
+		line := strings.TrimSpace(string(out))
+		if line == "" {
+			break
+		}
+		spIdx := strings.IndexAny(line, " \t")
+		if spIdx < 0 {
+			break
+		}
+		ppid, _ := strconv.Atoi(strings.TrimSpace(line[:spIdx]))
+		fullComm := strings.TrimSpace(line[spIdx+1:])
+		chain = append(chain, procSnapshot{comm: fullComm})
+		if ppid <= 1 || ppid == cur {
+			break
+		}
+		cur = ppid
+	}
+
+	isAgent := isAgentProcessChainSnapshots(chain)
+	callerCacheMu.Lock()
+	if len(agentCallerCache) > 256 {
+		for k, v := range agentCallerCache {
+			if !now.Before(v.expiresAt) {
+				delete(agentCallerCache, k)
+			}
+		}
+	}
+	agentCallerCache[pid] = cachedAgentFlag{isAgent: isAgent, expiresAt: now.Add(2 * time.Second)}
+	callerCacheMu.Unlock()
+	return isAgent
 }
 
 func isInterpreterName(lower string) bool {
