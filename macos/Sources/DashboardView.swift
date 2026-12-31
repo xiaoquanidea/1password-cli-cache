@@ -601,14 +601,9 @@ struct DashboardView: View {
 
     private func sidebarBadgeText(for tab: DashboardTab) -> String? {
         switch tab {
-        case .overview:
-            return todayHitRateHasData ? "\(todayHitRateNumber)%" : nil
-        case .activity:
-            let todayTotal = (service.status?.todayHits ?? 0) + (service.status?.todayMisses ?? 0)
-            return todayTotal > 0 ? "\(todayTotal)" : nil
         case .cache:
             return service.totalCachedCount > 0 ? "\(service.totalCachedCount)" : nil
-        case .analytics, .settings:
+        case .overview, .activity, .analytics, .settings:
             return nil
         }
     }
