@@ -353,23 +353,48 @@ struct DashboardView: View {
         }
     }
 
+    private static let cachedAppBrandIcon: NSImage? = {
+        Bundle.main.image(forResource: "AppIcon")
+    }()
+
     private var sidebarBrandHeader: some View {
-        HStack(spacing: 9) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [Color(red: 0.15, green: 0.58, blue: 1.0), Color(red: 0.0, green: 0.42, blue: 0.92)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
+        HStack(spacing: 8) {
+            if let appIcon = Self.cachedAppBrandIcon {
+                Image(nsImage: appIcon)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 30, height: 30)
+                    .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.10), radius: 2.5, x: 0, y: 1)
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [Color(white: 0.96), Color(white: 0.86)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
                         )
-                    )
-                    .shadow(color: Color.accentColor.opacity(0.28), radius: 4, x: 0, y: 2)
-                Image(systemName: "key.fill")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white)
+                    Circle()
+                        .strokeBorder(Color.accentColor.opacity(0.30), lineWidth: 1.6)
+                        .padding(4)
+                    Circle()
+                        .fill(
+                            LinearGradient(
+                                colors: [Color(red: 0.10, green: 0.45, blue: 0.96), Color(red: 0.04, green: 0.28, blue: 0.72)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .padding(6.5)
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(.white)
+                }
+                .frame(width: 26, height: 26)
+                .shadow(color: Color.black.opacity(0.12), radius: 2.5, x: 0, y: 1)
             }
-            .frame(width: 26, height: 26)
 
             VStack(alignment: .leading, spacing: 1.5) {
                 Text("1Password Cache")

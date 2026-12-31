@@ -40,44 +40,21 @@ enum MenuBarIconRenderer {
 
             let black = NSColor.black
 
-            func shieldPath(inset: CGFloat = 0) -> CGMutablePath {
-                // Crisp Apple-style geometric security shield centered in 18x18 canvas
+            func circlePath(radius: CGFloat) -> CGMutablePath {
                 let p = CGMutablePath()
-                let topY: CGFloat = 1.65 + inset
-                let shoulderY: CGFloat = 4.05 + inset * 0.7
-                let leftX: CGFloat = 2.85 + inset
-                let rightX: CGFloat = 15.15 - inset
-                let midX: CGFloat = 9.0
-                let curveStartY: CGFloat = 8.95
-                let bottomY: CGFloat = 16.45 - inset
-
-                p.move(to: CGPoint(x: midX, y: topY))
-                p.addLine(to: CGPoint(x: rightX, y: shoulderY))
-                p.addLine(to: CGPoint(x: rightX, y: curveStartY))
-                p.addCurve(
-                    to: CGPoint(x: midX, y: bottomY),
-                    control1: CGPoint(x: rightX, y: 12.65 - inset * 0.4),
-                    control2: CGPoint(x: 12.15 - inset * 0.3, y: 15.35 - inset * 0.6)
-                )
-                p.addCurve(
-                    to: CGPoint(x: leftX, y: curveStartY),
-                    control1: CGPoint(x: 5.85 + inset * 0.3, y: 15.35 - inset * 0.6),
-                    control2: CGPoint(x: leftX, y: 12.65 - inset * 0.4)
-                )
-                p.addLine(to: CGPoint(x: leftX, y: shoulderY))
-                p.closeSubpath()
+                p.addEllipse(in: CGRect(x: 9.0 - radius, y: 9.0 - radius, width: radius * 2.0, height: radius * 2.0))
                 return p
             }
 
             func keyholePath() -> CGMutablePath {
-                // Crisp minimal geometric keyhole centered inside the shield
+                // Crisp minimal geometric keyhole centered inside the vault ring
                 let p = CGMutablePath()
-                let headCenter = CGPoint(x: 9.0, y: 7.55)
-                let headR: CGFloat = 1.82
-                let stemHalfBot: CGFloat = 1.15
-                let stemTopY: CGFloat = 8.65
-                let stemBotY: CGFloat = 11.95
-                let botCornerR: CGFloat = 0.78
+                let headCenter = CGPoint(x: 9.0, y: 7.65)
+                let headR: CGFloat = 1.65
+                let stemHalfBot: CGFloat = 1.18
+                let stemTopY: CGFloat = 8.95
+                let stemBotY: CGFloat = 12.0
+                let botCornerR: CGFloat = 0.55
 
                 let startAngle = asin(min(max((stemTopY - headCenter.y) / headR, -1), 1))
                 p.addArc(
@@ -103,20 +80,29 @@ enum MenuBarIconRenderer {
 
             switch state {
             case .preauthActive:
-                // Solid shield emblem with crisp punched-out keyhole (even-odd rule)
-                let combined = CGMutablePath()
-                combined.addPath(shieldPath(inset: 0))
-                combined.addPath(keyholePath())
+                // Outer vault ring + solid vault core with punched-out keyhole (matches Dock AppIcon)
+                ctx.setStrokeColor(black.cgColor)
+                ctx.setLineWidth(1.3)
+                ctx.addPath(circlePath(radius: 7.45))
+                ctx.strokePath()
+
+                let core = CGMutablePath()
+                core.addPath(circlePath(radius: 5.3))
+                core.addPath(keyholePath())
                 ctx.setFillColor(black.cgColor)
-                ctx.addPath(combined)
+                ctx.addPath(core)
                 ctx.fillPath(using: .evenOdd)
 
             case .running:
-                // Crisp outline shield + solid keyhole
+                // Concentric vault rings + solid keyhole
                 ctx.setStrokeColor(black.cgColor)
-                ctx.setLineWidth(1.6)
-                ctx.setLineJoin(.round)
-                ctx.addPath(shieldPath(inset: 0.65))
+                ctx.setLineWidth(1.45)
+                ctx.addPath(circlePath(radius: 7.45))
+                ctx.strokePath()
+
+                ctx.setStrokeColor(black.withAlphaComponent(0.45).cgColor)
+                ctx.setLineWidth(0.95)
+                ctx.addPath(circlePath(radius: 4.95))
                 ctx.strokePath()
 
                 ctx.setFillColor(black.cgColor)
@@ -124,12 +110,11 @@ enum MenuBarIconRenderer {
                 ctx.fillPath()
 
             case .standby:
-                // Quieter outline shield + subtle keyhole
-                let muted = black.withAlphaComponent(0.56)
+                // Quieter single vault ring + subtle keyhole
+                let muted = black.withAlphaComponent(0.55)
                 ctx.setStrokeColor(muted.cgColor)
-                ctx.setLineWidth(1.45)
-                ctx.setLineJoin(.round)
-                ctx.addPath(shieldPath(inset: 0.65))
+                ctx.setLineWidth(1.4)
+                ctx.addPath(circlePath(radius: 7.45))
                 ctx.strokePath()
 
                 ctx.setFillColor(muted.cgColor)
@@ -137,12 +122,15 @@ enum MenuBarIconRenderer {
                 ctx.fillPath()
 
             case .paused:
-                // Muted shield outline with crisp diagonal slash
+                // Muted vault ring + keyhole with crisp diagonal slash
                 ctx.setStrokeColor(black.withAlphaComponent(0.42).cgColor)
-                ctx.setLineWidth(1.45)
-                ctx.setLineJoin(.round)
-                ctx.addPath(shieldPath(inset: 0.65))
+                ctx.setLineWidth(1.4)
+                ctx.addPath(circlePath(radius: 7.45))
                 ctx.strokePath()
+
+                ctx.setFillColor(black.withAlphaComponent(0.35).cgColor)
+                ctx.addPath(keyholePath())
+                ctx.fillPath()
 
                 ctx.setStrokeColor(black.cgColor)
                 ctx.setLineWidth(1.65)
@@ -152,11 +140,10 @@ enum MenuBarIconRenderer {
                 ctx.strokePath()
 
             case .opVersionChanged, .attentionNeeded:
-                // Outline shield + keyhole + crisp top-right notification/attention dot
+                // Vault ring + keyhole + crisp top-right attention dot
                 ctx.setStrokeColor(black.cgColor)
-                ctx.setLineWidth(1.55)
-                ctx.setLineJoin(.round)
-                ctx.addPath(shieldPath(inset: 0.65))
+                ctx.setLineWidth(1.45)
+                ctx.addPath(circlePath(radius: 7.45))
                 ctx.strokePath()
 
                 ctx.setFillColor(black.cgColor)
@@ -166,12 +153,12 @@ enum MenuBarIconRenderer {
                 // Clear small halo around notification dot so it reads cleanly
                 ctx.saveGState()
                 ctx.setBlendMode(.clear)
-                ctx.addEllipse(in: CGRect(x: 11.7, y: 1.0, width: 5.5, height: 5.5))
+                ctx.addEllipse(in: CGRect(x: 11.3, y: 0.7, width: 6.0, height: 6.0))
                 ctx.fillPath()
                 ctx.restoreGState()
 
                 ctx.setFillColor(black.cgColor)
-                ctx.addEllipse(in: CGRect(x: 12.45, y: 1.75, width: 4.0, height: 4.0))
+                ctx.addEllipse(in: CGRect(x: 12.3, y: 1.7, width: 4.0, height: 4.0))
                 ctx.fillPath()
             }
 
