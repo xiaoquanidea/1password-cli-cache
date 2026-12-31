@@ -420,28 +420,7 @@ struct DashboardView: View {
         let isSnapActive = snap?.active == true
 
         return VStack(alignment: .leading, spacing: 8) {
-            if let snap, isSnapActive {
-                let isExpiring = snap.remainingSeconds > 0 && snap.remainingSeconds <= 900
-                let total = max(Double(snap.ttlSeconds), 1.0)
-                let ratio = min(max(Double(snap.remainingSeconds) / total, 0.0), 1.0)
-                let rem = formatShortDuration(snap.remainingSeconds)
-
-                HStack(spacing: 6) {
-                    LiveStatusDot(color: isExpiring ? .orange : .green, size: 7)
-                    Text(service.t("提前授权中", "Pre-Auth Active"))
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Text(service.t("剩 \(rem)", "\(rem) left"))
-                        .font(.system(size: 10.5, weight: .medium))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-
-                luminousProgressBar(ratio: ratio, tint: isExpiring ? .orange : .accentColor)
-            } else if let prog = service.status?.preauthProgress, prog.running {
+            if let prog = service.status?.preauthProgress, prog.running {
                 HStack(spacing: 6) {
                     ProgressView()
                         .controlSize(.mini)
@@ -449,17 +428,42 @@ struct DashboardView: View {
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                     Spacer(minLength: 4)
                     if prog.total > 0 {
                         Text("\(prog.loaded)/\(prog.total)")
                             .font(.system(size: 10.5, weight: .medium))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                 }
 
                 let ratio = prog.total > 0 ? min(Double(prog.loaded) / Double(max(prog.total, 1)), 1.0) : 0.18
                 luminousProgressBar(ratio: ratio, tint: .accentColor)
+            } else if let snap, isSnapActive {
+                let isExpiring = snap.remainingSeconds > 0 && snap.remainingSeconds <= 900
+                let total = max(Double(snap.ttlSeconds), 1.0)
+                let ratio = min(max(Double(snap.remainingSeconds) / total, 0.0), 1.0)
+                let rem = formatShortDuration(snap.remainingSeconds)
+
+                HStack(spacing: 6) {
+                    LiveStatusDot(color: isExpiring ? .orange : .green, size: 7)
+                    Text(service.t("提前授权中", "Pre-Auth"))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    Spacer(minLength: 4)
+                    Text(service.t("剩 \(rem)", "\(rem) left"))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                }
+
+                luminousProgressBar(ratio: ratio, tint: isExpiring ? .orange : .accentColor)
             } else {
                 let isPaused = !service.config.enabled
                 HStack(spacing: 6) {
@@ -468,6 +472,7 @@ struct DashboardView: View {
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                     Spacer(minLength: 4)
                     Text(service.t("\(service.totalCachedCount) 条", "\(service.totalCachedCount)"))
                         .font(.system(size: 10.5, weight: .medium))
@@ -478,7 +483,7 @@ struct DashboardView: View {
 
                 Text(isPaused
                      ? service.t("暂停期间所有请求直连 1Password", "Requests pass directly to 1Password")
-                     : service.t("点击右上角按 1 次指纹载入凭据", "Use Pre-Authorize at top right to load"))
+                     : service.t("在概览右上角按 1 次指纹载入凭据", "Use Pre-Authorize in Overview to load"))
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
@@ -549,15 +554,17 @@ struct DashboardView: View {
 
     private func sidebarScopeMetricValue(snap: SnapshotSummary?) -> String {
         if let snap, !snap.scopeLabel.isEmpty {
-            let raw = snap.scopeLabel.lowercased()
-            if raw.contains("dev") || raw.contains("仅开发") {
+            // Strip any appended " · 库:<vault>" / " · 标签:<tags>" suffixes before matching the base scope label
+            // produced by Go vaultindex ("工作与开发全量…" / "纯开发运维…" / "全量非金融条目…").
+            let base = (snap.scopeLabel.components(separatedBy: " · ").first ?? snap.scopeLabel).lowercased()
+            if base.contains("工作") || base.contains("work") {
+                return service.t("常用工作", "Work")
+            }
+            if base.contains("纯开发") || base.contains("仅开发") || base.contains("dev") {
                 return service.t("仅开发", "Dev Only")
             }
-            if raw.contains("全部") || raw.contains("all") {
+            if base.contains("全量非金融") || base.contains("全部") || base.contains("all") {
                 return service.t("全部非金融", "All Safe")
-            }
-            if raw.contains("工作") || raw.contains("work") {
-                return service.t("常用工作", "Work")
             }
         }
         switch service.config.preauthScope {
@@ -2139,7 +2146,7 @@ struct DashboardView: View {
                             selectedTab = .cache
                         }
                     } label: {
-                        Label(service.t("在「已缓存」中查看", "Show in Cached"), systemImage: "magnifyingglass")
+                        Label(service.t("在「已缓存条目」中查看", "Show in Cached Items"), systemImage: "magnifyingglass")
                             .font(.system(size: 13, weight: .medium))
                     }
                     .modifier(TahoeRegularButtonModifier())
