@@ -14,7 +14,7 @@ import (
 	"github.com/xiaoquanidea/1password-cli-cache/internal/vaultindex"
 )
 
-var DaemonVersion = "0.9.27"
+var DaemonVersion = "0.9.28"
 
 const (
 	ProtocolVersion = 4
