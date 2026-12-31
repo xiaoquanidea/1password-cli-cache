@@ -24,6 +24,11 @@ const (
 	DefaultSSHAgentMode           = "match"       // "match" (OpenSSH Match exec) or "direct" (Host * compatible with tssh)
 	DefaultAnalyticsRetentionDays = 90            // 90d detailed events; daily_stats kept forever
 
+	SnapshotMissPolicyAgents      = "agents"      // fast-fail authoritative snapshot misses for AI agents / non-TTY callers
+	SnapshotMissPolicyStrict      = "strict"      // fast-fail authoritative snapshot misses for all callers
+	SnapshotMissPolicyPassthrough = "passthrough" // always fall back to official op on snapshot miss
+	DefaultSnapshotMissPolicy     = SnapshotMissPolicyAgents
+
 	MinTTLSeconds             = 60
 	MaxTTLSeconds             = 7 * 24 * 3600 // 7d unified max cache duration
 	MaxPreauthTTLSeconds      = 7 * 24 * 3600 // 7d for long-running unattended tasks
@@ -68,6 +73,7 @@ type Config struct {
 	AnalyticsEnabled          bool         `json:"analytics_enabled"`
 	AnalyticsRetentionDays    int          `json:"analytics_retention_days"`
 	AnalyticsRecordTargetHint bool         `json:"analytics_record_target_hint"`
+	SnapshotMissPolicy        string       `json:"snapshot_miss_policy,omitempty"`
 	KnownOpVersion            string       `json:"known_op_version,omitempty"`
 	WarmupItems               []WarmupItem `json:"warmup_items,omitempty"`
 }
@@ -91,6 +97,7 @@ func Default() Config {
 		AnalyticsEnabled:          true,
 		AnalyticsRetentionDays:    DefaultAnalyticsRetentionDays,
 		AnalyticsRecordTargetHint: true,
+		SnapshotMissPolicy:        DefaultSnapshotMissPolicy,
 		WarmupItems:               []WarmupItem{},
 	}
 }
@@ -180,6 +187,11 @@ func (c Config) Validate() error {
 	if c.AnalyticsRetentionDays != 0 && (c.AnalyticsRetentionDays < MinAnalyticsRetentionDays || c.AnalyticsRetentionDays > MaxAnalyticsRetentionDays) {
 		return fmt.Errorf("analytics_retention_days must be 0 (forever) or between %d and %d", MinAnalyticsRetentionDays, MaxAnalyticsRetentionDays)
 	}
+	switch strings.ToLower(strings.TrimSpace(c.SnapshotMissPolicy)) {
+	case "", SnapshotMissPolicyAgents, SnapshotMissPolicyStrict, SnapshotMissPolicyPassthrough:
+	default:
+		return fmt.Errorf("snapshot_miss_policy must be one of agents, strict, passthrough (got %q)", c.SnapshotMissPolicy)
+	}
 	return nil
 }
 
@@ -238,6 +250,14 @@ func (c Config) Clamp() Config {
 		c.AnalyticsRetentionDays = MinAnalyticsRetentionDays
 	} else if c.AnalyticsRetentionDays > MaxAnalyticsRetentionDays {
 		c.AnalyticsRetentionDays = MaxAnalyticsRetentionDays
+	}
+	switch strings.ToLower(strings.TrimSpace(c.SnapshotMissPolicy)) {
+	case SnapshotMissPolicyStrict:
+		c.SnapshotMissPolicy = SnapshotMissPolicyStrict
+	case SnapshotMissPolicyPassthrough:
+		c.SnapshotMissPolicy = SnapshotMissPolicyPassthrough
+	default:
+		c.SnapshotMissPolicy = DefaultSnapshotMissPolicy
 	}
 	return c
 }

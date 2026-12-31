@@ -550,11 +550,18 @@ class Runner:
             # 5. Security & Compatibility fallbacks (MUST hit real op & NEVER cache sensitive categories!)
             def t_fallbacks():
                 self.reset_fake_log()
-                # Excluded Credit Card (JSON & human-readable) -> MUST hit real op EVERY time (never cached on-demand!)
+                # Under default `agents` miss policy, non-TTY blind probes for items outside snapshot
+                # fast-fail locally without touching real op; explicit OP_CACHE_ALLOW_MISS_FALLBACK=1
+                # still reaches real op and MUST NEVER cache sensitive categories on-demand!
+                p_shielded = self.op(["item", "get", "Visa Card", "--format", "json"])
+                assert p_shielded.returncode != 0 and len(self.fake_calls()) == 0, (
+                    f"expected default agents policy to shield non-TTY miss: rc={p_shielded.returncode} calls={self.fake_calls()}"
+                )
+                # Excluded Credit Card (JSON & human-readable) with fallback enabled -> MUST hit real op EVERY time (never cached on-demand!)
                 for _ in range(2):
-                    p1 = self.op(["item", "get", "Visa Card", "--format", "json"])
+                    p1 = self.op(["item", "get", "Visa Card", "--format", "json"], extra_env={"OP_CACHE_ALLOW_MISS_FALLBACK": "1"})
                     assert p1.returncode == 0 and "4111-1111" in p1.stdout
-                    p1h = self.op(["item", "get", "Visa Card"])
+                    p1h = self.op(["item", "get", "Visa Card"], extra_env={"OP_CACHE_ALLOW_MISS_FALLBACK": "1"})
                     assert p1h.returncode == 0 and "CREDIT_CARD" in p1h.stdout
                 # Excluded category list -> MUST hit real op EVERY time (never cached on-demand!)
                 for _ in range(2):
@@ -828,8 +835,15 @@ class Runner:
 
                 # Simulate 1Password changes: +1 new item, 1 edited item (GitLab v2), -1 deleted item (Prod DB)
                 self.set_fake_opts(add_new_item=True, bump_gitlab=True, drop_db=True)
-                # Reading an uncached new item while snapshot is active must flag new_items_detected=1!
-                p_miss_new = self.op(["item", "get", "New API Key", "--format", "json"])
+                # Under default `agents` policy, non-TTY read of unsynced item is fast-failed with 0 upstream calls
+                self.reset_fake_log()
+                p_blocked_new = self.op(["item", "get", "New API Key", "--format", "json"])
+                assert p_blocked_new.returncode != 0 and len(self.fake_calls()) == 0
+                # With explicit miss fallback, reading an uncached new item flags new_items_detected=1!
+                p_miss_new = self.op(
+                    ["item", "get", "New API Key", "--format", "json"],
+                    extra_env={"OP_CACHE_ALLOW_MISS_FALLBACK": "1"},
+                )
                 assert p_miss_new.returncode == 0 and "ak-fresh-777" in p_miss_new.stdout
                 st_det, _ = self.status_json(fast=True)
                 assert st_det["snapshot"].get("new_items_detected", 0) == 1, f"expected new_items_detected=1, got {st_det['snapshot']}"
@@ -941,6 +955,47 @@ class Runner:
                 self.set_fake_opts()
                 return f"op_readiness=OK missing-op=fast stderr={dt_stderr:.2f}s detach={dt_det:.2f}s tty={dt_tty:.2f}s"
             self.check("1Password readiness preflight & interactive-prompt stall guard (stderr + /dev/tty)", t_readiness_and_prompt_guard)
+
+            # 14b. Snapshot Miss Shield E2E (unknown_vault, fuzzy item_not_found, field_not_found, policy switching)
+            def t_snapshot_miss_shield():
+                self.set_fake_opts()
+                p_pre = self.cli(["preauth", "--scope=work", "--ttl=4h", "--keep-on-lock=true"])
+                assert p_pre.returncode == 0, p_pre.stderr
+                st0, _ = self.status_json(fast=True)
+                assert st0["config"].get("snapshot_miss_policy") == "agents", f"bad default policy: {st0['config']}"
+                misses0 = st0["misses"]
+                self.reset_fake_log()
+
+                # 1) Blind vault guess -> 0 real op calls + available vaults hint
+                pv = self.op(["item", "list", "--vault", "BlueIce-Dev"])
+                assert pv.returncode == 1, f"expected exit 1, got {pv.returncode}"
+                assert "Personal" in pv.stderr and "OP_NO_CACHE=1" in pv.stderr, f"unexpected stderr: {pv.stderr!r}"
+
+                # 2) Fuzzy typo item title -> 0 real op calls + similar title hint without secret value
+                pt = self.op(["read", "op://Personal/Prod-DB/password"])
+                assert pt.returncode == 1, f"expected exit 1, got {pt.returncode}"
+                assert "Prod DB" in pt.stderr and "db-pass-99" not in pt.stderr, f"unexpected stderr: {pt.stderr!r}"
+
+                # 3) Missing field on cached item -> 0 real op calls
+                pf = self.op(["read", "op://Personal/GitLab/nonexistent_field"])
+                assert pf.returncode == 1, f"expected exit 1, got {pf.returncode}"
+                assert "s3cr3t-pass!" not in pf.stderr, f"secret leaked in stderr: {pf.stderr!r}"
+                assert len(self.fake_calls()) == 0, f"real op should not be called when shielded: {self.fake_calls()}"
+
+                st1, _ = self.status_json(fast=True)
+                assert st1["misses"] == misses0, f"blocked events must not inflate misses: {misses0} -> {st1['misses']}"
+                blocked_evs = [e for e in st1["recent_events"] if e["outcome"] == "blocked"]
+                assert len(blocked_evs) >= 3, f"expected >=3 blocked events: {st1['recent_events'][:6]}"
+
+                # 4) Switching to passthrough allows non-TTY fallback; restoring agents persists cleanly
+                pc1 = self.cli(["config", "set", "--snapshot-miss-policy=passthrough"])
+                assert pc1.returncode == 0, pc1.stderr
+                p_pass = self.op(["item", "list", "--vault", "BlueIce-Dev"])
+                assert len(self.fake_calls()) >= 1, f"passthrough policy should call real op, rc={p_pass.returncode}"
+                pc2 = self.cli(["config", "set", "--snapshot-miss-policy=agents"])
+                assert pc2.returncode == 0, pc2.stderr
+                return f"3/3 blind misses blocked (0 upstream, misses unchanged={misses0}) + policy toggle OK"
+            self.check("Snapshot Miss Shield E2E (unknown_vault + fuzzy title + field_not_found + policy toggle)", t_snapshot_miss_shield)
 
             # 15. Persistent SQLite analytics report + cross-restart hydration
             def t_analytics_and_restart_stop():

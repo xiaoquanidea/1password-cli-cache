@@ -29,11 +29,12 @@ type Options struct {
 	Stdin   io.Reader
 	Stdout  io.Writer
 	Stderr  io.Writer
-	Client  *cache.Client
-	Config  *config.Config
-	TTL     time.Duration
-	UseExec bool
-	Debug   bool
+	Client         *cache.Client
+	Config         *config.Config
+	TTL            time.Duration
+	UseExec        bool
+	Debug          bool
+	NonInteractive *bool // optional override for TTY detection in tests
 }
 
 // Run executes an `op` command according to classification rules and returns the exit code.
@@ -240,15 +241,31 @@ func runCacheable(opts Options, cfg config.Config, decision classify.Decision) i
 	if bypassReason == "" {
 		queryArgs = opts.Args
 	}
-	res, data, token, hitSource, missReason, err := opts.Client.AcquireWithQueryEx(
-		key, queryArgs, acctScope, envFormat, envVault, cfg.InflightTimeout()+10*time.Second,
-	)
+	nonInteractive := false
+	if opts.NonInteractive != nil {
+		nonInteractive = *opts.NonInteractive
+	} else if f, ok := opts.Stdin.(*os.File); ok {
+		nonInteractive = !IsTerminal(f)
+	}
+	allowMissFallback := isTruthyEnv(opts.Env, "OP_CACHE_ALLOW_MISS_FALLBACK")
+
+	acq, err := opts.Client.AcquireWithOptions(cache.AcquireOptions{
+		Key:               key,
+		Args:              queryArgs,
+		AccountScope:      acctScope,
+		DefaultFormat:     envFormat,
+		DefaultVault:      envVault,
+		NonInteractive:    nonInteractive,
+		AllowMissFallback: allowMissFallback,
+		Timeout:           cfg.InflightTimeout() + 10*time.Second,
+	})
 	if err != nil {
 		if opts.Debug {
 			fmt.Fprintf(opts.Stderr, "[1password-cli-cache] acquire error (%v), falling back to real op\n", err)
 		}
 		return runPassthrough(opts)
 	}
+	res, data, token, hitSource, missReason := acq.Result, acq.Data, acq.Token, acq.HitSource, acq.MissReason
 
 	if res == cache.AcquireHit {
 		if opts.Debug {
@@ -267,6 +284,18 @@ func runCacheable(opts Options, cfg config.Config, decision classify.Decision) i
 			return 1
 		}
 		return 0
+	}
+
+	if res == cache.AcquireDenied {
+		if opts.Debug {
+			fmt.Fprintf(opts.Stderr, "[1password-cli-cache] blocked authoritative snapshot miss (reason=%s) -> fast-fail without calling real op\n", missReason)
+		}
+		msg := strings.TrimSpace(acq.DenyMessage)
+		if msg == "" {
+			msg = "[ERROR] 1password-cli-cache: requested target not found in active pre-auth snapshot. Pass OP_NO_CACHE=1 to query 1Password directly."
+		}
+		fmt.Fprintln(opts.Stderr, msg)
+		return 1
 	}
 
 	if res == cache.AcquireTimeout {

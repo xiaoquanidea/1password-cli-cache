@@ -33,6 +33,7 @@ func TestDefaultLoadSaveRoundtrip(t *testing.T) {
 		PreauthTTLSeconds:      28800,
 		PreauthKeepOnLock:      false,
 		SSHAgentMode:           "direct",
+		SnapshotMissPolicy:     SnapshotMissPolicyStrict,
 		KnownOpVersion:         "2.43.0",
 		WarmupItems: []WarmupItem{
 			{ID: "w-1", Label: "Vaults", Args: []string{"vault", "list"}, Enabled: true},
@@ -116,6 +117,30 @@ func TestUserHomeDirBypassesHomebrewSandbox(t *testing.T) {
 	}
 	if got == "" || got == "/opt/homebrew/var/homebrew/sandbox/cask-abc123/home" {
 		t.Fatalf("expected real user home dir instead of sandbox temp home, got %q", got)
+	}
+}
+
+func TestSnapshotMissPolicyValidationAndClamp(t *testing.T) {
+	c := Default()
+	if c.SnapshotMissPolicy != SnapshotMissPolicyAgents {
+		t.Fatalf("default snapshot_miss_policy = %q, want %q", c.SnapshotMissPolicy, SnapshotMissPolicyAgents)
+	}
+	for _, valid := range []string{"", "agents", "strict", "passthrough", "STRICT"} {
+		c.SnapshotMissPolicy = valid
+		if err := c.Validate(); err != nil {
+			t.Fatalf("expected policy %q to be valid, got %v", valid, err)
+		}
+	}
+	c.SnapshotMissPolicy = "invalid-mode"
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected invalid snapshot_miss_policy to fail validation")
+	}
+	if clamped := c.Clamp(); clamped.SnapshotMissPolicy != SnapshotMissPolicyAgents {
+		t.Fatalf("Clamp() invalid policy = %q, want %q", clamped.SnapshotMissPolicy, SnapshotMissPolicyAgents)
+	}
+	c.SnapshotMissPolicy = " STRICT "
+	if clamped := c.Clamp(); clamped.SnapshotMissPolicy != SnapshotMissPolicyStrict {
+		t.Fatalf("Clamp() normalized policy = %q, want %q", clamped.SnapshotMissPolicy, SnapshotMissPolicyStrict)
 	}
 }
 

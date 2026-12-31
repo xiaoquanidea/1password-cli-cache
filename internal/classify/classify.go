@@ -402,6 +402,7 @@ func Analyze(args []string, env []string) Decision {
 	var targets []string
 	var afterDoubleDash bool
 	var hasMeFlag bool
+	var vaultFlag string
 	for i := restStart; i < len(args); i++ {
 		arg := args[i]
 		if afterDoubleDash {
@@ -451,6 +452,9 @@ func Analyze(args []string, env []string) Decision {
 					i++
 					val = args[i]
 				}
+				if name == "--vault" {
+					vaultFlag = strings.TrimSpace(val)
+				}
 				if name == "--fields" && isOTPFieldValue(val) {
 					return Decision{Action: ActionPassthrough, CmdKey: cmdKey, Summary: "op " + cmdKey}
 				}
@@ -495,7 +499,14 @@ func Analyze(args []string, env []string) Decision {
 	case "account get":
 		return Decision{Action: ActionCacheable, CmdKey: cmdKey, IsList: false, Summary: "op account get"}
 
-	case "item list", "vault list", "user list", "group list", "account list", "whoami":
+	case "item list":
+		hint := ""
+		if vaultFlag != "" {
+			hint = "vault: " + vaultFlag
+		}
+		return Decision{Action: ActionCacheable, CmdKey: cmdKey, IsList: true, Summary: "op " + cmdKey, TargetHint: hint}
+
+	case "vault list", "user list", "group list", "account list", "whoami":
 		return Decision{Action: ActionCacheable, CmdKey: cmdKey, IsList: true, Summary: "op " + cmdKey}
 	}
 
@@ -725,7 +736,8 @@ func absOrRaw(p string) string {
 func isWrapperEnvKey(k string) bool {
 	switch k {
 	case "OP_NO_CACHE", "OP_CACHE_DISABLE", "OP_CACHE_TTL", "OP_CACHE_SOCK",
-		"OP_CACHE_DEBUG", "OP_CACHE_CONFIG", "OP_CACHE_INTERNAL_MODE", "OP_CACHE_ACTIVE", "OP_REAL_BIN":
+		"OP_CACHE_DEBUG", "OP_CACHE_CONFIG", "OP_CACHE_INTERNAL_MODE", "OP_CACHE_ACTIVE",
+		"OP_CACHE_ALLOW_MISS_FALLBACK", "OP_REAL_BIN":
 		return true
 	}
 	return false

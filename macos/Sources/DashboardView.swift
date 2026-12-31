@@ -1922,11 +1922,12 @@ struct DashboardView: View {
                     options: [
                         ("all", service.t("全部", "All")),
                         ("miss", service.t("弹指纹", "Touch ID")),
+                        ("blocked", service.t("已拦截", "Blocked")),
                         ("hit", service.t("免弹窗", "Cached")),
                         ("clear", service.t("清空记录", "Cleared")),
                     ]
                 )
-                .frame(width: service.isEnglish ? 324 : 304)
+                .frame(width: service.isEnglish ? 392 : 368)
 
                 if let hour = activityHourFilter {
                     HStack(spacing: 5) {
@@ -2008,6 +2009,7 @@ struct DashboardView: View {
             }
             switch activityFilter {
             case "miss": if ev.outcome != "miss" && ev.outcome != "preauth" { return false }
+            case "blocked": if ev.outcome != "blocked" { return false }
             case "hit": if ev.outcome != "hit" { return false }
             case "clear": if ev.outcome != "clear" && ev.outcome != "delete" && ev.outcome != "keep" { return false }
             default: break
@@ -2017,6 +2019,10 @@ struct DashboardView: View {
                 || ev.command.lowercased().contains(q)
                 || friendlyCommandName(ev.command).lowercased().contains(q)
                 || ev.targetHint.lowercased().contains(q)
+                || ev.outcome.lowercased().contains(q)
+                || outcomeMeta(ev.outcome).0.lowercased().contains(q)
+                || ev.missReason.lowercased().contains(q)
+                || friendlyMissReason(ev.missReason).lowercased().contains(q)
         }
     }
 
@@ -2115,9 +2121,14 @@ struct DashboardView: View {
                     insetDivider
                     sheetKeyValueRow(label: service.t("目标对象", "Target"), value: service.localizeDaemonText(ev.targetHint))
                 }
-                if ev.outcome == "miss" && !ev.missReason.isEmpty {
+                if (ev.outcome == "miss" || ev.outcome == "blocked") && !ev.missReason.isEmpty {
                     insetDivider
-                    sheetKeyValueRow(label: service.t("未命中原因", "Miss Reason"), value: friendlyMissReason(ev.missReason))
+                    sheetKeyValueRow(
+                        label: ev.outcome == "blocked"
+                            ? service.t("拦截原因", "Block Reason")
+                            : service.t("未命中原因", "Miss Reason"),
+                        value: friendlyMissReason(ev.missReason)
+                    )
                 }
                 if ev.sizeBytes > 0 {
                     insetDivider
@@ -3190,6 +3201,43 @@ struct DashboardView: View {
                                     ]
                                 )
                                 .frame(width: 216)
+                            }
+
+                            insetDivider
+
+                            settingsRow(
+                                title: service.t("查不到时防弹指纹", "Miss Protection"),
+                                subtitle: snapshotMissPolicySubtitle,
+                                hint: service.t(
+                                    "提前授权生效期间，当查询的保险库、条目名或字段名在快照中不存在时的处理策略：\n• AI 与后台（推荐）：AI（Orca / Claude / Codex / Cursor 等）或后台脚本猜错名字时，直接本地拦截并提示正确名称，不弹 Touch ID；你自己打开终端手动敲 op 命令仍正常回源。\n• 全部拦截：所有调用方查不到均本地报错，不弹指纹（查刚新建条目可点同步或加 OP_NO_CACHE=1）。\n• 放行回源：保持旧行为，查不到时一律交由官方 op 验证。",
+                                    "How to handle unknown vaults, items, or fields while a complete Pre-Auth snapshot is active:\n• AI & Background (Recommended): Fast-fails for AI agents (Orca / Claude / Codex / Cursor) and non-TTY scripts with helpful name hints and zero Touch ID prompts, while interactive terminal commands still fall back normally.\n• Block All: Fast-fails for all callers (use sync or OP_NO_CACHE=1 for newly added items).\n• Fall Back: Always delegates misses to official op."
+                                )
+                            ) {
+                                TahoeSegmentedControl(
+                                    selection: Binding(
+                                        get: { service.config.snapshotMissPolicy },
+                                        set: { newPolicy in
+                                            Task {
+                                                let msg: String
+                                                switch newPolicy {
+                                                case "strict":
+                                                    msg = service.t("已切换为「全部拦截」：查不到时不弹指纹", "Switched Miss Protection to Block All")
+                                                case "passthrough":
+                                                    msg = service.t("已切换为「放行回源」：查不到时交由官方 op", "Switched Miss Protection to Fall Back")
+                                                default:
+                                                    msg = service.t("已切换为「AI 与后台（推荐）」防误弹保护", "Switched Miss Protection to AI & Background")
+                                                }
+                                                await service.updateConfig(snapshotMissPolicy: newPolicy, notice: msg)
+                                            }
+                                        }
+                                    ),
+                                    options: [
+                                        ("agents", service.t("AI 与后台", "AI & Scripts")),
+                                        ("strict", service.t("全部拦截", "Block All")),
+                                        ("passthrough", service.t("放行回源", "Fall Back")),
+                                    ]
+                                )
+                                .frame(width: 268)
                             }
 
                             insetDivider
@@ -4320,6 +4368,7 @@ struct DashboardView: View {
         switch outcome {
         case "hit": return (service.t("免弹窗", "Cached"), Color.accentColor)
         case "miss": return (service.t("弹指纹", "Touch ID"), Color.orange)
+        case "blocked": return (service.t("已拦截", "Blocked"), Color.teal)
         case "preauth": return (service.t("提前授权", "Pre-Auth"), Color.green)
         case "keep": return (service.t("锁屏保留", "Kept"), Color.secondary)
         case "clear": return (service.t("已清空", "Cleared"), Color.secondary)
@@ -4537,6 +4586,26 @@ struct DashboardView: View {
         )
     }
 
+    private var snapshotMissPolicySubtitle: String {
+        switch service.config.snapshotMissPolicy {
+        case "strict":
+            return service.t(
+                "所有调用查不到时均本地报错不弹指纹；查新建条目请点同步或加 OP_NO_CACHE=1",
+                "Blocks all callers on missing vaults/items/fields; use Sync or OP_NO_CACHE=1 for new items"
+            )
+        case "passthrough":
+            return service.t(
+                "查不到时交由官方 op 验证（AI 猜错名称可能触发 Touch ID 弹窗）",
+                "Always falls back to official op (AI blind guesses may trigger Touch ID)"
+            )
+        default:
+            return service.t(
+                "AI 或后台脚本猜错名称直接拦住并给提示（0 弹窗）；你在终端手动查仍正常放行",
+                "Fast-fails blind guesses from AI & scripts with hints (0 prompts); interactive terminal still falls back"
+            )
+        }
+    }
+
     private var effectiveKeepOnLock: Bool {
         if let snap = service.status?.snapshot, snap.active {
             return service.snapshotSurvivesLock(snap)
@@ -4630,10 +4699,18 @@ struct DashboardView: View {
         case "ssh_key_not_cached":
             return service.t("该 SSH 密钥不在当前提前授权缓存中", "This SSH key is not in the active Pre-Auth snapshot")
         case "item_not_found", "item_not_in_snapshot":
-            return service.t("条目不在当前缓存中（可能是新增条目或超出授权范围）", "Item not in active cache (newly added or outside Pre-Auth scope)")
+            return service.t("条目不在当前缓存中（可能是拼写误差、新增条目或超出授权范围）", "Item not in active cache (possible typo, newly added, or outside Pre-Auth scope)")
+        case "field_not_found":
+            return service.t("条目已命中缓存，但请求的字段名不存在", "Cached item matched, but requested field name was not found")
+        case "ambiguous_field":
+            return service.t("条目中存在多个同名字段，交由官方 op 精确解析", "Multiple matching fields on item; delegated to official op")
         case "account_scope_mismatch":
             return service.t("请求账号与当前提前授权账号不一致", "Requested 1Password account differs from active Pre-Auth account")
-        case "vault_filter_mismatch", "tags_filter_mismatch", "unknown_vault":
+        case "unknown_vault":
+            return service.t("请求的保险库不在当前账号的缓存列表中", "Requested vault does not exist in active Pre-Auth snapshot")
+        case "ambiguous_vault":
+            return service.t("存在多个同名保险库，交由官方 op 精确解析", "Multiple vaults match name; delegated to official op")
+        case "vault_filter_mismatch", "tags_filter_mismatch":
             return service.t("查询范围超出当前提前授权的保险库/标签筛选", "Query vault/tag falls outside active Pre-Auth filter")
         case "excluded_or_uncovered_category":
             return service.t("属于敏感分类（银行卡/证件等）或未包含在授权范围内", "Sensitive category (cards/IDs) or outside Pre-Auth categories")
@@ -4658,6 +4735,7 @@ struct DashboardView: View {
         switch outcome {
         case "hit": return service.t("已直接从加密内存返回，未触发 1Password 指纹弹窗", "Served directly from encrypted RAM without triggering Touch ID")
         case "miss": return service.t("缓存未命中，已回源官方 1Password 并触发验证", "Cache miss — fetched from official 1Password with authentication")
+        case "blocked": return service.t("缓存快照未找到目标，已本地拦截并提示可用名称（未触发指纹弹窗）", "Blocked locally by active snapshot with name hints (no Touch ID prompt)")
         case "preauth": return service.t("已通过一次指纹验证批量载入加密内存缓存", "Batch-loaded into encrypted RAM with a single Touch ID prompt")
         case "clear": return service.t("已清空内存缓存并轮换加密密钥", "Shredded RAM cache and rotated ephemeral encryption key")
         case "delete": return service.t("已从内存缓存中移出该条目", "Removed this entry from encrypted RAM cache")

@@ -139,6 +139,14 @@ func TestTieredListClassification(t *testing.T) {
 	if Analyze([]string{"read", "op://Personal/App/pass"}, nil).IsList {
 		t.Fatal("op read should be IsList=false")
 	}
+	dVault := Analyze([]string{"item", "list", "--vault", "BlueIce-Dev"}, nil)
+	if dVault.Action != ActionCacheable || dVault.TargetHint != "vault: BlueIce-Dev" {
+		t.Fatalf("expected item list --vault target hint, got action=%v hint=%q", dVault.Action, dVault.TargetHint)
+	}
+	dVaultEq := Analyze([]string{"item", "list", "--vault=Personal"}, nil)
+	if dVaultEq.TargetHint != "vault: Personal" {
+		t.Fatalf("expected item list --vault= target hint, got %q", dVaultEq.TargetHint)
+	}
 }
 
 func TestContainsOTPOutput(t *testing.T) {
@@ -157,6 +165,10 @@ func TestCacheKeyIsolation(t *testing.T) {
 	k1 := CacheKey([]string{"item", "get", "foo"}, []string{"OP_ACCOUNT=a", "HOME=/Users/a"}, "/opt/homebrew/Caskroom/1password-cli/2.43.0/op")
 	k2 := CacheKey([]string{"item", "get", "foo"}, []string{"OP_ACCOUNT=b", "HOME=/Users/a"}, "/opt/homebrew/Caskroom/1password-cli/2.43.0/op")
 	k3 := CacheKey([]string{"item", "get", "foo"}, []string{"OP_ACCOUNT=a", "HOME=/Users/a", "OP_CACHE_DEBUG=1"}, "/opt/homebrew/Caskroom/1password-cli/2.43.0/op")
+	k3b := CacheKey([]string{"item", "get", "foo"}, []string{"OP_ACCOUNT=a", "HOME=/Users/a", "OP_CACHE_ALLOW_MISS_FALLBACK=1"}, "/opt/homebrew/Caskroom/1password-cli/2.43.0/op")
+	if k1 != k3b {
+		t.Fatalf("OP_CACHE_ALLOW_MISS_FALLBACK must not split cache keys: %q vs %q", k1, k3b)
+	}
 	k4 := CacheKey([]string{"item", "get", "foo"}, []string{"OP_ACCOUNT=a", "HOME=/Users/a"}, "/opt/homebrew/Caskroom/1password-cli/2.44.0/op")
 	k5 := CacheKey([]string{"item", "get", "foo"}, []string{"OP_ACCOUNT=a", "HOME=/Users/b"}, "/opt/homebrew/Caskroom/1password-cli/2.43.0/op")
 

@@ -138,6 +138,7 @@ type Daemon struct {
 	stopping        bool
 	generation      uint64
 	snapshotSeq     uint64
+	agentDetector   func(pid int) bool // optional test hook; defaults to isAgentProcessChain
 	nextEntryID     uint64
 	nextEventID     uint64
 	totalBytes      int64
@@ -627,7 +628,7 @@ func (d *Daemon) handleConn(conn net.Conn) {
 	switch req.Op {
 	case "acquire":
 		caller := resolveCallerName(callerPID)
-		resp := d.handleAcquire(req.Key, req.Args, req.AccountScope, req.DefaultFormat, req.DefaultVault, callerPID, caller)
+		resp := d.handleAcquire(req.Key, req.Args, req.AccountScope, req.DefaultFormat, req.DefaultVault, req.NonInteractive, req.AllowMissFallback, callerPID, caller)
 		defer zeroBytes(resp.Data)
 		d.writeResp(conn, resp)
 	case "put":
@@ -698,10 +699,13 @@ func (d *Daemon) handleConn(conn net.Conn) {
 	}
 }
 
-func (d *Daemon) handleAcquire(key string, args []string, accountScope, defaultFormat, defaultVault string, callerPID int, caller string) Response {
+func (d *Daemon) handleAcquire(key string, args []string, accountScope, defaultFormat, defaultVault string, nonInteractive, allowMissFallback bool, callerPID int, caller string) Response {
 	if key == "" {
 		return Response{Status: "error", Error: "empty key"}
 	}
+
+	checkedAgent := false
+	cachedIsAgent := false
 
 	for {
 		now := time.Now()
@@ -753,6 +757,47 @@ func (d *Daemon) handleAcquire(key string, args []string, accountScope, defaultF
 						return Response{Status: "hit", Data: res.Output, HitSource: "snapshot"}
 					}
 					snapMissReason = res.MissReason
+					if res.AuthoritativeMiss && !allowMissFallback {
+						policy := d.cfg.SnapshotMissPolicy
+						if policy == "" {
+							policy = config.DefaultSnapshotMissPolicy
+						}
+						shouldDeny := false
+						switch policy {
+						case config.SnapshotMissPolicyPassthrough:
+							shouldDeny = false
+						case config.SnapshotMissPolicyStrict:
+							shouldDeny = true
+						default: // SnapshotMissPolicyAgents
+							if nonInteractive {
+								shouldDeny = true
+							} else if !checkedAgent {
+								detector := d.agentDetector
+								if detector == nil {
+									detector = isAgentProcessChain
+								}
+								d.mu.Unlock()
+								cachedIsAgent = detector(callerPID)
+								checkedAgent = true
+								continue
+							} else {
+								shouldDeny = cachedIsAgent
+							}
+						}
+						if shouldDeny {
+							summary := res.Summary
+							if summary == "" {
+								summary = "op"
+							}
+							d.recordEventLocked(now, "op", "blocked", "", caller, summary, res.TargetHint, res.MissReason, 0)
+							d.mu.Unlock()
+							return Response{
+								Status:      "deny",
+								MissReason:  res.MissReason,
+								DenyMessage: res.DenyMessage,
+							}
+						}
+					}
 				}
 			}
 		}

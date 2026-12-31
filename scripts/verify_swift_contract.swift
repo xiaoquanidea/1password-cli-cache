@@ -114,6 +114,15 @@ struct SwiftContractVerifier {
               "outcome": "miss",
               "miss_reason": "no_snapshot",
               "bytes": 0
+            },
+            {
+              "timestamp": "2026-12-14T18:06:00+08:00",
+              "caller": "AGY",
+              "command": "op item list",
+              "target_hint": "vault: BlueIce-Dev",
+              "outcome": "blocked",
+              "miss_reason": "unknown_vault",
+              "bytes": 0
             }
           ]
         }
@@ -132,7 +141,10 @@ struct SwiftContractVerifier {
                   p.lastSnapshotEnd?.kind == "expired",
                   p.lastSnapshotEnd?.itemCount == 42,
                   p.preauthProgress?.lastError == "用户取消指纹",
-                  p.recentEvents.first?.missReason == "no_snapshot" else {
+                  p.recentEvents.first?.missReason == "no_snapshot",
+                  p.recentEvents.count == 2,
+                  p.recentEvents[1].outcome == "blocked",
+                  p.recentEvents[1].missReason == "unknown_vault" else {
                 throw NSError(domain: "Contract", code: 4, userInfo: [NSLocalizedDescriptionKey: "synthetic mismatch"])
             }
             print("  [PASS] Swift decode synthetic upgrade + op_readiness + last_snapshot_end + miss_reason + error payload")
@@ -170,7 +182,8 @@ struct SwiftContractVerifier {
                   rep.missReasons.first?.reason == "no_snapshot",
                   legacyCfg.analyticsEnabled == true,
                   legacyCfg.analyticsRetentionDays == 90,
-                  legacyCfg.analyticsRecordTargetHint == true else {
+                  legacyCfg.analyticsRecordTargetHint == true,
+                  legacyCfg.snapshotMissPolicy == "agents" else {
                 throw NSError(domain: "Contract", code: 21, userInfo: [NSLocalizedDescriptionKey: "analytics synthetic/legacy mismatch"])
             }
             print("  [PASS] Swift decode synthetic AnalyticsReport + legacy CacheConfig analytics defaults")
