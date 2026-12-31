@@ -144,10 +144,15 @@ func TestMissShieldFieldNotFoundAndOTPBypass(t *testing.T) {
 		t.Fatalf("expected authoritative field_not_found for op item get --fields, got %+v", resGet)
 	}
 
-	// Unsupported --fields selector syntax MUST NOT be treated as authoritative field_not_found
+	// Unsupported --fields selector syntax MUST NOT be treated as authoritative field_not_found,
+	// even when combined with a missing earlier spec.
 	resUnsup := idx.Resolve(QueryInput{Args: []string{"item", "get", "HGJ LDAP · blue.bot", "--fields", "purpose=PASSWORD"}}, decrypt)
 	if resUnsup.Matched || resUnsup.AuthoritativeMiss {
 		t.Fatalf("unsupported --fields selector must fall back safely, got %+v", resUnsup)
+	}
+	resMixedUnsup := idx.Resolve(QueryInput{Args: []string{"item", "get", "HGJ LDAP · blue.bot", "--fields", "label=nonexistent,purpose=PASSWORD"}}, decrypt)
+	if resMixedUnsup.Matched || resMixedUnsup.AuthoritativeMiss {
+		t.Fatalf("mixed missing + unsupported --fields selector must fall back safely, got %+v", resMixedUnsup)
 	}
 
 	// OTP field MUST NOT be blocked authoritatively (must fall back to real op)
@@ -158,6 +163,10 @@ func TestMissShieldFieldNotFoundAndOTPBypass(t *testing.T) {
 	resOTPGet := idx.Resolve(QueryInput{Args: []string{"item", "get", "HGJ LDAP · blue.bot", "--fields", "label=one-time password"}}, decrypt)
 	if resOTPGet.Matched || resOTPGet.AuthoritativeMiss {
 		t.Fatalf("OTP item get must not be authoritatively blocked, got %+v", resOTPGet)
+	}
+	resOTPSection := idx.Resolve(QueryInput{Args: []string{"item", "get", "HGJ LDAP · blue.bot", "--fields", "Security.otp"}}, decrypt)
+	if resOTPSection.Matched || resOTPSection.AuthoritativeMiss {
+		t.Fatalf("section.otp item get must not be authoritatively blocked, got %+v", resOTPSection)
 	}
 }
 

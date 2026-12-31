@@ -1714,6 +1714,18 @@ func splitFieldSpecs(raw string) []string {
 }
 
 func selectFields(item *opFullItem, specs []string) ([]opField, bool, bool) {
+	// Validate every spec's selector syntax up front so a missing earlier spec never masks
+	// an unsupported later spec (e.g. `label=missing,purpose=PASSWORD`).
+	for _, spec := range specs {
+		if k, _, hasEq := strings.Cut(spec, "="); hasEq {
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "label", "id", "type":
+			default:
+				return nil, false, false
+			}
+		}
+	}
+
 	var out []opField
 	for _, spec := range specs {
 		var matched []opField
@@ -1805,6 +1817,10 @@ func hasOTPFieldSpec(specs []string) bool {
 		s := strings.TrimSpace(spec)
 		if _, v, hasEq := strings.Cut(s, "="); hasEq {
 			s = strings.TrimSpace(v)
+		} else if _, fld, hasDot := strings.Cut(s, "."); hasDot && strings.TrimSpace(fld) != "" {
+			if isOTPFieldRef(fld) {
+				return true
+			}
 		}
 		if isOTPFieldRef(s) {
 			return true

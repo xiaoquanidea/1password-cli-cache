@@ -56,11 +56,40 @@ func TestIsAgentProcessChainSnapshots(t *testing.T) {
 			want: false,
 		},
 		{
-			name: "Human manual terminal tab inside Orca terminal host",
+			name: "Human manual terminal tab inside Orca terminal host (even under Orca.app)",
 			chain: []procSnapshot{
 				{comm: "op"},
 				{comm: "-zsh"},
 				{comm: "orca-terminal-host"},
+				{comm: "/Applications/Orca.app/Contents/MacOS/Orca"},
+			},
+			want: false,
+		},
+		{
+			name: "AGY running inside Orca terminal host is still recognized as AI agent",
+			chain: []procSnapshot{
+				{comm: "op"},
+				{comm: "zsh"},
+				{comm: "/opt/homebrew/bin/agy"},
+				{comm: "orca-terminal-host"},
+				{comm: "/Applications/Orca.app/Contents/MacOS/Orca"},
+			},
+			want: true,
+		},
+		{
+			name: "Orca Agents with space in process name",
+			chain: []procSnapshot{
+				{comm: "op"},
+				{comm: "zsh"},
+				{comm: "/Users/xiao/Library/Application Support/orca/app.noindex/Orca Agents.app/Contents/MacOS/Orca Agents"},
+			},
+			want: true,
+		},
+		{
+			name: "Unrelated binary containing cline substring is not misclassified",
+			chain: []procSnapshot{
+				{comm: "op"},
+				{comm: "incline"},
 			},
 			want: false,
 		},

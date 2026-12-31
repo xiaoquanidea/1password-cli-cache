@@ -563,11 +563,12 @@ func isAIAgentComm(lower string) bool {
 		lower == "orca-provider-exec",
 		lower == "orca",
 		strings.Contains(lower, "orca-agent"),
+		strings.Contains(lower, "orca agent"),
 		strings.Contains(lower, "cursor"),
 		strings.Contains(lower, "windsurf"),
 		lower == "opencode",
 		lower == "aider",
-		strings.Contains(lower, "cline"),
+		lower == "cline" || strings.HasPrefix(lower, "cline-") || strings.Contains(lower, "cline_"),
 		strings.Contains(lower, "copilot"),
 		strings.HasSuffix(lower, "-mcp"),
 		strings.HasSuffix(lower, "_mcp"):
@@ -576,10 +577,20 @@ func isAIAgentComm(lower string) bool {
 	return false
 }
 
+// isInteractiveTerminalHostComm reports whether a process basename is an explicit human
+// interactive terminal host (stopping upward traversal before an enclosing app such as Orca).
+func isInteractiveTerminalHostComm(lower string) bool {
+	switch lower {
+	case "orca-terminal-host":
+		return true
+	}
+	return false
+}
+
 // isAgentProcessChainSnapshots inspects an ordered child->ancestor process chain and
 // reports whether the caller was spawned by an AI agent or automated runner.
-// Encountering a Go test binary (*.test) stops traversal so unit tests executed inside
-// an AI coding environment remain deterministic.
+// Encountering a Go test binary (*.test) or an explicit interactive terminal host stops
+// traversal so unit tests and manual terminal tabs remain unaffected by enclosing apps.
 func isAgentProcessChainSnapshots(chain []procSnapshot) bool {
 	for _, p := range chain {
 		comm := filepath.Base(strings.TrimPrefix(strings.TrimSpace(p.comm), "-"))
@@ -587,7 +598,7 @@ func isAgentProcessChainSnapshots(chain []procSnapshot) bool {
 		if lower == "" {
 			continue
 		}
-		if strings.HasSuffix(lower, ".test") {
+		if strings.HasSuffix(lower, ".test") || isInteractiveTerminalHostComm(lower) {
 			return false
 		}
 		if isAIAgentComm(lower) {

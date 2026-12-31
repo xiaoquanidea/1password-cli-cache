@@ -736,7 +736,8 @@ func absOrRaw(p string) string {
 func isWrapperEnvKey(k string) bool {
 	switch k {
 	case "OP_NO_CACHE", "OP_CACHE_DISABLE", "OP_CACHE_TTL", "OP_CACHE_SOCK",
-		"OP_CACHE_DEBUG", "OP_CACHE_CONFIG", "OP_CACHE_INTERNAL_MODE", "OP_CACHE_ACTIVE", "OP_REAL_BIN":
+		"OP_CACHE_DEBUG", "OP_CACHE_CONFIG", "OP_CACHE_INTERNAL_MODE", "OP_CACHE_ACTIVE",
+		"OP_CACHE_ALLOW_MISS_FALLBACK", "OP_REAL_BIN":
 		return true
 	}
 	return false

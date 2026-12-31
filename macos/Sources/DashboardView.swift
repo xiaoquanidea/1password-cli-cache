@@ -1922,11 +1922,12 @@ struct DashboardView: View {
                     options: [
                         ("all", service.t("全部", "All")),
                         ("miss", service.t("弹指纹", "Touch ID")),
+                        ("blocked", service.t("已拦截", "Blocked")),
                         ("hit", service.t("免弹窗", "Cached")),
                         ("clear", service.t("清空记录", "Cleared")),
                     ]
                 )
-                .frame(width: service.isEnglish ? 324 : 304)
+                .frame(width: service.isEnglish ? 392 : 368)
 
                 if let hour = activityHourFilter {
                     HStack(spacing: 5) {
@@ -2008,6 +2009,7 @@ struct DashboardView: View {
             }
             switch activityFilter {
             case "miss": if ev.outcome != "miss" && ev.outcome != "preauth" { return false }
+            case "blocked": if ev.outcome != "blocked" { return false }
             case "hit": if ev.outcome != "hit" { return false }
             case "clear": if ev.outcome != "clear" && ev.outcome != "delete" && ev.outcome != "keep" { return false }
             default: break
@@ -2017,6 +2019,10 @@ struct DashboardView: View {
                 || ev.command.lowercased().contains(q)
                 || friendlyCommandName(ev.command).lowercased().contains(q)
                 || ev.targetHint.lowercased().contains(q)
+                || ev.outcome.lowercased().contains(q)
+                || outcomeMeta(ev.outcome).0.lowercased().contains(q)
+                || ev.missReason.lowercased().contains(q)
+                || friendlyMissReason(ev.missReason).lowercased().contains(q)
         }
     }
 

@@ -135,11 +135,12 @@ func TestWrapperSnapshotMissShieldZeroRealOpCalls(t *testing.T) {
 		t.Fatalf("OP_NO_CACHE=1 must reach real op, code=%d count=%d stderr=%q", code, readCount(t, counterPath), err4.String())
 	}
 
-	// 5. Escape hatch OP_CACHE_ALLOW_MISS_FALLBACK=1 reaches real op on miss
+	// 5. Escape hatch OP_CACHE_ALLOW_MISS_FALLBACK=1 reaches real op on miss and stores
+	// on-demand cache under the SAME cache key so subsequent normal calls hit RAM directly!
 	var out5, err5 bytes.Buffer
 	code = Run(Options{
 		RealBin:        realBin,
-		Args:           []string{"item", "list", "--vault", "BlueIce-Dev"},
+		Args:           []string{"read", "op://Personal/Brand New Item/password"},
 		Env:            []string{"HOME=/tmp", "OP_CACHE_ALLOW_MISS_FALLBACK=1"},
 		Stdout:         &out5,
 		Stderr:         &err5,
@@ -149,6 +150,21 @@ func TestWrapperSnapshotMissShieldZeroRealOpCalls(t *testing.T) {
 	})
 	if code != 0 || readCount(t, counterPath) != 2 {
 		t.Fatalf("OP_CACHE_ALLOW_MISS_FALLBACK=1 must reach real op, code=%d count=%d stderr=%q", code, readCount(t, counterPath), err5.String())
+	}
+	var out5Hit, err5Hit bytes.Buffer
+	code = Run(Options{
+		RealBin:        realBin,
+		Args:           []string{"read", "op://Personal/Brand New Item/password"},
+		Env:            []string{"HOME=/tmp"},
+		Stdout:         &out5Hit,
+		Stderr:         &err5Hit,
+		Client:         client,
+		Config:         &cfg,
+		NonInteractive: &nonTTY,
+	})
+	if code != 0 || readCount(t, counterPath) != 2 || out5Hit.String() != out5.String() {
+		t.Fatalf("subsequent call without OP_CACHE_ALLOW_MISS_FALLBACK must hit cached entry with 0 extra real op calls, code=%d count=%d out=%q err=%q",
+			code, readCount(t, counterPath), out5Hit.String(), err5Hit.String())
 	}
 
 	// 6. Interactive terminal (NonInteractive=false) on default "agents" policy falls back to real op
