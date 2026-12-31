@@ -4,8 +4,9 @@ import SwiftUI
 
 enum DashboardTab: String, CaseIterable, Identifiable {
     case overview = "概览"
-    case activity = "调用记录"
-    case cache = "已缓存"
+    case activity = "调用明细"
+    case analytics = "统计分析"
+    case cache = "已缓存条目"
     case settings = "设置"
 
     var id: String { rawValue }
@@ -13,8 +14,9 @@ enum DashboardTab: String, CaseIterable, Identifiable {
     func title(en isEnglish: Bool) -> String {
         switch self {
         case .overview: return L10n.t("概览", "Overview", en: isEnglish)
-        case .activity: return L10n.t("调用记录", "Activity", en: isEnglish)
-        case .cache: return L10n.t("已缓存", "Cached", en: isEnglish)
+        case .activity: return L10n.t("调用明细", "Activity Logs", en: isEnglish)
+        case .analytics: return L10n.t("统计分析", "Analytics", en: isEnglish)
+        case .cache: return L10n.t("已缓存条目", "Cached Items", en: isEnglish)
         case .settings: return L10n.t("设置", "Settings", en: isEnglish)
         }
     }
@@ -23,15 +25,11 @@ enum DashboardTab: String, CaseIterable, Identifiable {
         switch self {
         case .overview: return "chart.bar"
         case .activity: return "clock"
+        case .analytics: return "chart.pie"
         case .cache: return "memorychip"
         case .settings: return "gearshape"
         }
     }
-}
-
-private enum ActivitySubView: String, CaseIterable, Hashable {
-    case logs
-    case analytics
 }
 
 enum UnifiedLockSelection: Hashable {
@@ -67,7 +65,6 @@ struct DashboardView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var service: CacheService
     @State private var selectedTab: DashboardTab
-    @State private var activitySubView: ActivitySubView = .logs
     @State private var activityFilter: String = "all"
     @State private var activitySearch: String = ""
     @State private var activityHourFilter: String? = nil
@@ -119,14 +116,14 @@ struct DashboardView: View {
 
             HStack(spacing: 16) {
                 floatingGlassSidebar
-                    .frame(width: 200)
+                    .frame(width: 204)
                     .padding(.leading, 12)
                     .padding(.top, 34)
                     .padding(.bottom, 12)
 
                 VStack(spacing: 0) {
                     floatingTopBar
-                        .padding(.top, 14)
+                        .padding(.top, 26)
                         .padding(.bottom, 12)
                         .padding(.trailing, 18)
 
@@ -137,11 +134,9 @@ struct DashboardView: View {
                         case .overview:
                             overviewPage
                         case .activity:
-                            if activitySubView == .analytics {
-                                analyticsPage
-                            } else {
-                                activityPage
-                            }
+                            activityPage
+                        case .analytics:
+                            analyticsPage
                         case .cache:
                             cachePage
                         case .settings:
@@ -164,12 +159,13 @@ struct DashboardView: View {
         }
         .frame(minWidth: 840, minHeight: 580)
         .background {
-            // Native macOS Cmd+1..4 sidebar tab shortcuts
+            // Native macOS Cmd+1..5 sidebar tab shortcuts
             Group {
                 Button("") { selectedTab = .overview }.keyboardShortcut("1", modifiers: .command)
                 Button("") { selectedTab = .activity }.keyboardShortcut("2", modifiers: .command)
-                Button("") { selectedTab = .cache }.keyboardShortcut("3", modifiers: .command)
-                Button("") { selectedTab = .settings }.keyboardShortcut("4", modifiers: .command)
+                Button("") { selectedTab = .analytics }.keyboardShortcut("3", modifiers: .command)
+                Button("") { selectedTab = .cache }.keyboardShortcut("4", modifiers: .command)
+                Button("") { selectedTab = .settings }.keyboardShortcut("5", modifiers: .command)
             }
             .opacity(0)
             .allowsHitTesting(false)
@@ -186,7 +182,7 @@ struct DashboardView: View {
         .onAppear {
             service.applyAppearance()
             onTitleChange?(selectedTab.title(en: service.isEnglish))
-            if selectedTab == .activity && activitySubView == .analytics {
+            if selectedTab == .analytics {
                 Task { await service.refreshAnalytics(days: analyticsWindow.rawValue, force: true) }
             } else if selectedTab == .overview && chartRange != .hours12 {
                 Task { await service.refreshAnalytics(days: chartRange.rawValue) }
@@ -209,17 +205,11 @@ struct DashboardView: View {
             selectedAnalyticsDay = nil
             Task { await service.refreshAnalytics(days: newWin.rawValue, force: true) }
         }
-        .onChange(of: activitySubView) { newSub in
-            if newSub == .analytics {
-                Task { await service.refreshAnalytics(days: analyticsWindow.rawValue, force: true) }
-            } else {
-                hoveredAnalyticsDay = nil
-                selectedAnalyticsDay = nil
-            }
-        }
         .onChange(of: selectedTab) { newTab in
             if newTab != .activity {
                 activityHourFilter = nil
+            }
+            if newTab != .analytics {
                 hoveredAnalyticsDay = nil
                 selectedAnalyticsDay = nil
             }
@@ -237,7 +227,7 @@ struct DashboardView: View {
             Task {
                 await service.refresh()
                 switch newTab {
-                case .activity where activitySubView == .analytics:
+                case .analytics:
                     await service.refreshAnalytics(days: analyticsWindow.rawValue, force: true)
                 case .overview where chartRange != .hours12:
                     await service.refreshAnalytics(days: chartRange.rawValue)
@@ -249,7 +239,7 @@ struct DashboardView: View {
             }
         }
         .onChange(of: service.status?.hits) { _ in
-            if selectedTab == .activity && activitySubView == .analytics {
+            if selectedTab == .analytics {
                 Task { await service.refreshAnalytics(days: analyticsWindow.rawValue) }
             } else if selectedTab == .overview && chartRange != .hours12 {
                 Task { await service.refreshAnalytics(days: chartRange.rawValue) }
@@ -258,7 +248,7 @@ struct DashboardView: View {
             }
         }
         .onChange(of: service.status?.misses) { _ in
-            if selectedTab == .activity && activitySubView == .analytics {
+            if selectedTab == .analytics {
                 Task { await service.refreshAnalytics(days: analyticsWindow.rawValue) }
             } else if selectedTab == .overview && chartRange != .hours12 {
                 Task { await service.refreshAnalytics(days: chartRange.rawValue) }
@@ -296,64 +286,299 @@ struct DashboardView: View {
         }
     }
 
-    // MARK: - Floating Liquid Glass Sidebar Island (Scheme A)
+    // MARK: - Floating Liquid Glass Sidebar Island
 
     private var floatingGlassSidebar: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            sidebarNavItems
-                .padding(.horizontal, 10)
-                .padding(.top, 10)
-
-            Spacer()
-
-            Divider()
-                .opacity(colorScheme == .dark ? 0.25 : 0.3)
-                .padding(.horizontal, 12)
-
-            HStack(spacing: 6) {
-                LiveStatusDot(color: statusColor, size: 7)
-                Text(statusShortText)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if let opVer = service.status?.realOpVersion, !opVer.isEmpty {
-                    Text("op \(opVer)")
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                }
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 11)
-        }
-        .frame(maxHeight: .infinity)
-        .modifier(TahoeFloatingGlassContainer(cornerRadius: 18))
+        sidebarIslandBody
+            .frame(maxHeight: .infinity)
+            .modifier(TahoeFloatingGlassContainer(cornerRadius: 18))
     }
 
     @ViewBuilder
-    private var sidebarNavItems: some View {
+    private var sidebarIslandBody: some View {
         #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             GlassEffectContainer(spacing: 4) {
-                VStack(spacing: 3) {
-                    ForEach(DashboardTab.allCases) { tab in
-                        sidebarRowButton(tab)
-                    }
-                }
+                sidebarIslandStack
             }
         } else {
-            VStack(spacing: 3) {
-                ForEach(DashboardTab.allCases) { tab in
-                    sidebarRowButton(tab)
-                }
-            }
+            sidebarIslandStack
         }
         #else
-        VStack(spacing: 3) {
-            ForEach(DashboardTab.allCases) { tab in
-                sidebarRowButton(tab)
+        sidebarIslandStack
+        #endif
+    }
+
+    private var sidebarIslandStack: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            sidebarBrandHeader
+                .padding(.horizontal, 12)
+                .padding(.top, 12)
+                .padding(.bottom, 10)
+
+            Divider()
+                .opacity(colorScheme == .dark ? 0.22 : 0.28)
+                .padding(.horizontal, 12)
+
+            VStack(alignment: .leading, spacing: 2) {
+                sidebarGroupLabel(service.t("监控与审计", "MONITORING"))
+                    .padding(.top, 10)
+                    .padding(.bottom, 3)
+
+                sidebarRowButton(.overview)
+                sidebarRowButton(.activity)
+                sidebarRowButton(.analytics)
+
+                sidebarGroupLabel(service.t("内存凭据", "MEMORY"))
+                    .padding(.top, 10)
+                    .padding(.bottom, 3)
+
+                sidebarRowButton(.cache)
+            }
+            .padding(.horizontal, 10)
+
+            Spacer(minLength: 8)
+
+            sidebarLiveGuardCard
+                .padding(.horizontal, 10)
+
+            Divider()
+                .opacity(colorScheme == .dark ? 0.22 : 0.28)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+
+            sidebarRowButton(.settings)
+                .padding(.horizontal, 10)
+                .padding(.bottom, 10)
+        }
+    }
+
+    private var sidebarBrandHeader: some View {
+        HStack(spacing: 9) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(red: 0.15, green: 0.58, blue: 1.0), Color(red: 0.0, green: 0.42, blue: 0.92)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .shadow(color: Color.accentColor.opacity(0.28), radius: 4, x: 0, y: 2)
+                Image(systemName: "key.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+            .frame(width: 26, height: 26)
+
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text("1Password Cache")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                HStack(spacing: 5) {
+                    LiveStatusDot(color: statusColor, size: 5.5)
+                    Text(sidebarBrandSubtitle)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var sidebarBrandSubtitle: String {
+        let base = daemonBrandStatusText
+        if let opVer = service.status?.realOpVersion, !opVer.isEmpty {
+            return "\(base) · op \(opVer)"
+        }
+        return base
+    }
+
+    private var daemonBrandStatusText: String {
+        if !service.config.enabled { return service.t("已暂停", "Paused") }
+        if service.hasOpSetupIssue { return service.t("需配置 1Password", "Setup 1Password") }
+        if service.status?.running == true { return service.t("运行中", "Running") }
+        return service.t("待机", "Standby")
+    }
+
+    private func sidebarGroupLabel(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 10, weight: .semibold))
+            .tracking(0.35)
+            .foregroundStyle(.tertiary)
+            .padding(.horizontal, 10)
+    }
+
+    private var sidebarLiveGuardCard: some View {
+        let cardFill = colorScheme == .dark ? Color.white.opacity(0.055) : Color.primary.opacity(0.042)
+        let cardStroke = colorScheme == .dark ? Color.white.opacity(0.09) : Color.primary.opacity(0.07)
+        let snap = service.status?.snapshot
+        let isSnapActive = snap?.active == true
+
+        return VStack(alignment: .leading, spacing: 8) {
+            if let snap, isSnapActive {
+                let isExpiring = snap.remainingSeconds > 0 && snap.remainingSeconds <= 900
+                let total = max(Double(snap.ttlSeconds), 1.0)
+                let ratio = min(max(Double(snap.remainingSeconds) / total, 0.0), 1.0)
+                let rem = formatShortDuration(snap.remainingSeconds)
+
+                HStack(spacing: 6) {
+                    LiveStatusDot(color: isExpiring ? .orange : .green, size: 7)
+                    Text(service.t("提前授权中", "Pre-Auth Active"))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text(service.t("剩 \(rem)", "\(rem) left"))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                luminousProgressBar(ratio: ratio, tint: isExpiring ? .orange : .accentColor)
+            } else if let prog = service.status?.preauthProgress, prog.running {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text(service.t("正在提前授权…", "Authorizing…"))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if prog.total > 0 {
+                        Text("\(prog.loaded)/\(prog.total)")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                let ratio = prog.total > 0 ? min(Double(prog.loaded) / Double(max(prog.total, 1)), 1.0) : 0.18
+                luminousProgressBar(ratio: ratio, tint: .accentColor)
+            } else {
+                let isPaused = !service.config.enabled
+                HStack(spacing: 6) {
+                    LiveStatusDot(color: isPaused ? .orange : .orange.opacity(0.85), size: 7)
+                    Text(isPaused ? service.t("缓存已暂停", "Cache Paused") : service.t("尚未预授权", "Not Pre-Authed"))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text(service.t("\(service.totalCachedCount) 条", "\(service.totalCachedCount)"))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Text(isPaused
+                     ? service.t("暂停期间所有请求直连 1Password", "Requests pass directly to 1Password")
+                     : service.t("点击右上角按 1 次指纹载入凭据", "Use Pre-Authorize at top right to load"))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: 6) {
+                sidebarGuardMetricCell(
+                    title: service.t("SSH 代理", "SSH Agent"),
+                    value: sidebarSSHMetricValue
+                )
+                sidebarGuardMetricCell(
+                    title: service.t("授权范围", "Scope"),
+                    value: sidebarScopeMetricValue(snap: isSnapActive ? snap : nil)
+                )
             }
         }
-        #endif
+        .padding(.horizontal, 10)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(cardFill)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(cardStroke, lineWidth: 0.6)
+        )
+    }
+
+    private func sidebarGuardMetricCell(title: String, value: String) -> some View {
+        let cellFill = colorScheme == .dark ? Color.white.opacity(0.06) : Color.white.opacity(0.68)
+        let cellStroke = colorScheme == .dark ? Color.white.opacity(0.08) : Color.primary.opacity(0.06)
+        return VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+            Text(value)
+                .font(.system(size: 11, weight: .semibold))
+                .monospacedDigit()
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 7.5)
+        .padding(.vertical, 5.5)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(cellFill)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(cellStroke, lineWidth: 0.5)
+        )
+    }
+
+    private var sidebarSSHMetricValue: String {
+        guard service.config.sshAgentEnabled else {
+            return service.t("未开启", "Off")
+        }
+        if service.status?.sshAgentActive == true {
+            let k = service.status?.sshAgentKeys ?? 0
+            return service.t("\(k) 把密钥", "\(k) key\(k == 1 ? "" : "s")")
+        }
+        return service.t("待机中", "Standby")
+    }
+
+    private func sidebarScopeMetricValue(snap: SnapshotSummary?) -> String {
+        if let snap, !snap.scopeLabel.isEmpty {
+            let raw = snap.scopeLabel.lowercased()
+            if raw.contains("dev") || raw.contains("仅开发") {
+                return service.t("仅开发", "Dev Only")
+            }
+            if raw.contains("全部") || raw.contains("all") {
+                return service.t("全部非金融", "All Safe")
+            }
+            if raw.contains("工作") || raw.contains("work") {
+                return service.t("常用工作", "Work")
+            }
+        }
+        switch service.config.preauthScope {
+        case "dev": return service.t("仅开发", "Dev Only")
+        case "all": return service.t("全部非金融", "All Safe")
+        default: return service.t("常用工作", "Work")
+        }
+    }
+
+    private func sidebarBadgeText(for tab: DashboardTab) -> String? {
+        switch tab {
+        case .overview:
+            return todayHitRateHasData ? "\(todayHitRateNumber)%" : nil
+        case .activity:
+            let todayTotal = (service.status?.todayHits ?? 0) + (service.status?.todayMisses ?? 0)
+            return todayTotal > 0 ? "\(todayTotal)" : nil
+        case .cache:
+            return service.totalCachedCount > 0 ? "\(service.totalCachedCount)" : nil
+        case .analytics, .settings:
+            return nil
+        }
     }
 
     private func sidebarRowButton(_ tab: DashboardTab) -> some View {
@@ -372,18 +597,19 @@ struct DashboardView: View {
                 Text(tab.title(en: service.isEnglish))
                     .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
                     .foregroundStyle(isSelected ? .primary : .secondary)
+                    .lineLimit(1)
 
-                Spacer()
+                Spacer(minLength: 4)
 
-                if tab == .cache, service.totalCachedCount > 0 {
-                    Text("\(service.totalCachedCount)")
-                        .font(.system(size: 11, weight: .medium))
+                if let badge = sidebarBadgeText(for: tab) {
+                    Text(badge)
+                        .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
                         .monospacedDigit()
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(isSelected ? Color.accentColor : .secondary)
                 }
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 8.5)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
             .modifier(SidebarSelectionGlassModifier(isSelected: isSelected, namespace: sidebarGlassNS))
@@ -395,12 +621,13 @@ struct DashboardView: View {
 
     private var floatingTopBar: some View {
         HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 2.5) {
                 Text(selectedTab.title(en: service.isEnglish))
-                    .font(.system(size: 18, weight: .semibold))
+                    .font(.system(size: 20, weight: .semibold))
                 Text(currentNavigationSubtitle)
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
 
             Spacer()
@@ -453,15 +680,15 @@ struct DashboardView: View {
                         }
                         .padding(3)
                         .glassEffect(.regular, in: .circle)
-                    } else if selectedTab == .activity {
+                    } else if selectedTab == .analytics {
                         TahoeSegmentedControl(
-                            selection: $activitySubView,
+                            selection: $analyticsWindow,
                             options: [
-                                (ActivitySubView.logs, service.t("明细", "Logs")),
-                                (ActivitySubView.analytics, service.t("统计", "Analytics")),
+                                (AnalyticsWindowRange.days7, service.t("近 7 天", "7 Days")),
+                                (AnalyticsWindowRange.days30, service.t("近 30 天", "30 Days")),
                             ]
                         )
-                        .frame(width: 148)
+                        .frame(width: 156)
                     } else if selectedTab == .cache {
                         Button {
                             Task { await service.clearCache() }
@@ -495,15 +722,15 @@ struct DashboardView: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
                 .disabled(service.isPreauthRunning || service.isBusy || !service.config.enabled)
-            } else if selectedTab == .activity {
+            } else if selectedTab == .analytics {
                 TahoeSegmentedControl(
-                    selection: $activitySubView,
+                    selection: $analyticsWindow,
                     options: [
-                        (ActivitySubView.logs, service.t("明细", "Logs")),
-                        (ActivitySubView.analytics, service.t("统计", "Analytics")),
+                        (AnalyticsWindowRange.days7, service.t("近 7 天", "7 Days")),
+                        (AnalyticsWindowRange.days30, service.t("近 30 天", "30 Days")),
                     ]
                 )
-                .frame(width: 148)
+                .frame(width: 156)
             }
             if selectedTab == .overview || selectedTab == .cache {
                 Button {
@@ -533,19 +760,18 @@ struct DashboardView: View {
                 ? service.t("待机中 · 调用 op 时自动启动", "Standby · starts automatically on op commands")
                 : service.t("缓存已暂停", "Cache paused")
         case .activity:
-            if activitySubView == .analytics {
-                if let rep = service.analytics, rep.lifetime.hits > 0 {
-                    return service.t(
-                        "历史累计免弹窗 \(rep.lifetime.hits) 次 · 活跃 \(rep.lifetime.activeDays) 天 · 仅本地汇总",
-                        "\(rep.lifetime.hits) lifetime cached · \(rep.lifetime.activeDays) active day(s) · local only"
-                    )
-                }
-                return service.t("多日调用趋势、高频调用方与弹指纹原因分析", "Multi-day trends, top callers, and Touch ID prompt breakdown")
-            }
             let count = service.status?.recentEvents.count ?? 0
             return count > 0
                 ? service.t("最近 \(count) 条 · 只记谁查了哪条，绝不记密码内容", "Latest \(count) events · tracks callers & targets only, never secret values")
                 : service.t("只记谁查了哪条，绝不记密码内容", "Tracks callers & targets only, never secret values")
+        case .analytics:
+            if let rep = service.analytics, rep.lifetime.hits > 0 {
+                return service.t(
+                    "历史累计免弹窗 \(rep.lifetime.hits) 次 · 活跃 \(rep.lifetime.activeDays) 天 · 仅本地汇总",
+                    "\(rep.lifetime.hits) lifetime cached · \(rep.lifetime.activeDays) active day(s) · local only"
+                )
+            }
+            return service.t("多日调用趋势、高频调用方与弹指纹原因分析", "Multi-day trends, top callers, and Touch ID prompt breakdown")
         case .cache:
             let count = service.totalCachedCount
             if count > 0 {
@@ -622,10 +848,6 @@ struct DashboardView: View {
     private var overviewPage: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if let snap = service.status?.snapshot, snap.active {
-                    snapshotActiveGlassCard(snap, showInspectButton: true)
-                }
-
                 telemetryStrip
 
                 // Activity Trend Card (12h / 7d / 30d)
@@ -637,7 +859,6 @@ struct DashboardView: View {
                         sectionHeader(service.t("最近调用", "Recent Activity"))
                         Spacer()
                         Button {
-                            activitySubView = .logs
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
                                 selectedTab = .activity
                             }
@@ -708,7 +929,6 @@ struct DashboardView: View {
                             .foregroundStyle(.secondary)
                         if selectedChartHour == b.hour {
                             Button {
-                                activitySubView = .logs
                                 activityHourFilter = b.hour
                                 activityFilter = "all"
                                 activitySearch = ""
@@ -1205,21 +1425,11 @@ struct DashboardView: View {
                             )
                         }
                         Spacer(minLength: 6)
-                        HStack(spacing: 10) {
-                            if activeDayBucket == nil {
-                                HStack(spacing: 12) {
-                                    chartLegendItem(color: Color.accentColor, label: service.t("免弹窗命中", "Cache Hit"))
-                                    chartLegendItem(color: Color.primary.opacity(0.22), label: service.t("弹了指纹", "Touch ID"))
-                                }
+                        if activeDayBucket == nil {
+                            HStack(spacing: 12) {
+                                chartLegendItem(color: Color.accentColor, label: service.t("免弹窗命中", "Cache Hit"))
+                                chartLegendItem(color: Color.primary.opacity(0.22), label: service.t("弹了指纹", "Touch ID"))
                             }
-                            TahoeSegmentedControl(
-                                selection: $analyticsWindow,
-                                options: [
-                                    (AnalyticsWindowRange.days7, service.t("7天", "7d")),
-                                    (AnalyticsWindowRange.days30, service.t("30天", "30d")),
-                                ]
-                            )
-                            .frame(width: 104)
                         }
                     }
                     .frame(minHeight: 24)
@@ -1304,7 +1514,6 @@ struct DashboardView: View {
                                         activitySearch = item.name
                                         withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
                                             selectedTab = .activity
-                                            activitySubView = .logs
                                         }
                                     } label: {
                                         HStack(spacing: 8) {
@@ -1658,6 +1867,7 @@ struct DashboardView: View {
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.85)
             }
             .frame(height: 28, alignment: .leading)
 
@@ -3363,76 +3573,7 @@ struct DashboardView: View {
         }
     }
 
-    // MARK: - Hero Glass Card & Notices
-
-    private func snapshotActiveGlassCard(_ snap: SnapshotSummary, showInspectButton: Bool) -> some View {
-        heroGlassCard {
-            VStack(alignment: .leading, spacing: 11) {
-                HStack(spacing: 10) {
-                    LiveStatusDot(color: .green, size: 8)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(service.t("提前授权生效中", "Pre-Auth Active"))
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                            Text(service.t("\(snap.itemCount) 条", "\(snap.itemCount) items"))
-                                .font(.system(size: 12.5))
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                            if service.snapshotSurvivesLock(snap) {
-                                quietTag(service.t("锁屏后继续生效", "Kept on lock"))
-                            }
-                            if service.config.sshAgentEnabled && service.status?.sshAgentActive == true {
-                                let k = service.status?.sshAgentKeys ?? 0
-                                quietTag(k > 0
-                                    ? service.t("SSH 免弹窗 · \(k) 把密钥", "SSH · \(k) key\(k == 1 ? "" : "s")")
-                                    : service.t("SSH 代理运行中", "SSH Active"))
-                            }
-                        }
-                        let localizedScope = service.localizeDaemonText(snap.scopeLabel)
-                        let rem = formatShortDuration(snap.remainingSeconds)
-                        Text(service.t("\(localizedScope) · 剩余 \(rem)，到期自动清空", "\(localizedScope) · \(rem) left, auto-clears"))
-                            .font(.system(size: 11.5))
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-
-                    Spacer(minLength: 8)
-
-                    HStack(spacing: 8) {
-                        if showInspectButton {
-                            Button(service.t("查看已缓存", "Inspect")) {
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                                    selectedTab = .cache
-                                }
-                            }
-                            .modifier(TahoeRegularButtonModifier())
-                            .controlSize(.regular)
-                            .fixedSize()
-                        }
-
-                        Button(service.t("立即清空", "Clear")) {
-                            Task { await service.clearCache() }
-                        }
-                        .modifier(TahoeRegularButtonModifier())
-                        .controlSize(.regular)
-                        .fixedSize()
-                        .disabled(service.isBusy)
-                    }
-                }
-
-                let total = max(Double(snap.ttlSeconds), 1.0)
-                let ratio = min(max(Double(snap.remainingSeconds) / total, 0.0), 1.0)
-                luminousProgressBar(ratio: ratio, tint: snap.remainingSeconds <= 900 ? .orange : .accentColor)
-            }
-        }
-    }
+    // MARK: - Hero Glass Notices
 
     private func opSetupGuidanceStrip(_ issue: OpReadiness) -> some View {
         let headline: String = {
@@ -4400,18 +4541,6 @@ struct DashboardView: View {
         if service.hasOpSetupIssue || service.snapshotUnexpectedEnd != nil || service.sshNeedsPreauth { return .orange }
         if service.status?.running == true { return .green }
         return .secondary
-    }
-
-    private var statusShortText: String {
-        if !service.config.enabled { return service.t("已暂停", "Paused") }
-        if service.hasOpSetupIssue { return service.t("需配置 1Password", "Setup 1Password") }
-        if service.status?.snapshot?.active == true { return service.t("提前授权中", "Pre-Auth") }
-        if let end = service.snapshotUnexpectedEnd {
-            return end.kind == "expired" ? service.t("已过期", "Expired") : service.t("已失效", "Cleared")
-        }
-        if service.sshNeedsPreauth { return service.t("SSH 未载入", "SSH 0 keys") }
-        if service.status?.running == true { return service.t("运行中", "Running") }
-        return service.t("待机", "Standby")
     }
 
     private var todayHitRateHasData: Bool {
