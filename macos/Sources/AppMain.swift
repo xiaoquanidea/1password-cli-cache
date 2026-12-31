@@ -46,71 +46,56 @@ enum MenuBarIconRenderer {
                 return p
             }
 
-            func keyholePath() -> CGMutablePath {
-                // Crisp minimal geometric keyhole centered inside the vault ring
+            func boltPath(scale: CGFloat = 1.0) -> CGMutablePath {
+                // Crisp center-symmetric lightning bolt inside the vault ring (cache acceleration motif)
+                let pts: [(CGFloat, CGFloat)] = [
+                    (10.05, 5.15),
+                    (6.55, 9.55),
+                    (8.95, 9.55),
+                    (7.95, 12.85),
+                    (11.45, 8.45),
+                    (9.05, 8.45),
+                ]
+                func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+                    CGPoint(x: 9.0 + (x - 9.0) * scale, y: 9.0 + (y - 9.0) * scale)
+                }
                 let p = CGMutablePath()
-                let headCenter = CGPoint(x: 9.0, y: 7.65)
-                let headR: CGFloat = 1.65
-                let stemHalfBot: CGFloat = 1.18
-                let stemTopY: CGFloat = 8.95
-                let stemBotY: CGFloat = 12.0
-                let botCornerR: CGFloat = 0.55
-
-                let startAngle = asin(min(max((stemTopY - headCenter.y) / headR, -1), 1))
-                p.addArc(
-                    center: headCenter,
-                    radius: headR,
-                    startAngle: startAngle,
-                    endAngle: .pi - startAngle,
-                    clockwise: true
-                )
-                p.addLine(to: CGPoint(x: 9.0 - stemHalfBot, y: stemBotY - botCornerR))
-                p.addQuadCurve(
-                    to: CGPoint(x: 9.0 - stemHalfBot + botCornerR, y: stemBotY),
-                    control: CGPoint(x: 9.0 - stemHalfBot, y: stemBotY)
-                )
-                p.addLine(to: CGPoint(x: 9.0 + stemHalfBot - botCornerR, y: stemBotY))
-                p.addQuadCurve(
-                    to: CGPoint(x: 9.0 + stemHalfBot, y: stemBotY - botCornerR),
-                    control: CGPoint(x: 9.0 + stemHalfBot, y: stemBotY)
-                )
+                p.move(to: pt(pts[0].0, pts[0].1))
+                for i in 1..<pts.count {
+                    p.addLine(to: pt(pts[i].0, pts[i].1))
+                }
                 p.closeSubpath()
                 return p
             }
 
             switch state {
             case .preauthActive:
-                // Outer vault ring + solid vault core with punched-out keyhole (matches Dock AppIcon)
+                // Outer vault ring + solid core with punched-out lightning bolt (distinct from official 1Password)
                 ctx.setStrokeColor(black.cgColor)
-                ctx.setLineWidth(1.3)
+                ctx.setLineWidth(1.35)
                 ctx.addPath(circlePath(radius: 7.45))
                 ctx.strokePath()
 
                 let core = CGMutablePath()
-                core.addPath(circlePath(radius: 5.3))
-                core.addPath(keyholePath())
+                core.addPath(circlePath(radius: 5.35))
+                core.addPath(boltPath(scale: 1.0))
                 ctx.setFillColor(black.cgColor)
                 ctx.addPath(core)
                 ctx.fillPath(using: .evenOdd)
 
             case .running:
-                // Concentric vault rings + solid keyhole
+                // Crisp vault ring + solid lightning bolt
                 ctx.setStrokeColor(black.cgColor)
                 ctx.setLineWidth(1.45)
                 ctx.addPath(circlePath(radius: 7.45))
                 ctx.strokePath()
 
-                ctx.setStrokeColor(black.withAlphaComponent(0.45).cgColor)
-                ctx.setLineWidth(0.95)
-                ctx.addPath(circlePath(radius: 4.95))
-                ctx.strokePath()
-
                 ctx.setFillColor(black.cgColor)
-                ctx.addPath(keyholePath())
+                ctx.addPath(boltPath(scale: 1.06))
                 ctx.fillPath()
 
             case .standby:
-                // Quieter single vault ring + subtle keyhole
+                // Quieter vault ring + subtle lightning bolt
                 let muted = black.withAlphaComponent(0.55)
                 ctx.setStrokeColor(muted.cgColor)
                 ctx.setLineWidth(1.4)
@@ -118,18 +103,18 @@ enum MenuBarIconRenderer {
                 ctx.strokePath()
 
                 ctx.setFillColor(muted.cgColor)
-                ctx.addPath(keyholePath())
+                ctx.addPath(boltPath(scale: 1.06))
                 ctx.fillPath()
 
             case .paused:
-                // Muted vault ring + keyhole with crisp diagonal slash
+                // Muted vault ring + bolt with crisp diagonal slash
                 ctx.setStrokeColor(black.withAlphaComponent(0.42).cgColor)
                 ctx.setLineWidth(1.4)
                 ctx.addPath(circlePath(radius: 7.45))
                 ctx.strokePath()
 
                 ctx.setFillColor(black.withAlphaComponent(0.35).cgColor)
-                ctx.addPath(keyholePath())
+                ctx.addPath(boltPath(scale: 1.06))
                 ctx.fillPath()
 
                 ctx.setStrokeColor(black.cgColor)
@@ -140,14 +125,14 @@ enum MenuBarIconRenderer {
                 ctx.strokePath()
 
             case .opVersionChanged, .attentionNeeded:
-                // Vault ring + keyhole + crisp top-right attention dot
+                // Vault ring + bolt + crisp top-right attention dot
                 ctx.setStrokeColor(black.cgColor)
                 ctx.setLineWidth(1.45)
                 ctx.addPath(circlePath(radius: 7.45))
                 ctx.strokePath()
 
                 ctx.setFillColor(black.cgColor)
-                ctx.addPath(keyholePath())
+                ctx.addPath(boltPath(scale: 1.06))
                 ctx.fillPath()
 
                 // Clear small halo around notification dot so it reads cleanly
